@@ -19,7 +19,8 @@ jobs:
       # paths-filter reads the PR's changed files through the API; no checkout needed.
       pull-requests: read
     outputs:
-      core: ${{ steps.filter.outputs.core }}
+      # JSON list of the filters that matched, e.g. ["core", "io"]: one per crate to check.
+      crates: ${{ steps.filter.outputs.changes }}
     steps:
       - uses: dorny/paths-filter@v3
         id: filter
@@ -30,10 +31,21 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
+            io:
+              - 'io/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
 
-  core:
+  # One run per changed crate; the filter names above are the crate folder names.
+  crate:
     needs: changes
-    if: needs.changes.outputs.core == 'true'
+    if: needs.changes.outputs.crates != '[]'
+    name: ${{ matrix.crate }}
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.changes.outputs.crates) }}
     runs-on: ubuntu-latest
     permissions:
       # Build and tests run third-party crate code: give the token read-only access.
@@ -59,13 +71,13 @@ jobs:
         run: cargo fetch --locked
 
       - name: Lint (rustfmt)
-        run: cargo fmt -p linet-core --check
+        run: cargo fmt -p linet-${{ matrix.crate }} --check
 
       - name: Lint (clippy)
-        run: cargo clippy -p linet-core --all-targets --locked -- -D warnings
+        run: cargo clippy -p linet-${{ matrix.crate }} --all-targets --locked -- -D warnings
 
       - name: Unit tests with coverage
-        run: cargo llvm-cov -p linet-core --lib --locked --fail-under-lines 95
+        run: cargo llvm-cov -p linet-${{ matrix.crate }} --lib --locked --fail-under-lines 95
 
       - name: Integration tests
-        run: cargo test -p linet-core --test '*' --locked
+        run: cargo test -p linet-${{ matrix.crate }} --test '*' --locked
