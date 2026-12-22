@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Detects which parts of the repo changed, so later jobs can be skipped.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      # paths-filter reads the PR's changed files through the API; no checkout needed.
+      pull-requests: read
+    outputs:
+      core: ${{ steps.filter.outputs.core }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            core:
+              - 'core/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+
+  core:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      # Build and tests run third-party crate code: give the token read-only access.
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Don't leave the token in .git/config where build scripts could read it.
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt, llvm-tools-preview
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Install dependencies
+        run: cargo fetch --locked
+
+      - name: Lint (rustfmt)
+        run: cargo fmt -p linet-core --check
+
+      - name: Lint (clippy)
+        run: cargo clippy -p linet-core --all-targets --locked -- -D warnings
+
+      - name: Unit tests with coverage
+        run: cargo llvm-cov -p linet-core --lib --locked --fail-under-lines 95
+
+      - name: Integration tests
+        run: cargo test -p linet-core --test '*' --locked
