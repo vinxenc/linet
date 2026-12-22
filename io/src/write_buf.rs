@@ -1,7 +1,8 @@
 /// Backpressure thresholds for queued output, shared by every connection of a worker.
 ///
 /// Reading pauses once more than `high` bytes are queued and resumes once at most `low`
-/// remain. The gap between them stops the state from flapping around one line.
+/// remain. The gap between them stops the state from flapping around one line. A `low`
+/// above `high` acts as `low == high`, so an inverted config cannot resume reading early.
 /// Kept outside `WriteBuf` so each connection does not pay for its own copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watermarks {
@@ -64,7 +65,7 @@ impl WriteBuf {
         // ponytail: drain shifts the remaining bytes (at most ~64 KiB per partial write);
         // switch to a read offset if profiling shows the copy.
         self.buf.drain(..n);
-        if self.buf.len() <= wm.low {
+        if self.buf.len() <= wm.low.min(wm.high) {
             self.paused = false;
         }
         if self.buf.is_empty() {
@@ -164,6 +165,17 @@ mod tests {
         w.consume(100, WM);
         assert!(!w.read_paused());
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn inverted_watermarks_do_not_resume_above_high() {
+        let wm = Watermarks { high: 64, low: 128 };
+        let mut w = WriteBuf::default();
+        w.push(&[0; 100], wm);
+        w.consume(1, wm); // 99 left: still above high
+        assert!(w.read_paused());
+        w.consume(35, wm); // 64 left: at high, acts as low
+        assert!(!w.read_paused());
     }
 
     #[test]
