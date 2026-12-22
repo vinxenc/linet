@@ -1,6 +1,11 @@
 use crate::Handle;
 
 /// A slab whose handles carry a generation, so stale handles are rejected.
+///
+/// Known limit: the generation counter is shared by all slots and wraps after 2^32 inserts.
+/// A stale handle can match again only if it outlives a full wrap and lands on a reused slot
+/// with the same generation. The server prevents this by dropping a connection's in-flight
+/// work when it closes or times out.
 pub struct GenSlab<T> {
     /// Each slot stores (generation of its occupant, value).
     slots: slab::Slab<(u32, T)>,
@@ -17,10 +22,16 @@ impl<T> GenSlab<T> {
     }
 
     /// Stores `value` and returns the handle (ticket) to reach it.
+    ///
+    /// # Panics
+    /// If the slab already holds `u32::MAX + 1` values, so the next key does not fit in a handle.
+    /// The slab is left unchanged.
     pub fn insert(&mut self, value: T) -> Handle {
+        // Check the key before storing anything, so a failure leaves the slab untouched.
+        let key = u32::try_from(self.slots.vacant_key()).expect("GenSlab full: key exceeds u32");
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
-        let key = self.slots.insert((generation, value)) as u32;
+        self.slots.insert((generation, value));
         Handle { key, generation }
     }
 

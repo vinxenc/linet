@@ -16,11 +16,11 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     permissions:
+      # paths-filter reads the PR's changed files through the API; no checkout needed.
       pull-requests: read
     outputs:
       core: ${{ steps.filter.outputs.core }}
     steps:
-      - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -35,8 +35,14 @@ jobs:
     needs: changes
     if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      # Build and tests run third-party crate code: give the token read-only access.
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Don't leave the token in .git/config where build scripts could read it.
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
