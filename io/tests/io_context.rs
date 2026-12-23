@@ -1,7 +1,7 @@
 //! Integration tests: a backend written outside the crate implements `IoContext`, and a
-//! handler drives it through `dyn IoContext` only, the way `server` will.
+//! `ConnectionHandler` drives it through `dyn IoContext` only, the way `server` will.
 
-use linet_io::{IoContext, Readiness, Watermarks, WriteBuf};
+use linet_io::{ConnectionHandler, IoContext, Readiness, Watermarks, WriteBuf};
 
 /// In-memory backend: `inbox` plays the bytes read from the socket, `wire` the bytes
 /// the socket accepted, and `room` how many more bytes the kernel takes right now.
@@ -22,7 +22,7 @@ impl FakeConn {
         Self {
             inbox: input.to_vec(),
             room,
-            readiness: Readiness::READABLE,
+            readiness: Readiness::READABLE | Readiness::WRITABLE,
             ..Self::default()
         }
     }
@@ -34,6 +34,9 @@ impl FakeConn {
         self.wire.extend_from_slice(&self.out.pending()[..n]);
         self.room -= n;
         self.out.consume(n, self.wm);
+        if self.out.is_empty() {
+            self.readiness |= Readiness::WRITABLE;
+        }
     }
 }
 
@@ -57,6 +60,9 @@ impl IoContext for FakeConn {
         };
         self.wire.extend_from_slice(&bytes[..n]);
         self.room -= n;
+        if n < bytes.len() {
+            self.readiness.remove(Readiness::WRITABLE);
+        }
         self.out.push(&bytes[n..], self.wm);
     }
 
@@ -74,15 +80,58 @@ impl IoContext for FakeConn {
     }
 }
 
-/// A handler as `server` will call it: it only sees `dyn IoContext`.
-fn echo(io: &mut dyn IoContext) {
-    // Copy first: `read_buf` borrows `io`, and `write` needs it mutably.
-    let data = io.read_buf().to_vec();
-    io.write(&data);
-    io.consume(data.len());
-    if io.readiness().contains(Readiness::READ_CLOSED) {
+/// Smallest useful handler: sends back what it receives.
+struct Echo;
+
+impl ConnectionHandler for Echo {
+    fn on_data(&mut self, io: &mut dyn IoContext) {
+        // Copy first: `read_buf` borrows `io`, and `write` needs it mutably.
+        let data = io.read_buf().to_vec();
+        io.write(&data);
+        io.consume(data.len());
+        if io.readiness().contains(Readiness::READ_CLOSED) {
+            io.shutdown();
+        }
+    }
+
+    fn on_timeout(&mut self, io: &mut dyn IoContext) {
+        io.stop();
+    }
+}
+
+/// Waits for a full line, then replies in two pieces; the second waits until there is room.
+#[derive(Default)]
+struct TwoPart {
+    second_due: bool,
+}
+
+impl ConnectionHandler for TwoPart {
+    fn on_data(&mut self, io: &mut dyn IoContext) {
+        let Some(end) = io.read_buf().iter().position(|&b| b == b'\n') else {
+            return; // incomplete: leave the bytes for the next call
+        };
+        io.consume(end + 1);
+        io.write(b"one ");
+        if io.readiness().contains(Readiness::WRITABLE) {
+            io.write(b"two"); // all sent: `on_writable` will not be called
+        } else {
+            self.second_due = true;
+        }
+    }
+
+    fn on_writable(&mut self, io: &mut dyn IoContext) {
+        if std::mem::take(&mut self.second_due) {
+            io.write(b"two");
+        }
+    }
+
+    fn on_timeout(&mut self, io: &mut dyn IoContext) {
         io.shutdown();
     }
+}
+
+fn echo(c: &mut FakeConn) {
+    Echo.on_data(c);
 }
 
 #[test]
@@ -151,4 +200,51 @@ fn stop_drops_queued_output() {
     c.stop();
     assert!(c.stopped);
     assert!(c.out.is_empty());
+}
+
+#[test]
+fn incomplete_input_is_offered_again_with_more() {
+    let mut c = FakeConn::new(b"he", 100);
+    let mut h = TwoPart::default();
+    h.on_data(&mut c);
+    assert_eq!(c.read_buf(), b"he");
+    assert!(c.wire.is_empty());
+
+    c.inbox.extend_from_slice(b"y\n");
+    h.on_data(&mut c);
+    assert!(c.read_buf().is_empty());
+    assert_eq!(c.wire, b"one two");
+}
+
+#[test]
+fn held_back_output_goes_out_on_writable() {
+    let mut c = FakeConn::new(b"hey\n", 0);
+    let mut h = TwoPart::default();
+    h.on_data(&mut c);
+    assert!(c.wire.is_empty());
+
+    c.writable(100);
+    h.on_writable(&mut c);
+    assert_eq!(c.wire, b"one two");
+}
+
+#[test]
+fn swapping_the_box_switches_protocol_on_a_live_connection() {
+    let mut c = FakeConn::new(b"upgrade\nraw", 100);
+    let mut h: Box<dyn ConnectionHandler> = Box::new(TwoPart::default());
+    h.on_data(&mut c);
+
+    // Bytes the old handler left unread belong to the new one.
+    h = Box::new(Echo);
+    h.on_data(&mut c);
+    assert_eq!(c.wire, b"one tworaw");
+}
+
+#[test]
+fn each_handler_decides_what_a_timeout_does() {
+    let mut c = FakeConn::new(b"", 0);
+    TwoPart::default().on_timeout(&mut c);
+    assert!(c.closing && !c.stopped);
+    Echo.on_timeout(&mut c);
+    assert!(c.stopped);
 }

@@ -2,8 +2,8 @@ use crate::Readiness;
 
 /// What a connection handler may do with its connection's I/O.
 ///
-/// A backend (`rt-tokio`, later `rt-uring`) implements this; the connection loop in
-/// `server` hands `&mut dyn IoContext` to the active handler, which never sees the socket.
+/// A backend (`rt-tokio`, later `rt-uring`) implements this and lends it as
+/// `&mut dyn IoContext` to the active `ConnectionHandler`, which never sees the socket.
 pub trait IoContext {
     /// Bytes received and not consumed yet, oldest first.
     fn read_buf(&self) -> &[u8];
@@ -19,6 +19,9 @@ pub trait IoContext {
     fn readiness(&self) -> Readiness;
 
     /// Graceful close: stop reading, send everything already written, then close.
+    ///
+    /// A peer that only reads slowly still gets everything. A peer that keeps sending may
+    /// lose the end of the output: the backend waits for it to finish, but not forever.
     fn shutdown(&mut self);
 
     /// Abort: close now and drop any queued output.

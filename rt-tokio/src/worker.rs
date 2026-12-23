@@ -1,0 +1,639 @@
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::time::Duration;
+
+use linet_core::{GenSlab, Handle};
+use linet_io::{ConnectionHandler, Readiness, Watermarks};
+use mio::event::Event;
+use mio::net::{TcpListener, TcpStream};
+use mio::{Events, Interest, Poll, Registry, Token};
+use tokio::io::unix::AsyncFd;
+use tokio::time::{Instant, timeout_at};
+
+use crate::Conn;
+
+/// Never a connection: that would need 2^32 of them open at once.
+const LISTENER: Token = Token(usize::MAX);
+/// Per turn, at most this many events, accepted clients and driven connections; then other
+/// tasks on this thread run. Tiny in unit tests, so that a few clients need several turns.
+const EVENTS_CAP: usize = if cfg!(test) { 2 } else { 256 };
+/// Reads from one connection before the others get a turn.
+const READS_CAP: usize = 16;
+/// How long a closing connection waits for the peer to finish. A peer still sending after
+/// that gets a reset and may lose the end of the output; without a limit it could hold the
+/// connection forever.
+const LINGER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+/// Pause before accepting again when it failed, e.g. out of file descriptors.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// Size of the read buffer shared by all connections of a worker.
+const READ_BUF: usize = 16 * 1024;
+
+/// One connection with its protocol logic.
+struct Slot {
+    conn: Conn<TcpStream>,
+    handler: Box<dyn ConnectionHandler>,
+    /// The socket is currently registered for `WRITABLE`.
+    watching_write: bool,
+    /// Already in `Worker::queue`.
+    queued: bool,
+    /// Already in `Worker::lingering`.
+    lingering: bool,
+}
+
+/// Budget per connection, generation included; the handler's own data comes on top.
+const _: () = assert!(size_of::<(u32, Slot)>() <= 128);
+
+struct Worker<F> {
+    listener: TcpListener,
+    /// Clients may be waiting: `accept` has not answered `WouldBlock` since the last event.
+    can_accept: bool,
+    /// When to accept again after a failure.
+    accept_retry: Option<Instant>,
+    registry: Registry,
+    conns: GenSlab<Slot>,
+    /// Connections with something to do, each at most once.
+    queue: VecDeque<Handle>,
+    /// Closing connections and when to give up on them, soonest first.
+    // ponytail: a connection that finishes sooner stays listed (as a stale handle) until its
+    // time is up; use the timer wheel when it exists.
+    lingering: VecDeque<(Instant, Handle)>,
+    rbuf: Box<[u8]>,
+    wm: Watermarks,
+    new_handler: F,
+}
+
+/// Accepts connections and runs their handlers, all in this one future.
+///
+/// `new_handler` makes the handler of each new connection. Returns only if the event loop
+/// itself fails. Dropping the future closes every connection without calling `on_close`.
+///
+/// # Panics
+/// If called outside a tokio runtime with I/O and time enabled.
+pub async fn serve<F>(
+    listener: std::net::TcpListener,
+    wm: Watermarks,
+    new_handler: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> Box<dyn ConnectionHandler>,
+{
+    // Panics now if the runtime has no timer, not at the first deadline hours later.
+    drop(tokio::time::sleep(Duration::ZERO));
+    let (mut worker, poll) = Worker::new(listener, wm, new_handler)?;
+    let mut poll = watch(poll)?;
+    let mut events = Events::with_capacity(EVENTS_CAP);
+    loop {
+        if let Some(at) = worker.next_deadline()
+            && timeout_at(at, poll.readable()).await.is_err()
+        {
+            // No event, but something is due.
+            while worker.turn(poll.get_mut(), &mut events)? {
+                tokio::task::yield_now().await;
+            }
+            continue;
+        }
+        // Sleeps until mio has events; returns at once while the ready flag is still set.
+        let mut guard = poll.readable_mut().await?;
+        let more = worker.turn(guard.get_inner_mut(), &mut events)?;
+        if more {
+            // Keep the flag: tokio reports only new events, not the ones left behind.
+            tokio::task::yield_now().await;
+        } else {
+            guard.clear_ready();
+        }
+    }
+}
+
+/// Lets tokio wake this task when `poll` has events.
+#[expect(
+    unsafe_code,
+    reason = "tokio has no safe way to watch a file descriptor"
+)]
+fn watch(poll: Poll) -> io::Result<AsyncFd<Poll>> {
+    // SAFETY: the `AsyncFd` owns `poll`, which keeps the same descriptor open until it is
+    // dropped. `serve` only calls `Poll::poll` through the `AsyncFd`; it never replaces it.
+    let fd = unsafe { AsyncFd::register_with_interest(poll, tokio::io::Interest::READABLE) }?;
+    Ok(fd)
+}
+
+impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
+    /// A worker without connections, and the `Poll` that watches its listener.
+    fn new(
+        listener: std::net::TcpListener,
+        wm: Watermarks,
+        new_handler: F,
+    ) -> io::Result<(Self, Poll)> {
+        listener.set_nonblocking(true)?;
+        let mut listener = TcpListener::from_std(listener);
+        let poll = Poll::new()?;
+        poll.registry()
+            .register(&mut listener, LISTENER, Interest::READABLE)?;
+        let worker = Self {
+            listener,
+            can_accept: false,
+            accept_retry: None,
+            registry: poll.registry().try_clone()?,
+            conns: GenSlab::new(),
+            queue: VecDeque::new(),
+            lingering: VecDeque::new(),
+            rbuf: vec![0; READ_BUF].into(),
+            wm,
+            new_handler,
+        };
+        Ok((worker, poll))
+    }
+
+    /// Handles one batch of events without blocking. True if there is more to do right now.
+    fn turn(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<bool> {
+        match poll.poll(events, Some(Duration::ZERO)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(true),
+            Err(e) => return Err(e),
+        }
+        self.run_deadlines();
+        let mut count = 0;
+        for event in events.iter() {
+            count += 1;
+            if event.token() == LISTENER {
+                // While waiting to retry, accepting would only fail again, and on macOS each
+                // failure drops a waiting client. The retry covers this event too.
+                self.can_accept = self.accept_retry.is_none();
+            } else {
+                self.wake(Handle::from_token(event.token().0), readiness(event));
+            }
+        }
+        self.accept();
+        // Only what is queued now: a busy connection queues itself again for the next turn.
+        for _ in 0..self.queue.len().min(EVENTS_CAP) {
+            if let Some(handle) = self.queue.pop_front() {
+                self.drive(handle);
+            }
+        }
+        // A full batch may have left events behind, and they are not reported to tokio again.
+        Ok(count == EVENTS_CAP || self.can_accept || !self.queue.is_empty())
+    }
+
+    /// The next moment at which something must happen without an event.
+    fn next_deadline(&self) -> Option<Instant> {
+        let linger = self.lingering.front().map(|&(at, _)| at);
+        linger.into_iter().chain(self.accept_retry).min()
+    }
+
+    /// Does what is due: accept again, give up on peers that never finish.
+    fn run_deadlines(&mut self) {
+        if self.next_deadline().is_none() {
+            return; // the usual case: do not even read the clock
+        }
+        let now = Instant::now();
+        if self.accept_retry.is_some_and(|at| at <= now) {
+            self.accept_retry = None;
+            self.can_accept = true;
+        }
+        while let Some((_, handle)) = self.lingering.pop_front_if(|(at, _)| *at <= now) {
+            self.close(handle);
+        }
+    }
+
+    /// Accepts up to `EVENTS_CAP` clients: one event can stand for many of them.
+    fn accept(&mut self) {
+        for _ in 0..EVENTS_CAP {
+            if !self.can_accept {
+                return;
+            }
+            match self.listener.accept() {
+                Ok((sock, _)) => self.open(sock),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.can_accept = false,
+                // Only this client is gone; others may be waiting behind it.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                    ) => {}
+                // Out of file descriptors, usually. No event will come for the clients that
+                // are already waiting, so try again later.
+                Err(_) => {
+                    self.can_accept = false;
+                    self.accept_retry = Some(Instant::now() + ACCEPT_RETRY);
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, sock: TcpStream) {
+        let _ = sock.set_nodelay(true); // only a latency hint
+        let handle = self.conns.insert(Slot {
+            conn: Conn::new(sock),
+            handler: (self.new_handler)(),
+            watching_write: false,
+            queued: false,
+            lingering: false,
+        });
+        self.watch_conn(handle, true);
+    }
+
+    /// Registers a connection's socket, or updates what it is watched for.
+    fn watch_conn(&mut self, handle: Handle, new: bool) {
+        let Some(slot) = self.conns.get_mut(handle) else {
+            return;
+        };
+        let interest = if slot.watching_write {
+            Interest::READABLE | Interest::WRITABLE
+        } else {
+            Interest::READABLE
+        };
+        let token = Token(handle.to_token());
+        let sock = slot.conn.socket_mut();
+        let result = if new {
+            self.registry.register(sock, token, interest)
+        } else {
+            self.registry.reregister(sock, token, interest)
+        };
+        if result.is_err() {
+            self.close(handle); // without events it would hang forever
+        }
+    }
+
+    /// Records an event and queues its connection. A stale handle is ignored.
+    fn wake(&mut self, handle: Handle, ready: Readiness) {
+        let Some(slot) = self.conns.get_mut(handle) else {
+            return;
+        };
+        slot.conn.set_ready(ready);
+        if !slot.queued {
+            slot.queued = true;
+            self.queue.push_back(handle);
+        }
+    }
+
+    /// Moves a connection forward as far as it can go, up to `READS_CAP`.
+    fn drive(&mut self, handle: Handle) {
+        let Some(slot) = self.conns.get_mut(handle) else {
+            return;
+        };
+        slot.queued = false;
+        let Slot { conn, handler, .. } = slot;
+
+        if conn.flush(self.wm) {
+            handler.on_writable(&mut conn.io(self.wm));
+        }
+        let mut reads = 0;
+        while reads < READS_CAP && conn.read(&mut self.rbuf) {
+            handler.on_data(&mut conn.io(self.wm));
+            reads += 1;
+        }
+        while reads < READS_CAP && conn.discard(&mut self.rbuf) {
+            reads += 1;
+        }
+
+        if conn.is_finished() {
+            self.close(handle);
+            return;
+        }
+        let wants_write = conn.wants_write();
+        if conn.is_lingering() && !slot.lingering {
+            slot.lingering = true;
+            self.lingering.push_back((Instant::now() + LINGER, handle));
+        }
+        if reads == READS_CAP {
+            slot.queued = true;
+            self.queue.push_back(handle);
+        }
+        if wants_write != slot.watching_write {
+            slot.watching_write = wants_write;
+            self.watch_conn(handle, false);
+        }
+    }
+
+    /// Forgets a connection. Dropping its socket closes it, which also ends its registration.
+    fn close(&mut self, handle: Handle) {
+        if let Some(mut slot) = self.conns.remove(handle) {
+            slot.handler.on_close();
+        }
+    }
+}
+
+/// What an event means for `Conn`. Hang-ups and errors count as ready, so that the next read
+/// or write runs into them.
+fn readiness(event: &Event) -> Readiness {
+    let mut ready = Readiness::EMPTY;
+    if event.is_readable() || event.is_read_closed() || event.is_error() {
+        ready |= Readiness::READABLE;
+    }
+    if event.is_writable() || event.is_write_closed() || event.is_error() {
+        ready |= Readiness::WRITABLE;
+    }
+    ready
+}
+
+/// Unit tests: real sockets, with the clients as tokio tasks on the server's own thread.
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::Write;
+    use std::net::SocketAddr;
+    use std::rc::Rc;
+    use std::thread;
+
+    use linet_io::IoContext;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream as Client;
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+
+    /// Echoes, taking `delay` per call; counts how often `on_close` runs.
+    #[derive(Clone, Default)]
+    struct Echo {
+        closed: Rc<Cell<usize>>,
+        delay: Duration,
+    }
+
+    impl ConnectionHandler for Echo {
+        #[expect(clippy::disallowed_methods, reason = "plays a slow handler")]
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            thread::sleep(self.delay);
+            let data = io.read_buf().to_vec();
+            io.write(&data);
+            io.consume(data.len());
+            if io.readiness().contains(Readiness::READ_CLOSED) {
+                io.shutdown();
+            }
+        }
+
+        fn on_timeout(&mut self, io: &mut dyn IoContext) {
+            io.stop();
+        }
+
+        fn on_close(&mut self) {
+            self.closed.set(self.closed.get() + 1);
+        }
+    }
+
+    /// Runs `client` against a server on the same thread; fails if it takes too long.
+    async fn with_server<T>(echo: &Echo, client: impl AsyncFnOnce(SocketAddr) -> T) -> T {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = serve(listener, Watermarks::default(), || Box::new(echo.clone()));
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), client(addr)) => out.expect("client is stuck"),
+        }
+    }
+
+    async fn echo_once(client: &mut Client, message: &[u8]) {
+        client.write_all(message).await.unwrap();
+        let mut got = vec![0; message.len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, message);
+    }
+
+    #[tokio::test]
+    async fn echoes_and_closes_once_the_peer_is_done() {
+        let echo = Echo::default();
+        with_server(&echo, async |addr| {
+            for _ in 0..3 {
+                let mut c = Client::connect(addr).await.unwrap();
+                echo_once(&mut c, b"hello").await;
+                echo_once(&mut c, b"again").await;
+                c.shutdown().await.unwrap();
+                assert_eq!(c.read(&mut [0; 8]).await.unwrap(), 0);
+            }
+        })
+        .await;
+        assert_eq!(echo.closed.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn more_ready_connections_than_one_batch_holds() {
+        with_server(&Echo::default(), async |addr| {
+            let mut clients = Vec::new();
+            for _ in 0..EVENTS_CAP * 5 {
+                clients.push(Client::connect(addr).await.unwrap());
+            }
+            for _ in 0..3 {
+                for c in &mut clients {
+                    c.write_all(b"ping").await.unwrap(); // all ready before the server runs
+                }
+                for c in &mut clients {
+                    let mut got = [0; 4];
+                    c.read_exact(&mut got).await.unwrap();
+                    assert_eq!(&got, b"ping");
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn slow_reader_gets_everything() {
+        let sent: Vec<u8> = (0..8_000_000u32).map(|i| (i % 251) as u8).collect();
+        let got = with_server(&Echo::default(), async |addr| {
+            let (mut rd, mut wr) = Client::connect(addr).await.unwrap().into_split();
+            let mut got = Vec::new();
+            let write = async {
+                wr.write_all(&sent).await.unwrap();
+                wr.shutdown().await.unwrap();
+            };
+            let read = async {
+                sleep(Duration::from_millis(100)).await; // let output pile up
+                rd.read_to_end(&mut got).await.unwrap();
+            };
+            tokio::join!(write, read);
+            got
+        })
+        .await;
+        assert!(got == sent, "echoed bytes differ");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_pauses_does_not_starve_the_others() {
+        // The handler is slower than the sender, so reads never end in `WouldBlock`.
+        let echo = Echo {
+            delay: Duration::from_micros(500),
+            ..Echo::default()
+        };
+        with_server(&echo, async |addr| {
+            let flood = std::net::TcpStream::connect(addr).unwrap();
+            let mut flood_in = flood.try_clone().unwrap();
+            // Both threads end when the server closes the connection.
+            thread::spawn(move || io::copy(&mut flood_in, &mut io::sink()));
+            thread::spawn(move || while (&flood).write_all(&[0; 64 * 1024]).is_ok() {});
+            sleep(Duration::from_millis(50)).await;
+
+            let mut c = Client::connect(addr).await.unwrap();
+            for _ in 0..5 {
+                echo_once(&mut c, b"still served").await;
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn one_turn_accepts_and_drives_a_fixed_number_of_connections() {
+        const CLIENTS: usize = EVENTS_CAP * 5;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Cell::new(0);
+        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), || {
+            accepted.set(accepted.get() + 1);
+            Box::new(Echo::default()) as Box<dyn ConnectionHandler>
+        })
+        .unwrap();
+        let mut events = Events::with_capacity(EVENTS_CAP);
+
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|_| std::net::TcpStream::connect(addr).unwrap())
+            .collect();
+        // Connected clients may reach the listener a little later, so do not count turns.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while accepted.get() < CLIENTS {
+            assert!(Instant::now() < deadline, "clients are not accepted");
+            let before = accepted.get();
+            worker.turn(&mut poll, &mut events).unwrap();
+            assert!(accepted.get() - before <= EVENTS_CAP);
+        }
+
+        // Queue them all at once. In a fresh slab, both numbers of a handle just count up.
+        for i in 0..CLIENTS as u32 {
+            let handle = Handle {
+                key: i,
+                generation: i,
+            };
+            worker.wake(handle, Readiness::READABLE);
+        }
+        while !worker.queue.is_empty() {
+            let before = worker.queue.len();
+            let more = worker.turn(&mut poll, &mut events).unwrap();
+            assert_eq!(worker.queue.len(), before - EVENTS_CAP);
+            assert_eq!(more, !worker.queue.is_empty());
+        }
+        drop(clients); // open until here: a hang-up would be an event
+    }
+
+    #[test]
+    #[should_panic(expected = "timers are disabled")]
+    fn a_runtime_without_timers_is_refused_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = serve(
+            listener,
+            Watermarks::default(),
+            || Box::new(Echo::default()),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _ = runtime.block_on(async {
+            // Without the check, `serve` would just wait for clients.
+            tokio::select! { result = server => result, () = tokio::task::yield_now() => Ok(()) }
+        });
+    }
+
+    #[tokio::test]
+    async fn clients_that_connect_all_at_once_are_all_accepted() {
+        with_server(&Echo::default(), async |addr| {
+            // Blocking connects: the server cannot run in between, so they pile up.
+            let mut clients: Vec<_> = (0..EVENTS_CAP * 5)
+                .map(|_| {
+                    let c = std::net::TcpStream::connect(addr).unwrap();
+                    c.set_nonblocking(true).unwrap();
+                    Client::from_std(c).unwrap()
+                })
+                .collect();
+            // Last one first: no other client may wake the server up on its behalf.
+            for c in clients.iter_mut().rev() {
+                echo_once(c, b"hello").await;
+            }
+        })
+        .await;
+    }
+
+    /// Answers the first bytes with `ANSWER` and closes, whatever else the client sends.
+    struct Reject(Rc<Cell<usize>>);
+
+    static ANSWER: [u8; 100_000] = [7; 100_000];
+
+    impl ConnectionHandler for Reject {
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            io.write(&ANSWER);
+            io.shutdown();
+        }
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+
+        fn on_close(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_slower_than_the_linger_limit_still_gets_the_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = Rc::new(Cell::new(0));
+        let server = serve(listener, Watermarks::default(), || {
+            Box::new(Reject(closed.clone()))
+        });
+        let client = async {
+            let mut c = Client::connect(addr).await.unwrap();
+            c.write_all(b"x").await.unwrap();
+            while closed.get() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            // The server gave up waiting and closed; the kernel still delivers the answer.
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            assert!(got == ANSWER, "got {} bytes", got.len());
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), client) => out.expect("client is stuck"),
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_early_does_not_cut_off_the_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = Rc::new(Cell::new(0));
+        let server = serve(listener, Watermarks::default(), || {
+            Box::new(Reject(closed.clone()))
+        });
+        let client = async {
+            let mut c = Client::connect(addr).await.unwrap();
+            for _ in 0..50 {
+                c.write_all(&[1; 10_000]).await.unwrap(); // never read by the handler
+                tokio::task::yield_now().await;
+            }
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            assert!(got == ANSWER, "got {} bytes", got.len());
+
+            // `c` stays open: the server gives up on it after `LINGER`.
+            assert_eq!(closed.get(), 0);
+            while closed.get() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), client) => out.expect("client is stuck"),
+        }
+    }
+
+    #[tokio::test]
+    async fn vanished_client_is_closed() {
+        let echo = Echo::default();
+        with_server(&echo, async |addr| {
+            let mut c = Client::connect(addr).await.unwrap();
+            c.write_all(&[1; 1000]).await.unwrap();
+            c.readable().await.unwrap();
+            drop(c); // with unread input: the server may see a reset instead of an end
+            while echo.closed.get() == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert_eq!(echo.closed.get(), 1);
+    }
+}
