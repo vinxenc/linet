@@ -19,6 +19,9 @@ pub trait IoContext {
     fn readiness(&self) -> Readiness;
 
     /// Graceful close: stop reading, send everything already written, then close.
+    ///
+    /// A peer that only reads slowly still gets everything. A peer that keeps sending may
+    /// lose the end of the output: the backend waits for it to finish, but not forever.
     fn shutdown(&mut self);
 
     /// Abort: close now and drop any queued output.

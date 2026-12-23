@@ -36,6 +36,9 @@ fn starved_server() {
     // An answer proves that the server is up and has opened all it needs. The probe stays
     // connected, so that no descriptor is freed later.
     let mut probe = TcpStream::connect(addr).unwrap();
+    probe
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     probe.write_all(b"x").unwrap();
     probe.read_exact(&mut [0]).unwrap();
 

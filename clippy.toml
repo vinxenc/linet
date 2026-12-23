@@ -1,0 +1,3 @@
+[[disallowed-methods]]
+path = "std::thread::sleep"
+reason = "a fixed wait does not prove that something is ready: wait for a sign of it (an answer, a line of output)"

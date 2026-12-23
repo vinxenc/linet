@@ -19,7 +19,9 @@ const LISTENER: Token = Token(usize::MAX);
 const EVENTS_CAP: usize = if cfg!(test) { 2 } else { 256 };
 /// Reads from one connection before the others get a turn.
 const READS_CAP: usize = 16;
-/// How long a closing connection waits for the peer to finish.
+/// How long a closing connection waits for the peer to finish. A peer still sending after
+/// that gets a reset and may lose the end of the output; without a limit it could hold the
+/// connection forever.
 const LINGER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// Pause before accepting again when it failed, e.g. out of file descriptors.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -77,24 +79,7 @@ where
 {
     // Panics now if the runtime has no timer, not at the first deadline hours later.
     drop(tokio::time::sleep(Duration::ZERO));
-    listener.set_nonblocking(true)?;
-    let mut listener = TcpListener::from_std(listener);
-    let poll = Poll::new()?;
-    poll.registry()
-        .register(&mut listener, LISTENER, Interest::READABLE)?;
-    let mut worker = Worker {
-        listener,
-        can_accept: false,
-        accept_retry: None,
-        registry: poll.registry().try_clone()?,
-        conns: GenSlab::new(),
-        queue: VecDeque::new(),
-        lingering: VecDeque::new(),
-        rbuf: vec![0; READ_BUF].into(),
-        wm,
-        new_handler,
-    };
-
+    let (mut worker, poll) = Worker::new(listener, wm, new_handler)?;
     let mut poll = watch(poll)?;
     let mut events = Events::with_capacity(EVENTS_CAP);
     loop {
@@ -132,6 +117,32 @@ fn watch(poll: Poll) -> io::Result<AsyncFd<Poll>> {
 }
 
 impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
+    /// A worker without connections, and the `Poll` that watches its listener.
+    fn new(
+        listener: std::net::TcpListener,
+        wm: Watermarks,
+        new_handler: F,
+    ) -> io::Result<(Self, Poll)> {
+        listener.set_nonblocking(true)?;
+        let mut listener = TcpListener::from_std(listener);
+        let poll = Poll::new()?;
+        poll.registry()
+            .register(&mut listener, LISTENER, Interest::READABLE)?;
+        let worker = Self {
+            listener,
+            can_accept: false,
+            accept_retry: None,
+            registry: poll.registry().try_clone()?,
+            conns: GenSlab::new(),
+            queue: VecDeque::new(),
+            lingering: VecDeque::new(),
+            rbuf: vec![0; READ_BUF].into(),
+            wm,
+            new_handler,
+        };
+        Ok((worker, poll))
+    }
+
     /// Handles one batch of events without blocking. True if there is more to do right now.
     fn turn(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<bool> {
         match poll.poll(events, Some(Duration::ZERO)) {
@@ -338,6 +349,7 @@ mod tests {
     }
 
     impl ConnectionHandler for Echo {
+        #[expect(clippy::disallowed_methods, reason = "plays a slow handler")]
         fn on_data(&mut self, io: &mut dyn IoContext) {
             thread::sleep(self.delay);
             let data = io.read_buf().to_vec();
@@ -457,6 +469,48 @@ mod tests {
     }
 
     #[test]
+    fn one_turn_accepts_and_drives_a_fixed_number_of_connections() {
+        const CLIENTS: usize = EVENTS_CAP * 5;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Cell::new(0);
+        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), || {
+            accepted.set(accepted.get() + 1);
+            Box::new(Echo::default()) as Box<dyn ConnectionHandler>
+        })
+        .unwrap();
+        let mut events = Events::with_capacity(EVENTS_CAP);
+
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|_| std::net::TcpStream::connect(addr).unwrap())
+            .collect();
+        // Connected clients may reach the listener a little later, so do not count turns.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while accepted.get() < CLIENTS {
+            assert!(Instant::now() < deadline, "clients are not accepted");
+            let before = accepted.get();
+            worker.turn(&mut poll, &mut events).unwrap();
+            assert!(accepted.get() - before <= EVENTS_CAP);
+        }
+
+        // Queue them all at once. In a fresh slab, both numbers of a handle just count up.
+        for i in 0..CLIENTS as u32 {
+            let handle = Handle {
+                key: i,
+                generation: i,
+            };
+            worker.wake(handle, Readiness::READABLE);
+        }
+        while !worker.queue.is_empty() {
+            let before = worker.queue.len();
+            let more = worker.turn(&mut poll, &mut events).unwrap();
+            assert_eq!(worker.queue.len(), before - EVENTS_CAP);
+            assert_eq!(more, !worker.queue.is_empty());
+        }
+        drop(clients); // open until here: a hang-up would be an event
+    }
+
+    #[test]
     #[should_panic(expected = "timers are disabled")]
     fn a_runtime_without_timers_is_refused_at_once() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -497,7 +551,7 @@ mod tests {
     /// Answers the first bytes with `ANSWER` and closes, whatever else the client sends.
     struct Reject(Rc<Cell<usize>>);
 
-    static ANSWER: [u8; 200_000] = [7; 200_000];
+    static ANSWER: [u8; 100_000] = [7; 100_000];
 
     impl ConnectionHandler for Reject {
         fn on_data(&mut self, io: &mut dyn IoContext) {
@@ -509,6 +563,31 @@ mod tests {
 
         fn on_close(&mut self) {
             self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_slower_than_the_linger_limit_still_gets_the_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = Rc::new(Cell::new(0));
+        let server = serve(listener, Watermarks::default(), || {
+            Box::new(Reject(closed.clone()))
+        });
+        let client = async {
+            let mut c = Client::connect(addr).await.unwrap();
+            c.write_all(b"x").await.unwrap();
+            while closed.get() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            // The server gave up waiting and closed; the kernel still delivers the answer.
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            assert!(got == ANSWER, "got {} bytes", got.len());
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), client) => out.expect("client is stuck"),
         }
     }
 

@@ -26,6 +26,7 @@ impl ConnectionHandler for Echo {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "plays a slow reader")]
 fn echoes_20_mb_to_a_slow_reader() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
