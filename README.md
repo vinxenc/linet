@@ -547,14 +547,19 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 
 #### M0. Foundations and the I/O layer
 
-- [ ] Create the workspace following the repository layout: `core`, `io`, `rt-tokio`, `http`, `proto/h1`, `server`, `router`, `framework` (other crates wait for their milestone). CI on Linux, macOS and Windows, with clippy, and Miri for `proto/h1`.
-- [ ] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
+- [x] Create the Cargo workspace with `core` and `http` (shared lints, release profile).
+- [x] CI on Linux for `core` and `io`: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
+- [x] Add the `io` crate.
+- [ ] Add the remaining crates following the repository layout: `rt-tokio`, `proto/h1`, `server`, `router`, `framework` (other crates wait for their milestone).
+- [ ] CI on macOS and Windows, clippy for every crate, and Miri for `proto/h1`.
+- [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [ ] Define the `ConnectionHandler` trait in `server` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
 - [ ] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker.
 - [ ] Event loop (Linux): move the feed prototype’s `server.rs` into `rt-tokio`. The worker owns a mio `Poll`, client sockets are registered through mio’s `Registry` (always edge-triggered), and only the poll fd goes to tokio via `AsyncFd`. One task per worker drains events.
 - [ ] Event loop (macOS): the same code, mio uses kqueue; run the tests there in CI. Event loop (Windows): fallback of one task per connection, as in `m0.rs`.
 - [ ] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved.
-- [ ] Connection slab with generations; the epoll token carries key + generation to reject stale events.
+- [x] Connection slab with generations (`GenSlab` + `Handle` in `core`).
+- [ ] The epoll token carries key + generation to reject stale events.
 - [ ] Re-entrancy handled the ntex way: take state out of a `Cell` and put it back; nested operations go into a queue processed in `tick()`.
 - [ ] Reads: one shared read buffer per worker, drained until `WouldBlock` (edge-triggered). Only unparsed leftovers are copied into a small per-connection buffer.
 - [ ] Writes: write directly; allocate a buffer only after `WouldBlock`. Register `EPOLLOUT` only while output is queued.
