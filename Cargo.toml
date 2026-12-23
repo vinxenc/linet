@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "http", "io", "rt-tokio"]
+members = ["core", "http", "io", "proto/h1", "rt-tokio"]
 
 [workspace.package]
 version = "0.1.0"

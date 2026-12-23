@@ -36,6 +36,11 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
+            h1:
+              - 'proto/h1/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
             # Depends on core and io, so a change there is checked here too.
             rt-tokio:
               - 'rt-tokio/**'
@@ -45,7 +50,7 @@ jobs:
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
 
-  # One run per changed crate; the filter names above are the crate folder names.
+  # One run per changed crate; filter `x` above checks the crate `linet-x`.
   crate:
     needs: changes
     if: needs.changes.outputs.crates != '[]'
