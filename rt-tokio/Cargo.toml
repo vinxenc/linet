@@ -1,0 +1,17 @@
+[package]
+name = "linet-rt-tokio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linet-core = { path = "../core" }
+linet-io = { path = "../io" }
+mio = { version = "1.2", features = ["net", "os-poll"] }
+tokio = { version = "1.55", features = ["net", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["io-util", "macros", "time"] }

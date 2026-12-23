@@ -36,6 +36,14 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
+            # Depends on core and io, so a change there is checked here too.
+            rt-tokio:
+              - 'rt-tokio/**'
+              - 'core/**'
+              - 'io/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
 
   # One run per changed crate; the filter names above are the crate folder names.
   crate:
@@ -47,6 +55,8 @@ jobs:
       matrix:
         crate: ${{ fromJSON(needs.changes.outputs.crates) }}
     runs-on: ubuntu-latest
+    # An event loop bug can hang a test instead of failing it.
+    timeout-minutes: 10
     permissions:
       # Build and tests run third-party crate code: give the token read-only access.
       contents: read

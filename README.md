@@ -115,7 +115,7 @@ Protocol code is separated from I/O by an intermediate layer modelled on ntex's 
 | Event loop | Linux/macOS: one mio Poll per worker (epoll/kqueue inside mio, no hand-written syscalls), its fd registered with tokio via AsyncFd, one task per worker. Windows: one task per connection | M0 prototype: 65 B vs 953 B per idle connection, same throughput |
 | API style | Express-style: app.get(path, handler), (req, res, next) middleware, res consumed into a Sent token | Clear and familiar to Node developers, easy porting; typed helpers sit on top |
 | Connection distribution | SO\_REUSEPORT, one listener per worker (socket2) | No central accept thread |
-| Connection state | Slab + generation; a 64-byte entry is the only per-connection state | No per-connection Future or task; the generation rejects stale events and closed sockets |
+| Connection state | Slab + generation; one entry of at most 128 bytes (now 96: `Conn` 64, handler box 16, flags, generation), checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
 | Read buffer | One shared buffer per worker; only an incomplete request is kept per connection | The biggest memory saving for idle connections |
 | Write buffer | Allocated lazily on `WouldBlock`, flushed with vectored writes; reading pauses above 64 KiB queued | Connections without backpressure hold nothing |
 | Parser | Hand-written, sans-IO, incremental, zero-copy | Control over performance and security edge cases |
@@ -250,7 +250,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 ├── Cargo.toml            # workspace: members, shared deps, lints, release profile
 ├── crates/
 │   ├── core/             # <name>-core: errors, config, slab + generation handles, timer wheel
-│   ├── io/               # <name>-io: IoContext-style trait, read/write buffers, readiness
+│   ├── io/               # <name>-io: IoContext and ConnectionHandler traits, read/write buffers, readiness
 │   ├── rt-tokio/         # <name>-rt-tokio: tokio backend, workers, SO_REUSEPORT listeners
 │   ├── rt-uring/         # <name>-rt-uring: io_uring backend, Linux only        [M6]
 │   ├── tls/              # <name>-tls: rustls unbuffered, SNI, ALPN              [M4]
@@ -276,7 +276,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 **Rules that keep it scalable**
 
 - **Dependencies point one way.** `framework` → `server`, `router` → `proto/*` → `http` → `core`, and separately `rt-*` → `io` → `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
-- **One protocol interface in `server`.** Each protocol implements a `ConnectionHandler`-style trait (`on_data`, `on_writable`, `on_timeout`, `on_close`). The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
+- **One protocol interface.** `server` implements the `ConnectionHandler` trait (`on_data`, `on_writable`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `server`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
 - **Shared HTTP types.** `http` holds the request/response views used by both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
 - **Opt-in feature flags** on the `framework` crate: `tls`, `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
 - **Each protocol owns its tests:** a fuzz target and a conformance suite per crate (byte-split tests for h1, Autobahn for ws, h2spec for h2).
@@ -548,22 +548,23 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 #### M0. Foundations and the I/O layer
 
 - [x] Create the Cargo workspace with `core` and `http` (shared lints, release profile).
-- [x] CI on Linux for `core` and `io`: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
+- [x] CI on Linux for `core`, `io` and `rt-tokio`: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
 - [x] Add the `io` crate.
-- [ ] Add the remaining crates following the repository layout: `rt-tokio`, `proto/h1`, `server`, `router`, `framework` (other crates wait for their milestone).
+- [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers) and `serve` (the event loop of one worker); several workers below.
+- [ ] Add the remaining crates following the repository layout: `proto/h1`, `server`, `router`, `framework` (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, clippy for every crate, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
-- [ ] Define the `ConnectionHandler` trait in `server` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
+- [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
 - [ ] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker.
-- [ ] Event loop (Linux): move the feed prototype’s `server.rs` into `rt-tokio`. The worker owns a mio `Poll`, client sockets are registered through mio’s `Registry` (always edge-triggered), and only the poll fd goes to tokio via `AsyncFd`. One task per worker drains events.
+- [x] Event loop (Linux): move the feed prototype’s `server.rs` into `rt-tokio`. The worker owns a mio `Poll`, client sockets are registered through mio’s `Registry` (always edge-triggered), and only the poll fd goes to tokio via `AsyncFd`. One task per worker drains events.
 - [ ] Event loop (macOS): the same code, mio uses kqueue; run the tests there in CI. Event loop (Windows): fallback of one task per connection, as in `m0.rs`.
-- [ ] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved.
+- [x] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved. Also caps the reads per connection (`READS_CAP`), so one client that never pauses cannot hold the thread.
 - [x] Connection slab with generations (`GenSlab` + `Handle` in `core`).
-- [ ] The epoll token carries key + generation to reject stale events.
+- [x] The epoll token carries key + generation to reject stale events.
 - [ ] Re-entrancy handled the ntex way: take state out of a `Cell` and put it back; nested operations go into a queue processed in `tick()`.
 - [ ] Reads: one shared read buffer per worker, drained until `WouldBlock` (edge-triggered). Only unparsed leftovers are copied into a small per-connection buffer.
-- [ ] Writes: write directly; allocate a buffer only after `WouldBlock`. Register `EPOLLOUT` only while output is queued.
-- [ ] Read-side backpressure: stop reading above 64 KiB of queued output, resume below 16 KiB (thresholds configurable).
+- [x] Writes: write directly; allocate a buffer only after `WouldBlock`. Register `EPOLLOUT` only while output is queued.
+- [x] Read-side backpressure: stop reading above 64 KiB of queued output, resume below 16 KiB (thresholds configurable).
 - [ ] Rerun the memory test at 100k and 1M idle connections on a host with a higher file-descriptor limit, and add ntex (`tokio` and `neon-uring`) and uWS to the comparison.
 
 #### M1. HTTP/1.1 parser and a fixed response
