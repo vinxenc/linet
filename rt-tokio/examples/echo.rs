@@ -32,7 +32,7 @@ fn main() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080")?;
     println!("echo listening on {}", listener.local_addr()?);
     tokio::runtime::Builder::new_current_thread()
-        .enable_io()
+        .enable_all()
         .build()?
         .block_on(serve(listener, Watermarks::default(), || Box::new(Echo)))
 }

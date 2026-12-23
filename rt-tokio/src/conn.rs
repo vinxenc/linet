@@ -1,4 +1,5 @@
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
 
 use linet_io::{IoContext, Readiness, Watermarks, WriteBuf};
 
@@ -9,6 +10,18 @@ use linet_io::{IoContext, Readiness, Watermarks, WriteBuf};
 // ponytail: fixed; move it next to `Watermarks` when a protocol needs another value.
 const MAX_INPUT: usize = 64 * 1024;
 
+/// What `Conn` needs from a socket.
+pub trait Socket: Read + Write {
+    /// Tells the peer that no more bytes will come, after those already written.
+    fn finish(&mut self) -> io::Result<()>;
+}
+
+impl Socket for mio::net::TcpStream {
+    fn finish(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
 /// One client connection: a non-blocking socket and the bytes in transit.
 ///
 /// The event loop reports events with `set_ready`, then runs:
@@ -16,6 +29,7 @@ const MAX_INPUT: usize = 64 * 1024;
 /// ```text
 /// if conn.flush(wm)         { handler.on_writable(&mut conn.io(wm)) }
 /// while conn.read(&mut rbuf) { handler.on_data(&mut conn.io(wm)) }
+/// while conn.discard(&mut rbuf) {}
 /// ```
 ///
 /// Edge-triggered events arrive once, so `Conn` remembers them: a readiness flag is cleared
@@ -29,13 +43,15 @@ pub struct Conn<S> {
     input: Vec<u8>,
     out: WriteBuf,
     readiness: Readiness,
-    /// Graceful close requested: finished once `out` is empty.
+    /// Graceful close requested: send `out`, then `finish`, then wait for the peer's end.
     closing: bool,
+    /// `finish` was called on the socket.
+    end_sent: bool,
     /// Aborted by the handler, or the socket failed: finished now.
     stopped: bool,
 }
 
-impl<S: Read + Write> Conn<S> {
+impl<S: Socket> Conn<S> {
     /// Wraps a connected socket, which must already be non-blocking.
     pub fn new(sock: S) -> Self {
         Self {
@@ -45,6 +61,7 @@ impl<S: Read + Write> Conn<S> {
             // A new socket has room to write; it is readable once an event says so.
             readiness: Readiness::WRITABLE,
             closing: false,
+            end_sent: false,
             stopped: false,
         }
     }
@@ -71,21 +88,52 @@ impl<S: Read + Write> Conn<S> {
     /// True if the handler has something new to see: bytes, or the peer's end of stream.
     /// False if there is nothing to read now, or reading is not allowed.
     pub fn read(&mut self, buf: &mut [u8]) -> bool {
+        if self.closing || self.out.read_paused() || self.input.len() >= MAX_INPUT {
+            return false;
+        }
+        let Some(n) = self.receive(buf) else {
+            return false;
+        };
+        self.input.extend_from_slice(&buf[..n]);
+        true
+    }
+
+    /// Once a graceful close has sent everything: tells the peer, then reads once and throws
+    /// the bytes away. True if there may be more to throw away now.
+    ///
+    /// Closing a socket that has unread input makes the kernel send a reset, and the peer
+    /// can then lose output it has not read yet. So wait for the peer to finish first.
+    pub fn discard(&mut self, buf: &mut [u8]) -> bool {
+        if !self.closing || !self.out.is_empty() {
+            return false;
+        }
+        if !self.end_sent && !self.readiness.contains(Readiness::READ_CLOSED) {
+            self.end_sent = true;
+            self.input = Vec::new();
+            if self.sock.finish().is_err() {
+                self.abort();
+            }
+        }
+        self.receive(buf).is_some_and(|n| n > 0)
+    }
+
+    /// Reads once if an event allows it. `Some(0)` is the end of stream, `None` nothing now.
+    fn receive(&mut self, buf: &mut [u8]) -> Option<usize> {
         debug_assert!(
             !buf.is_empty(),
             "an empty buffer would look like end of stream"
         );
-        while self.can_read() {
+        while !self.stopped
+            && self.readiness.contains(Readiness::READABLE)
+            && !self.readiness.contains(Readiness::READ_CLOSED)
+        {
             match self.sock.read(buf) {
                 Ok(0) => {
                     self.readiness.remove(Readiness::READABLE);
                     self.readiness |= Readiness::READ_CLOSED;
-                    return true;
+                    return Some(0);
                 }
-                Ok(n) => {
-                    self.input.extend_from_slice(&buf[..n]);
-                    return true;
-                }
+                Ok(n) => return Some(n),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     self.readiness.remove(Readiness::READABLE);
                 }
@@ -93,7 +141,7 @@ impl<S: Read + Write> Conn<S> {
                 Err(_) => self.abort(),
             }
         }
-        false
+        None
     }
 
     /// Sends queued output if the socket is writable.
@@ -122,19 +170,15 @@ impl<S: Read + Write> Conn<S> {
     }
 
     /// True once the connection is over and can be dropped, which closes the socket.
-    // ponytail: closing with unread input makes the kernel send RST, which can cut off the
-    // last response; add a lingering close with the M2 error responses.
     pub fn is_finished(&self) -> bool {
-        self.stopped || (self.closing && self.out.is_empty())
+        let peer_done = self.readiness.contains(Readiness::READ_CLOSED);
+        self.stopped || (self.closing && self.out.is_empty() && peer_done)
     }
 
-    fn can_read(&self) -> bool {
-        self.readiness.contains(Readiness::READABLE)
-            && !self.readiness.contains(Readiness::READ_CLOSED)
-            && !self.closing
-            && !self.stopped
-            && !self.out.read_paused()
-            && self.input.len() < MAX_INPUT
+    /// True while only the peer's end of stream is missing. The peer may never send it, so
+    /// the event loop must limit this time.
+    pub fn is_lingering(&self) -> bool {
+        self.end_sent && !self.is_finished()
     }
 
     fn abort(&mut self) {
@@ -152,7 +196,7 @@ pub struct ConnIo<'a, S> {
     wm: Watermarks,
 }
 
-impl<S: Read + Write> IoContext for ConnIo<'_, S> {
+impl<S: Socket> IoContext for ConnIo<'_, S> {
     fn read_buf(&self) -> &[u8] {
         &self.conn.input
     }
@@ -232,6 +276,19 @@ mod tests {
         write_error: Option<ErrorKind>,
         room: usize,
         wire: Vec<u8>,
+        /// How often `finish` was called, and whether it fails.
+        finished: usize,
+        finish_fails: bool,
+    }
+
+    impl Socket for FakeSock {
+        fn finish(&mut self) -> io::Result<()> {
+            self.finished += 1;
+            if self.finish_fails {
+                return Err(ErrorKind::NotConnected.into());
+            }
+            Ok(())
+        }
     }
 
     impl Read for FakeSock {
@@ -374,18 +431,45 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_sends_queued_output_first() {
-        let mut c = conn([Ok(b"ignored")], 0);
+    fn shutdown_sends_queued_output_then_waits_for_the_peer() {
+        let mut c = conn([Ok(b"ignored"), Ok(b"")], 0);
+        let mut buf = [0; 16];
         c.io(WM).write(b"bye");
         c.io(WM).shutdown();
-        assert!(!c.is_finished());
-        assert!(!c.read(&mut [0; 16]));
+        assert!(!c.read(&mut buf)); // the handler sees no more input
+        assert!(!c.discard(&mut buf)); // output first
+        assert_eq!(c.sock.finished, 0);
 
         c.sock.room = 100;
         c.set_ready(Readiness::WRITABLE);
         assert!(!c.flush(WM)); // closing: the handler is not asked for more
-        assert!(c.is_finished());
         assert_eq!(c.sock.wire, b"bye");
+
+        assert!(c.discard(&mut buf)); // "ignored" is thrown away
+        assert!(c.is_lingering() && !c.is_finished());
+        assert!(c.io(WM).read_buf().is_empty());
+        assert!(!c.discard(&mut buf)); // the peer is done
+        assert!(c.is_finished() && !c.is_lingering());
+        assert_eq!(c.sock.finished, 1);
+    }
+
+    #[test]
+    fn shutdown_after_the_peer_is_done_finishes_at_once() {
+        let mut c = conn([Ok(b"")], 0);
+        assert!(c.read(&mut [0; 16]));
+        c.io(WM).shutdown();
+        assert!(c.is_finished());
+        assert!(!c.discard(&mut [0; 16]));
+        assert_eq!(c.sock.finished, 0); // closing the socket says the same
+    }
+
+    #[test]
+    fn shutdown_on_a_dead_socket_does_not_linger() {
+        let mut c = conn([], 0);
+        c.sock.finish_fails = true;
+        c.io(WM).shutdown();
+        assert!(!c.discard(&mut [0; 16]));
+        assert!(c.is_finished());
     }
 
     #[test]

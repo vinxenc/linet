@@ -27,7 +27,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [ ] `panic = "unwind"` + `catch_unwind` around the inline poll and request tasks (answer 500, clear `busy`).
 - [ ] Handler timeout on a timer wheel with a per-request sequence number checked in `complete`.
 - [ ] Keep-alive timeout, and header / body read timeout from the first byte (slowloris).
-- [ ] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
+- [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
 - [ ] Graceful shutdown on SIGTERM: stop accepting, drain with a deadline, close idle connections.
 - [ ] `AcceptPolicy` hook, `WorkerStats`, handler poll hook — each measured to cost nothing when unused.
 - [ ] Check the Feed API prototype's `drive` for the edge-triggered trap of step 3 (read paused at `WRITE_HIGH`, then fully flushed).
@@ -237,7 +237,7 @@ server.accept_policy(MaxConnections::new(50_000).then(AcceptRate::per_sec(2_000)
 - [ ] Switch the release profile from `panic = "abort"` to `panic = "unwind"`, and add `catch_unwind` around the inline poll (it runs while `Server` is mutably borrowed) and around request tasks.
 - [ ] Handler timeout on the timer wheel, answering 503, with a per-request sequence number checked in `complete()` alongside the generation.
 - [ ] Header and body read timeout, counted from the first byte of a request.
-- [ ] File-descriptor exhaustion: when `accept` fails with EMFILE/ENFILE, retry from a timer (the mio listener is edge-triggered and may not signal again).
+- [x] File-descriptor exhaustion: when `accept` fails with EMFILE/ENFILE, retry from a timer (the mio listener is edge-triggered and may not signal again).
 - [ ] Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests with a deadline, close idle connections.
 - [ ] `AcceptPolicy` hook, `WorkerStats`, and the handler poll hook, each measured to cost nothing when unused.
 

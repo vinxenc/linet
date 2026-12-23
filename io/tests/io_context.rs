@@ -22,7 +22,7 @@ impl FakeConn {
         Self {
             inbox: input.to_vec(),
             room,
-            readiness: Readiness::READABLE,
+            readiness: Readiness::READABLE | Readiness::WRITABLE,
             ..Self::default()
         }
     }
@@ -34,6 +34,9 @@ impl FakeConn {
         self.wire.extend_from_slice(&self.out.pending()[..n]);
         self.room -= n;
         self.out.consume(n, self.wm);
+        if self.out.is_empty() {
+            self.readiness |= Readiness::WRITABLE;
+        }
     }
 }
 
@@ -57,6 +60,9 @@ impl IoContext for FakeConn {
         };
         self.wire.extend_from_slice(&bytes[..n]);
         self.room -= n;
+        if n < bytes.len() {
+            self.readiness.remove(Readiness::WRITABLE);
+        }
         self.out.push(&bytes[n..], self.wm);
     }
 
@@ -93,7 +99,7 @@ impl ConnectionHandler for Echo {
     }
 }
 
-/// Waits for a full line, then replies with one piece now and one once there is room.
+/// Waits for a full line, then replies in two pieces; the second waits until there is room.
 #[derive(Default)]
 struct TwoPart {
     second_due: bool,
@@ -106,7 +112,11 @@ impl ConnectionHandler for TwoPart {
         };
         io.consume(end + 1);
         io.write(b"one ");
-        self.second_due = true;
+        if io.readiness().contains(Readiness::WRITABLE) {
+            io.write(b"two"); // all sent: `on_writable` will not be called
+        } else {
+            self.second_due = true;
+        }
     }
 
     fn on_writable(&mut self, io: &mut dyn IoContext) {
@@ -203,7 +213,7 @@ fn incomplete_input_is_offered_again_with_more() {
     c.inbox.extend_from_slice(b"y\n");
     h.on_data(&mut c);
     assert!(c.read_buf().is_empty());
-    assert_eq!(c.wire, b"one ");
+    assert_eq!(c.wire, b"one two");
 }
 
 #[test]
@@ -227,7 +237,7 @@ fn swapping_the_box_switches_protocol_on_a_live_connection() {
     // Bytes the old handler left unread belong to the new one.
     h = Box::new(Echo);
     h.on_data(&mut c);
-    assert_eq!(c.wire, b"one raw");
+    assert_eq!(c.wire, b"one tworaw");
 }
 
 #[test]

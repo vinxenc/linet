@@ -11,7 +11,7 @@ workspace = true
 linet-core = { path = "../core" }
 linet-io = { path = "../io" }
 mio = { version = "1.2", features = ["net", "os-poll"] }
-tokio = { version = "1.55", features = ["net", "rt"] }
+tokio = { version = "1.55", features = ["net", "rt", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.55", features = ["io-util", "macros", "time"] }
+tokio = { version = "1.55", features = ["io-util", "macros"] }

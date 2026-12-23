@@ -34,7 +34,7 @@ fn echoes_20_mb_to_a_slow_reader() {
         .unwrap(); // a stuck server fails the test instead of hanging it
     thread::spawn(|| {
         tokio::runtime::Builder::new_current_thread()
-            .enable_io()
+            .enable_all()
             .build()
             .unwrap()
             .block_on(serve(listener, Watermarks::default(), || Box::new(Echo)))

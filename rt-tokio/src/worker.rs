@@ -8,16 +8,21 @@ use mio::event::Event;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 use tokio::io::unix::AsyncFd;
+use tokio::time::{Instant, timeout_at};
 
 use crate::Conn;
 
 /// Never a connection: that would need 2^32 of them open at once.
 const LISTENER: Token = Token(usize::MAX);
-/// Events handled before other tasks on this thread get a turn. Tiny in unit tests, so that
-/// a few connections already need several batches.
+/// Per turn, at most this many events, accepted clients and driven connections; then other
+/// tasks on this thread run. Tiny in unit tests, so that a few clients need several turns.
 const EVENTS_CAP: usize = if cfg!(test) { 2 } else { 256 };
 /// Reads from one connection before the others get a turn.
 const READS_CAP: usize = 16;
+/// How long a closing connection waits for the peer to finish.
+const LINGER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+/// Pause before accepting again when it failed, e.g. out of file descriptors.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// Size of the read buffer shared by all connections of a worker.
 const READ_BUF: usize = 16 * 1024;
 
@@ -29,6 +34,8 @@ struct Slot {
     watching_write: bool,
     /// Already in `Worker::queue`.
     queued: bool,
+    /// Already in `Worker::lingering`.
+    lingering: bool,
 }
 
 /// Budget per connection, generation included; the handler's own data comes on top.
@@ -36,10 +43,18 @@ const _: () = assert!(size_of::<(u32, Slot)>() <= 128);
 
 struct Worker<F> {
     listener: TcpListener,
+    /// Clients may be waiting: `accept` has not answered `WouldBlock` since the last event.
+    can_accept: bool,
+    /// When to accept again after a failure.
+    accept_retry: Option<Instant>,
     registry: Registry,
     conns: GenSlab<Slot>,
     /// Connections with something to do, each at most once.
     queue: VecDeque<Handle>,
+    /// Closing connections and when to give up on them, soonest first.
+    // ponytail: a connection that finishes sooner stays listed (as a stale handle) until its
+    // time is up; use the timer wheel when it exists.
+    lingering: VecDeque<(Instant, Handle)>,
     rbuf: Box<[u8]>,
     wm: Watermarks,
     new_handler: F,
@@ -51,7 +66,7 @@ struct Worker<F> {
 /// itself fails. Dropping the future closes every connection without calling `on_close`.
 ///
 /// # Panics
-/// If called outside a tokio runtime with I/O enabled.
+/// If called outside a tokio runtime with I/O and time enabled.
 pub async fn serve<F>(
     listener: std::net::TcpListener,
     wm: Watermarks,
@@ -60,6 +75,8 @@ pub async fn serve<F>(
 where
     F: FnMut() -> Box<dyn ConnectionHandler>,
 {
+    // Panics now if the runtime has no timer, not at the first deadline hours later.
+    drop(tokio::time::sleep(Duration::ZERO));
     listener.set_nonblocking(true)?;
     let mut listener = TcpListener::from_std(listener);
     let poll = Poll::new()?;
@@ -67,9 +84,12 @@ where
         .register(&mut listener, LISTENER, Interest::READABLE)?;
     let mut worker = Worker {
         listener,
+        can_accept: false,
+        accept_retry: None,
         registry: poll.registry().try_clone()?,
         conns: GenSlab::new(),
         queue: VecDeque::new(),
+        lingering: VecDeque::new(),
         rbuf: vec![0; READ_BUF].into(),
         wm,
         new_handler,
@@ -78,6 +98,15 @@ where
     let mut poll = watch(poll)?;
     let mut events = Events::with_capacity(EVENTS_CAP);
     loop {
+        if let Some(at) = worker.next_deadline()
+            && timeout_at(at, poll.readable()).await.is_err()
+        {
+            // No event, but something is due.
+            while worker.turn(poll.get_mut(), &mut events)? {
+                tokio::task::yield_now().await;
+            }
+            continue;
+        }
         // Sleeps until mio has events; returns at once while the ready flag is still set.
         let mut guard = poll.readable_mut().await?;
         let more = worker.turn(guard.get_inner_mut(), &mut events)?;
@@ -110,40 +139,71 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(true),
             Err(e) => return Err(e),
         }
+        self.run_deadlines();
         let mut count = 0;
         for event in events.iter() {
             count += 1;
             if event.token() == LISTENER {
-                self.accept();
+                // While waiting to retry, accepting would only fail again, and on macOS each
+                // failure drops a waiting client. The retry covers this event too.
+                self.can_accept = self.accept_retry.is_none();
             } else {
                 self.wake(Handle::from_token(event.token().0), readiness(event));
             }
         }
+        self.accept();
         // Only what is queued now: a busy connection queues itself again for the next turn.
-        for _ in 0..self.queue.len() {
+        for _ in 0..self.queue.len().min(EVENTS_CAP) {
             if let Some(handle) = self.queue.pop_front() {
                 self.drive(handle);
             }
         }
         // A full batch may have left events behind, and they are not reported to tokio again.
-        Ok(count == EVENTS_CAP || !self.queue.is_empty())
+        Ok(count == EVENTS_CAP || self.can_accept || !self.queue.is_empty())
     }
 
-    /// Accepts until `WouldBlock`: one event can stand for many connections.
+    /// The next moment at which something must happen without an event.
+    fn next_deadline(&self) -> Option<Instant> {
+        let linger = self.lingering.front().map(|&(at, _)| at);
+        linger.into_iter().chain(self.accept_retry).min()
+    }
+
+    /// Does what is due: accept again, give up on peers that never finish.
+    fn run_deadlines(&mut self) {
+        if self.next_deadline().is_none() {
+            return; // the usual case: do not even read the clock
+        }
+        let now = Instant::now();
+        if self.accept_retry.is_some_and(|at| at <= now) {
+            self.accept_retry = None;
+            self.can_accept = true;
+        }
+        while let Some((_, handle)) = self.lingering.pop_front_if(|(at, _)| *at <= now) {
+            self.close(handle);
+        }
+    }
+
+    /// Accepts up to `EVENTS_CAP` clients: one event can stand for many of them.
     fn accept(&mut self) {
-        loop {
+        for _ in 0..EVENTS_CAP {
+            if !self.can_accept {
+                return;
+            }
             match self.listener.accept() {
                 Ok((sock, _)) => self.open(sock),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.can_accept = false,
                 // Only this client is gone; others may be waiting behind it.
                 Err(e)
                     if matches!(
                         e.kind(),
                         ErrorKind::ConnectionAborted | ErrorKind::Interrupted
                     ) => {}
-                // ponytail: out of file descriptors. Clients already waiting are accepted
-                // only once another one connects; retry from the timer wheel when it exists.
-                Err(_) => return,
+                // Out of file descriptors, usually. No event will come for the clients that
+                // are already waiting, so try again later.
+                Err(_) => {
+                    self.can_accept = false;
+                    self.accept_retry = Some(Instant::now() + ACCEPT_RETRY);
+                }
             }
         }
     }
@@ -155,6 +215,7 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             handler: (self.new_handler)(),
             watching_write: false,
             queued: false,
+            lingering: false,
         });
         self.watch_conn(handle, true);
     }
@@ -209,12 +270,19 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             handler.on_data(&mut conn.io(self.wm));
             reads += 1;
         }
+        while reads < READS_CAP && conn.discard(&mut self.rbuf) {
+            reads += 1;
+        }
 
         if conn.is_finished() {
             self.close(handle);
             return;
         }
         let wants_write = conn.wants_write();
+        if conn.is_lingering() && !slot.lingering {
+            slot.lingering = true;
+            self.lingering.push_back((Instant::now() + LINGER, handle));
+        }
         if reads == READS_CAP {
             slot.queued = true;
             self.queue.push_back(handle);
@@ -386,6 +454,92 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[test]
+    #[should_panic(expected = "timers are disabled")]
+    fn a_runtime_without_timers_is_refused_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = serve(
+            listener,
+            Watermarks::default(),
+            || Box::new(Echo::default()),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _ = runtime.block_on(async {
+            // Without the check, `serve` would just wait for clients.
+            tokio::select! { result = server => result, () = tokio::task::yield_now() => Ok(()) }
+        });
+    }
+
+    #[tokio::test]
+    async fn clients_that_connect_all_at_once_are_all_accepted() {
+        with_server(&Echo::default(), async |addr| {
+            // Blocking connects: the server cannot run in between, so they pile up.
+            let mut clients: Vec<_> = (0..EVENTS_CAP * 5)
+                .map(|_| {
+                    let c = std::net::TcpStream::connect(addr).unwrap();
+                    c.set_nonblocking(true).unwrap();
+                    Client::from_std(c).unwrap()
+                })
+                .collect();
+            // Last one first: no other client may wake the server up on its behalf.
+            for c in clients.iter_mut().rev() {
+                echo_once(c, b"hello").await;
+            }
+        })
+        .await;
+    }
+
+    /// Answers the first bytes with `ANSWER` and closes, whatever else the client sends.
+    struct Reject(Rc<Cell<usize>>);
+
+    static ANSWER: [u8; 200_000] = [7; 200_000];
+
+    impl ConnectionHandler for Reject {
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            io.write(&ANSWER);
+            io.shutdown();
+        }
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+
+        fn on_close(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_early_does_not_cut_off_the_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = Rc::new(Cell::new(0));
+        let server = serve(listener, Watermarks::default(), || {
+            Box::new(Reject(closed.clone()))
+        });
+        let client = async {
+            let mut c = Client::connect(addr).await.unwrap();
+            for _ in 0..50 {
+                c.write_all(&[1; 10_000]).await.unwrap(); // never read by the handler
+                tokio::task::yield_now().await;
+            }
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            assert!(got == ANSWER, "got {} bytes", got.len());
+
+            // `c` stays open: the server gives up on it after `LINGER`.
+            assert_eq!(closed.get(), 0);
+            while closed.get() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), client) => out.expect("client is stuck"),
+        }
     }
 
     #[tokio::test]
