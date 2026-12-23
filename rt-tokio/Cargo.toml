@@ -11,6 +11,8 @@ workspace = true
 linet-core = { path = "../core" }
 linet-io = { path = "../io" }
 mio = { version = "1.2", features = ["net", "os-poll"] }
+# `all` unlocks `set_reuse_port`, which the standard library does not offer.
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.55", features = ["net", "rt", "time"] }
 
 [dev-dependencies]

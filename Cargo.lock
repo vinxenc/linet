@@ -36,6 +36,7 @@ dependencies = [
  "linet-core",
  "linet-io",
  "mio",
+ "socket2",
  "tokio",
 ]
 

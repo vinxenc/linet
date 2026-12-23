@@ -550,12 +550,12 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Create the Cargo workspace with `core` and `http` (shared lints, release profile).
 - [x] CI on Linux for `core`, `io` and `rt-tokio`: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
 - [x] Add the `io` crate.
-- [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers) and `serve` (the event loop of one worker); several workers below.
+- [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
 - [ ] Add the remaining crates following the repository layout: `proto/h1`, `server`, `router`, `framework` (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, clippy for every crate, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
-- [ ] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker.
+- [x] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker. The first worker to fail ends `run`; stopping the others waits for graceful shutdown.
 - [x] Event loop (Linux): move the feed prototype’s `server.rs` into `rt-tokio`. The worker owns a mio `Poll`, client sockets are registered through mio’s `Registry` (always edge-triggered), and only the poll fd goes to tokio via `AsyncFd`. One task per worker drains events.
 - [ ] Event loop (macOS): the same code, mio uses kqueue; run the tests there in CI. Event loop (Windows): fallback of one task per connection, as in `m0.rs`.
 - [x] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved. Also caps the reads per connection (`READS_CAP`), so one client that never pauses cannot hold the thread.

@@ -1,4 +1,4 @@
-//! Echo server. Run it, then talk to it from another terminal:
+//! Echo server with one worker per core. Run it, then talk to it from another terminal:
 //!
 //! ```sh
 //! cargo run --release -p linet-rt-tokio --example echo
@@ -6,10 +6,10 @@
 //! ```
 
 use std::io;
-use std::net::TcpListener;
+use std::thread;
 
 use linet_io::{ConnectionHandler, IoContext, Readiness, Watermarks};
-use linet_rt_tokio::serve;
+use linet_rt_tokio::{bind, run, serve};
 
 struct Echo;
 
@@ -29,10 +29,10 @@ impl ConnectionHandler for Echo {
 }
 
 fn main() -> io::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:8080")?;
-    println!("echo listening on {}", listener.local_addr()?);
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(serve(listener, Watermarks::default(), || Box::new(Echo)))
+    let workers = thread::available_parallelism()?;
+    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
+    println!("echo listening on 127.0.0.1:8080 with {workers} workers");
+    run(listeners, |listener| {
+        serve(listener, Watermarks::default(), || Box::new(Echo))
+    })
 }
