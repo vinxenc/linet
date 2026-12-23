@@ -33,7 +33,12 @@ fn starved_server() {
             .unwrap()
             .block_on(serve(listener, Watermarks::default(), || Box::new(Echo)))
     });
-    thread::sleep(Duration::from_millis(100)); // let the server open what it needs
+    // An answer proves that the server is up and has opened all it needs. The probe stays
+    // connected, so that no descriptor is freed later.
+    let mut probe = TcpStream::connect(addr).unwrap();
+    probe.write_all(b"x").unwrap();
+    probe.read_exact(&mut [0]).unwrap();
+
     let mut files = Vec::new();
     while let Ok(file) = File::open("/dev/null") {
         files.push(file);
