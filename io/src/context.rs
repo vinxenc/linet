@@ -2,8 +2,8 @@ use crate::Readiness;
 
 /// What a connection handler may do with its connection's I/O.
 ///
-/// A backend (`rt-tokio`, later `rt-uring`) implements this; the connection loop in
-/// `server` hands `&mut dyn IoContext` to the active handler, which never sees the socket.
+/// A backend (`rt-tokio`, later `rt-uring`) implements this and lends it as
+/// `&mut dyn IoContext` to the active `ConnectionHandler`, which never sees the socket.
 pub trait IoContext {
     /// Bytes received and not consumed yet, oldest first.
     fn read_buf(&self) -> &[u8];
