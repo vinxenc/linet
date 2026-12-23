@@ -59,17 +59,21 @@ where
     let (done, results) = mpsc::channel();
     for (i, listener) in listeners.into_iter().enumerate() {
         let (worker, done) = (worker.clone(), done.clone());
+        let rt = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         thread::Builder::new()
             .name(format!("linet-worker-{i}"))
             .spawn(move || {
                 // Nothing the worker used is touched again after a panic.
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    let rt = runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
                     LocalSet::new().block_on(&rt, async { worker(listener).await })
                 }));
                 let _ = done.send(result); // fails if `run` has already returned
+                // Waits for `spawn_blocking` work, so only after a failure is reported.
+                // `done` goes last: without a failure, `run` waits for that work too.
+                drop(rt);
+                drop(done);
             })?;
     }
     drop(done); // or `results` would never end
@@ -84,6 +88,8 @@ mod tests {
     use std::cell::Cell;
     use std::future::pending;
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use super::*;
 
@@ -153,5 +159,49 @@ mod tests {
     #[should_panic(expected = "worker bug")]
     fn a_panic_is_passed_on_while_other_workers_run() {
         let _ = run_with_one_failure(|| panic!("worker bug"));
+    }
+
+    /// Runs one worker that ends with `end` while its blocking task still runs. Returns what
+    /// `run` did, and whether the blocking task was still running after it.
+    fn run_with_blocking_work(
+        end: fn() -> io::Result<()>,
+    ) -> (thread::Result<io::Result<()>>, bool) {
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(Some(released)));
+        let result = catch_unwind(|| {
+            run(listeners(1), move |_| async move {
+                let released = released.lock().unwrap().take().unwrap();
+                let (start, started) = mpsc::channel();
+                tokio::task::spawn_blocking(move || {
+                    start.send(()).unwrap();
+                    let _ = released.recv_timeout(Duration::from_secs(1));
+                });
+                started.recv().unwrap(); // a task that has not started would be cancelled
+                end()
+            })
+        });
+        // Fails if the task has ended and dropped its receiver.
+        (result, release.send(()).is_ok())
+    }
+
+    #[test]
+    fn an_error_does_not_wait_for_blocking_work() {
+        let (result, running) = run_with_blocking_work(|| Err(io::Error::other("no database")));
+        assert_eq!(result.unwrap().unwrap_err().to_string(), "no database");
+        assert!(running);
+    }
+
+    #[test]
+    fn a_panic_does_not_wait_for_blocking_work() {
+        let (result, running) = run_with_blocking_work(|| panic!("worker bug"));
+        assert!(result.is_err());
+        assert!(running);
+    }
+
+    #[test]
+    fn a_worker_that_ends_well_finishes_its_blocking_work() {
+        let (result, running) = run_with_blocking_work(|| Ok(()));
+        result.unwrap().unwrap();
+        assert!(!running);
     }
 }
