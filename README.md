@@ -548,10 +548,10 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 #### M0. Foundations and the I/O layer
 
 - [x] Create the Cargo workspace with `core` and `http` (shared lints, release profile).
-- [x] CI on Linux for `core`, `io` and `rt-tokio`: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
+- [x] CI on Linux for `core`, `io`, `rt-tokio` and `proto/h1`: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
 - [x] Add the `io` crate.
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
-- [ ] Add the remaining crates following the repository layout: `proto/h1`, `server`, `router`, `framework` (other crates wait for their milestone).
+- [ ] Add the remaining crates following the repository layout: `server`, `router`, `framework` (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, clippy for every crate, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
@@ -570,7 +570,8 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 #### M1. HTTP/1.1 parser and a fixed response
 
 - [ ] Incremental sans-IO parser: stores offsets, header array on the stack, `memchr` to find `\r\n`.
-- [ ] Request line and header validation: token characters, no whitespace before `:`, reject obs-fold and control characters.
+- [x] Request line (`proto/h1`): token method, visible-ASCII target, HTTP/1.x; one space between parts, no bare LF.
+- [ ] Header validation: token characters, no whitespace before `:`, reject obs-fold and control characters.
 - [ ] Response serializer, `Date` header cached per second, `Content-Length`.
 - [ ] Keep-alive, HTTP/1.0, `Connection: close`; pipelined requests answered in order.
 - [ ] Byte-split tests at every position, differential tests against `httparse`, first `cargo-fuzz` target.
