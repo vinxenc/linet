@@ -17,8 +17,10 @@ const LISTENER: Token = Token(usize::MAX);
 /// Per turn, at most this many events, accepted clients and driven connections; then other
 /// tasks on this thread run. Tiny in unit tests, so that a few clients need several turns.
 const EVENTS_CAP: usize = if cfg!(test) { 2 } else { 256 };
-/// Reads from one connection before the others get a turn.
-const READS_CAP: usize = 16;
+/// Reads from one connection before the others get a turn. Low, because one read can hold
+/// hundreds of pipelined requests. Not 1: then every read would cost an extra turn, also the
+/// usual short one that drains the socket.
+const READS_CAP: usize = 2;
 /// How long a closing connection waits for the peer to finish. A peer still sending after
 /// that gets a reset and may lose the end of the output; without a limit it could hold the
 /// connection forever.
@@ -159,7 +161,9 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                 // failure drops a waiting client. The retry covers this event too.
                 self.can_accept = self.accept_retry.is_none();
             } else {
-                self.wake(Handle::from_token(event.token().0), readiness(event));
+                let hung_up = event.is_read_closed() || event.is_error();
+                let handle = Handle::from_token(event.token().0);
+                self.wake(handle, readiness(event), hung_up);
             }
         }
         self.accept();
@@ -254,11 +258,14 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     }
 
     /// Records an event and queues its connection. A stale handle is ignored.
-    fn wake(&mut self, handle: Handle, ready: Readiness) {
+    fn wake(&mut self, handle: Handle, ready: Readiness, hung_up: bool) {
         let Some(slot) = self.conns.get_mut(handle) else {
             return;
         };
         slot.conn.set_ready(ready);
+        if hung_up {
+            slot.conn.set_hung_up();
+        }
         if !slot.queued {
             slot.queued = true;
             self.queue.push_back(handle);
@@ -274,11 +281,13 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         let Slot { conn, handler, .. } = slot;
 
         if conn.flush(self.wm) {
-            handler.on_writable(&mut conn.io(self.wm));
+            handler.on_writable(&mut conn.io(self.wm, &[]));
         }
         let mut reads = 0;
-        while reads < READS_CAP && conn.read(&mut self.rbuf) {
-            handler.on_data(&mut conn.io(self.wm));
+        while reads < READS_CAP
+            && let Some(new) = conn.read(&mut self.rbuf)
+        {
+            handler.on_data(&mut conn.io(self.wm, new));
             reads += 1;
         }
         while reads < READS_CAP && conn.discard(&mut self.rbuf) {
@@ -312,11 +321,11 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     }
 }
 
-/// What an event means for `Conn`. Hang-ups and errors count as ready, so that the next read
-/// or write runs into them.
+/// What an event means for `Conn`, apart from `set_hung_up`. Errors count as writable, so that
+/// the next write runs into them.
 fn readiness(event: &Event) -> Readiness {
     let mut ready = Readiness::EMPTY;
-    if event.is_readable() || event.is_read_closed() || event.is_error() {
+    if event.is_readable() {
         ready |= Readiness::READABLE;
     }
     if event.is_writable() || event.is_write_closed() || event.is_error() {
@@ -468,6 +477,48 @@ mod tests {
         .await;
     }
 
+    /// Counts the bytes it gets, and answers nothing.
+    struct Count(Rc<Cell<usize>>);
+
+    impl ConnectionHandler for Count {
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            let n = io.read_buf().len();
+            io.consume(n);
+            self.0.set(self.0.get() + n);
+        }
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+    }
+
+    #[test]
+    fn one_turn_takes_a_limited_amount_from_one_connection() {
+        const SENT: usize = 8 * READ_BUF;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let sender = thread::spawn(move || {
+            client.write_all(&[0; SENT]).unwrap();
+            client // open until the end: a hang-up would be an event
+        });
+        let got = Rc::new(Cell::new(0));
+        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), || {
+            Box::new(Count(got.clone())) as Box<dyn ConnectionHandler>
+        })
+        .unwrap();
+        let mut events = Events::with_capacity(EVENTS_CAP);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while got.get() < SENT {
+            assert!(
+                Instant::now() < deadline,
+                "only {} bytes arrived",
+                got.get()
+            );
+            let before = got.get();
+            worker.turn(&mut poll, &mut events).unwrap();
+            assert!(got.get() - before <= 2 * READ_BUF);
+        }
+        drop(sender.join().unwrap());
+    }
+
     #[test]
     fn one_turn_accepts_and_drives_a_fixed_number_of_connections() {
         const CLIENTS: usize = EVENTS_CAP * 5;
@@ -499,7 +550,7 @@ mod tests {
                 key: i,
                 generation: i,
             };
-            worker.wake(handle, Readiness::READABLE);
+            worker.wake(handle, Readiness::READABLE, false);
         }
         while !worker.queue.is_empty() {
             let before = worker.queue.len();

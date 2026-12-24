@@ -1,0 +1,19 @@
+[package]
+name = "linet-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Why: docs/adr/0002-httpdate.md
+httpdate = "1"
+linet-h1 = { path = "../proto/h1" }
+linet-http = { path = "../http" }
+linet-io = { path = "../io" }
+
+[dev-dependencies]
+linet-rt-tokio = { path = "../rt-tokio" }
+tokio = { version = "1.55", features = ["rt"] }

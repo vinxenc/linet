@@ -1,7 +1,10 @@
 //! linet-h1: sans-IO HTTP/1.1 protocol code.
 //!
-//! Works on byte slices only: no socket, no runtime, no dependency on the I/O layer.
+//! Works on byte slices only: no socket, no runtime, no clock, no dependency on the I/O layer.
 
-mod request_line;
+mod head;
+mod response;
 
-pub use request_line::{ParseError, RequestLine, Version, parse_request_line};
+pub use head::{Head, parse_head};
+pub use httparse::{EMPTY_HEADER, Error, Header};
+pub use response::ResponseHead;
