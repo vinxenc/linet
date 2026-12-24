@@ -9,7 +9,7 @@ pub enum Version {
     Http11,
 }
 
-/// Why a request line was refused. The connection cannot be reused after any of these.
+/// Why a request head was refused. The connection cannot be reused after any of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
     /// The method is empty, or has a byte that is not allowed in a token.
@@ -20,6 +20,13 @@ pub enum ParseError {
     Version,
     /// Well formed, but not HTTP/1.x (answered with 505, not 400).
     UnsupportedVersion,
+    /// A header name is empty, has a byte that is not allowed in a token, or is not followed
+    /// by a colon at once. Also a folded line (it starts with a space).
+    HeaderName,
+    /// A header value has a control character, or does not end with CRLF.
+    HeaderValue,
+    /// More headers than the caller has room for (answered with 431, not 400).
+    TooManyHeaders,
 }
 
 /// A parsed request line. The ranges are offsets into the buffer that was parsed, so this
@@ -97,15 +104,31 @@ pub fn parse_request_line(buf: &[u8]) -> Result<Option<RequestLine>, ParseError>
 }
 
 /// Index of the first byte from `start` on that is not `allowed`; `None` if `buf` ends first.
-fn find_end(buf: &[u8], start: usize, allowed: fn(u8) -> bool) -> Option<usize> {
+pub(crate) fn find_end(buf: &[u8], start: usize, allowed: impl Fn(u8) -> bool) -> Option<usize> {
     let len = buf[start..].iter().position(|&b| !allowed(b))?;
     Some(start + len)
 }
 
 /// `tchar` of RFC 9110 section 5.6.2.
-fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+pub(crate) fn is_token_byte(b: u8) -> bool {
+    TOKEN_BYTES[usize::from(b)]
 }
+
+/// A table, because this runs for every byte of every header name.
+const TOKEN_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0u8;
+    while b < 128 {
+        table[b as usize] = b.is_ascii_alphanumeric();
+        b += 1;
+    }
+    let mut marks: &[u8] = b"!#$%&'*+-.^_`|~";
+    while let [mark, rest @ ..] = marks {
+        table[*mark as usize] = true;
+        marks = rest;
+    }
+    table
+};
 
 /// Unit tests: which bytes are accepted, and which error each bad line gives.
 #[cfg(test)]
@@ -147,6 +170,14 @@ mod tests {
     fn unknown_methods_are_valid() {
         let line = parse_request_line(b"M-SEARCH * HTTP/1.1\r\n");
         assert_eq!(line.unwrap().unwrap().method, 0..8);
+    }
+
+    #[test]
+    fn token_bytes() {
+        for b in 0..=u8::MAX {
+            let allowed = b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            assert_eq!(is_token_byte(b), allowed, "{b:#x}");
+        }
     }
 
     #[test]
