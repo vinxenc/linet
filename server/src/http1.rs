@@ -57,7 +57,7 @@ impl Response {
 /// Create it on the worker's thread and call [`handler`](Self::handler) for each connection:
 /// they share the function that answers, the current date and an output buffer.
 ///
-/// Requests with a body are refused with 501 until bodies are supported.
+/// Requests with a body are refused with 501 until bodies are supported, and so is `CONNECT`.
 // ponytail: `respond` is synchronous and returns the whole body; the `Service` trait of
 // milestone M3 replaces it.
 pub struct Http1<F>(Rc<Shared<F>>);
@@ -150,6 +150,9 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             };
             let head = match parsed {
                 Ok(Some(head)) if head.has_body() => Err(Status::NOT_IMPLEMENTED),
+                // A 2xx answer would open a tunnel (RFC 9110 section 9.3.6): a proxy in front
+                // would then pass on requests it has not checked, and we would answer them.
+                Ok(Some(head)) if head.method == "CONNECT" => Err(Status::NOT_IMPLEMENTED),
                 Ok(Some(head)) => Ok(head),
                 Ok(None) if buf.len() < MAX_HEAD => {
                     self.scanned = buf.len() as u32;
@@ -168,7 +171,9 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                         status,
                         ..Response::text(status.reason())
                     };
-                    write_response(out, &response, &date, Some("close"), true);
+                    // Looks at the bytes, because a head that was refused has no method.
+                    let with_body = !buf.starts_with(b"HEAD ");
+                    write_response(out, &response, &date, Some("close"), with_body);
                     // Where the next request would start is unknown: drop everything.
                     return (input.len(), Stop::Close);
                 }
@@ -198,6 +203,9 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
         // Hold back while output is queued: a small request can ask for a large response, so
         // a client that does not read could otherwise fill the memory. `on_writable` goes on.
         while io.readiness().contains(Readiness::WRITABLE) {
+            if io.readiness().contains(Readiness::READ_CLOSED) {
+                self.scanned = 0; // no line will end any more: parse what is left as it is
+            }
             let (used, stop) = self.answer(io.read_buf(), &mut out);
             io.consume(used);
             io.write(&out);
@@ -436,6 +444,18 @@ mod tests {
     fn head_gets_the_length_but_no_body() {
         let (output, _) = serve(b"HEAD /a HTTP/1.1\r\n\r\n");
         assert!(output.ends_with("Content-Length: 7\r\n\r\n"), "{output}");
+        // Also when the request is refused, whether or not its head could be parsed.
+        for request in [
+            &b"HEAD / HTTP/1.1\r\nContent-Length: 1\r\n\r\nx"[..],
+            b"HEAD / HTTP/1.1\r\nA : b\r\n\r\n",
+            b"HEAD / HTTP/2.0\r\n\r\n",
+        ] {
+            let (output, closed) = serve(request);
+            assert!(closed && output.ends_with("\r\n\r\n"), "{output}");
+            assert!(!output.contains("Content-Length: 0"), "{output}");
+        }
+        let (output, _) = serve(b"GET / HTTP/2.0\r\n\r\n");
+        assert!(output.ends_with("HTTP Version Not Supported"), "{output}");
     }
 
     #[test]
@@ -450,6 +470,7 @@ mod tests {
                 b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
                 501,
             ),
+            (b"CONNECT a:443 HTTP/1.1\r\n\r\n", 501),
         ] {
             assert_eq!(status(request), (expected, true), "{request:?}");
         }
@@ -491,6 +512,25 @@ mod tests {
             echo_target().on_data(&mut io);
             let output = String::from_utf8(io.output).unwrap();
             assert_eq!(output.matches("200 OK").count(), answers);
+            assert!(io.closing);
+        }
+    }
+
+    #[test]
+    fn a_bad_byte_in_an_unfinished_line_is_refused_at_the_end_of_stream() {
+        for (second, answer) in [(&b"\0"[..], "HTTP/1.1 400 "), (b"E", "")] {
+            let mut io = fake_io(usize::MAX);
+            let mut handler = echo_target();
+            io.input = b"G".to_vec();
+            handler.on_data(&mut io);
+            io.input.extend_from_slice(second); // no line ended, so not parsed again yet
+            handler.on_data(&mut io);
+            assert!(io.output.is_empty() && !io.closing);
+            io.readiness |= Readiness::READ_CLOSED;
+            handler.on_data(&mut io);
+            let output = String::from_utf8(io.output).unwrap();
+            assert!(output.starts_with(answer), "{output}");
+            assert_eq!(output.is_empty(), answer.is_empty());
             assert!(io.closing);
         }
     }

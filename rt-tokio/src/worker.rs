@@ -17,8 +17,10 @@ const LISTENER: Token = Token(usize::MAX);
 /// Per turn, at most this many events, accepted clients and driven connections; then other
 /// tasks on this thread run. Tiny in unit tests, so that a few clients need several turns.
 const EVENTS_CAP: usize = if cfg!(test) { 2 } else { 256 };
-/// Reads from one connection before the others get a turn.
-const READS_CAP: usize = 16;
+/// Reads from one connection before the others get a turn. Low, because one read can hold
+/// hundreds of pipelined requests. Not 1: then every read would cost an extra turn, also the
+/// usual short one that drains the socket.
+const READS_CAP: usize = 2;
 /// How long a closing connection waits for the peer to finish. A peer still sending after
 /// that gets a reset and may lose the end of the output; without a limit it could hold the
 /// connection forever.
@@ -473,6 +475,48 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// Counts the bytes it gets, and answers nothing.
+    struct Count(Rc<Cell<usize>>);
+
+    impl ConnectionHandler for Count {
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            let n = io.read_buf().len();
+            io.consume(n);
+            self.0.set(self.0.get() + n);
+        }
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+    }
+
+    #[test]
+    fn one_turn_takes_a_limited_amount_from_one_connection() {
+        const SENT: usize = 8 * READ_BUF;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let sender = thread::spawn(move || {
+            client.write_all(&[0; SENT]).unwrap();
+            client // open until the end: a hang-up would be an event
+        });
+        let got = Rc::new(Cell::new(0));
+        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), || {
+            Box::new(Count(got.clone())) as Box<dyn ConnectionHandler>
+        })
+        .unwrap();
+        let mut events = Events::with_capacity(EVENTS_CAP);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while got.get() < SENT {
+            assert!(
+                Instant::now() < deadline,
+                "only {} bytes arrived",
+                got.get()
+            );
+            let before = got.get();
+            worker.turn(&mut poll, &mut events).unwrap();
+            assert!(got.get() - before <= 2 * READ_BUF);
+        }
+        drop(sender.join().unwrap());
     }
 
     #[test]
