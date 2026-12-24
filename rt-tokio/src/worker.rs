@@ -159,7 +159,9 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                 // failure drops a waiting client. The retry covers this event too.
                 self.can_accept = self.accept_retry.is_none();
             } else {
-                self.wake(Handle::from_token(event.token().0), readiness(event));
+                let hung_up = event.is_read_closed() || event.is_error();
+                let handle = Handle::from_token(event.token().0);
+                self.wake(handle, readiness(event), hung_up);
             }
         }
         self.accept();
@@ -254,11 +256,14 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     }
 
     /// Records an event and queues its connection. A stale handle is ignored.
-    fn wake(&mut self, handle: Handle, ready: Readiness) {
+    fn wake(&mut self, handle: Handle, ready: Readiness, hung_up: bool) {
         let Some(slot) = self.conns.get_mut(handle) else {
             return;
         };
         slot.conn.set_ready(ready);
+        if hung_up {
+            slot.conn.set_hung_up();
+        }
         if !slot.queued {
             slot.queued = true;
             self.queue.push_back(handle);
@@ -274,11 +279,13 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         let Slot { conn, handler, .. } = slot;
 
         if conn.flush(self.wm) {
-            handler.on_writable(&mut conn.io(self.wm));
+            handler.on_writable(&mut conn.io(self.wm, &[]));
         }
         let mut reads = 0;
-        while reads < READS_CAP && conn.read(&mut self.rbuf) {
-            handler.on_data(&mut conn.io(self.wm));
+        while reads < READS_CAP
+            && let Some(new) = conn.read(&mut self.rbuf)
+        {
+            handler.on_data(&mut conn.io(self.wm, new));
             reads += 1;
         }
         while reads < READS_CAP && conn.discard(&mut self.rbuf) {
@@ -312,11 +319,11 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     }
 }
 
-/// What an event means for `Conn`. Hang-ups and errors count as ready, so that the next read
-/// or write runs into them.
+/// What an event means for `Conn`, apart from `set_hung_up`. Errors count as writable, so that
+/// the next write runs into them.
 fn readiness(event: &Event) -> Readiness {
     let mut ready = Readiness::EMPTY;
-    if event.is_readable() || event.is_read_closed() || event.is_error() {
+    if event.is_readable() {
         ready |= Readiness::READABLE;
     }
     if event.is_writable() || event.is_write_closed() || event.is_error() {
@@ -499,7 +506,7 @@ mod tests {
                 key: i,
                 generation: i,
             };
-            worker.wake(handle, Readiness::READABLE);
+            worker.wake(handle, Readiness::READABLE, false);
         }
         while !worker.queue.is_empty() {
             let before = worker.queue.len();
