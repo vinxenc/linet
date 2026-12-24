@@ -1,0 +1,92 @@
+//! Integration test: HTTP/1.1 over TCP, on the tokio backend.
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::num::NonZeroUsize;
+use std::thread;
+use std::time::Duration;
+
+use linet_io::Watermarks;
+use linet_rt_tokio::{bind, run, serve};
+use linet_server::{Http1, Response};
+
+/// A server whose answer is the target of the request, or 1 MB for `/large`.
+fn start() -> SocketAddr {
+    let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    thread::spawn(|| {
+        run(listeners, |listener| async {
+            let http = Http1::new(|req| match req.target() {
+                b"/large" => Response::text("x".repeat(1_000_000)),
+                target => Response::text(String::from_utf8(target.to_vec()).unwrap()),
+            });
+            serve(listener, Watermarks::default(), || http.handler()).await
+        })
+    });
+    addr
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap(); // a stuck server fails the test instead of hanging it
+    client
+}
+
+/// Reads one response: its head and its body.
+fn read_response(client: &mut TcpStream) -> (String, String) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .unwrap();
+    let mut body = vec![0; length.parse().unwrap()];
+    client.read_exact(&mut body).unwrap();
+    (head, String::from_utf8(body).unwrap())
+}
+
+#[test]
+fn a_connection_is_reused_until_the_client_asks_to_close() {
+    let mut client = connect(start());
+    for target in ["/1", "/2"] {
+        write!(client, "GET {target} HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        let (head, body) = read_response(&mut client);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(body, target);
+    }
+    write!(client, "GET /3 HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+    let mut rest = String::new();
+    client.read_to_string(&mut rest).unwrap(); // ends only when the server closes
+    assert!(rest.ends_with("/3"), "{rest}");
+}
+
+#[test]
+fn a_refused_request_gets_its_answer_before_the_close() {
+    let mut client = connect(start());
+    write!(client, "GET / HTTP/1.1\r\nBad header\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+}
+
+/// 50 MB of answers to a client that sent all requests and its end of stream first: covers
+/// holding back requests while the socket is full, and going on when it has room.
+#[test]
+fn large_pipelined_answers_all_arrive() {
+    let mut client = connect(start());
+    let requests = "GET /large HTTP/1.1\r\n\r\n".repeat(49) + "GET /last HTTP/1.1\r\n\r\n";
+    client.write_all(requests.as_bytes()).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    for _ in 0..49 {
+        assert_eq!(read_response(&mut client).1.len(), 1_000_000);
+    }
+    assert_eq!(read_response(&mut client).1, "/last");
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}

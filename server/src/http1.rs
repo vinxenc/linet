@@ -1,0 +1,560 @@
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::io::Write;
+use std::mem;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
+
+use httpdate::HttpDate;
+use linet_h1::{Head, Header, ParseError, ResponseHead, Version, parse_head};
+use linet_http::Status;
+use linet_io::{ConnectionHandler, IoContext, Readiness};
+
+/// A longer request head is refused. Must stay below what a backend buffers for one
+/// connection (64 KiB in `rt-tokio`), or a long head would hang instead.
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_HEADERS: usize = 32;
+/// Answers to pipelined requests are sent together, once this many bytes are ready.
+const BATCH: usize = 16 * 1024;
+/// A buffer that grew beyond this is not kept for later.
+const KEEP_CAPACITY: usize = 4 * BATCH;
+
+/// The value of a `Date` header, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`: always this long.
+type DateText = [u8; 29];
+
+/// A request without a body, borrowed from the connection's input.
+pub struct Request<'a> {
+    buf: &'a [u8],
+    head: Head<'a>,
+}
+
+impl Request<'_> {
+    /// Case-sensitive, e.g. `GET`.
+    pub fn method(&self) -> &[u8] {
+        &self.buf[self.head.line.method.clone()]
+    }
+
+    /// Path and query as sent, not percent-decoded. Visible ASCII only.
+    pub fn target(&self) -> &[u8] {
+        &self.buf[self.head.line.target.clone()]
+    }
+
+    /// The first header called `name`, in any case.
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        self.head.values(self.buf, name).next()
+    }
+}
+
+/// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
+/// when it is sent.
+pub struct Response {
+    pub status: Status,
+    pub content_type: &'static str,
+    pub body: Cow<'static, [u8]>,
+}
+
+impl Response {
+    /// Status 200 with a plain text body.
+    pub fn text(body: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status: Status::OK,
+            content_type: "text/plain; charset=utf-8",
+            body: match body.into() {
+                Cow::Borrowed(text) => text.as_bytes().into(),
+                Cow::Owned(text) => text.into_bytes().into(),
+            },
+        }
+    }
+}
+
+/// HTTP/1.1 for all connections of one worker.
+///
+/// Create it on the worker's thread and call [`handler`](Self::handler) for each connection:
+/// they share the function that answers, the current date and an output buffer.
+///
+/// Requests with a body are refused with 501 until bodies are supported.
+// ponytail: `respond` is synchronous and returns the whole body; the `Service` trait of
+// milestone M3 replaces it.
+pub struct Http1<F>(Rc<Shared<F>>);
+
+struct Shared<F> {
+    respond: F,
+    /// The second that `date` was formatted for, and the result.
+    date: Cell<(u64, DateText)>,
+    /// Empty between calls; kept for its capacity. Taken out while in use.
+    out: Cell<Vec<u8>>,
+}
+
+impl<F: Fn(&Request) -> Response + 'static> Http1<F> {
+    pub fn new(respond: F) -> Self {
+        Self(Rc::new(Shared {
+            respond,
+            date: Cell::new((u64::MAX, [0; 29])), // no second yet
+            out: Cell::default(),
+        }))
+    }
+
+    /// The handler of one new connection.
+    pub fn handler(&self) -> Box<dyn ConnectionHandler> {
+        Box::new(Conn {
+            shared: self.0.clone(),
+            scanned: 0,
+        })
+    }
+}
+
+impl<F> Shared<F> {
+    /// The current date, formatted only when the second changed.
+    fn date(&self) -> DateText {
+        // A clock set before 1970 is not worth failing for.
+        let now = SystemTime::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+        let (secs, mut date) = self.date.get();
+        if secs == now {
+            return date;
+        }
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(now);
+        write!(&mut date[..], "{}", HttpDate::from(time)).expect("always 29 bytes");
+        self.date.set((now, date));
+        date
+    }
+}
+
+/// The state of one connection between calls. Idle connections hold nothing else.
+struct Conn<F> {
+    shared: Rc<Shared<F>>,
+    /// Bytes at the start of the input known to hold no complete head.
+    scanned: u32,
+}
+
+/// Why [`Conn::answer`] stopped.
+enum Stop {
+    /// Enough output for one write; there may be more requests.
+    BatchFull,
+    /// The rest of the input is not a whole request yet.
+    Incomplete,
+    /// That was the last answer on this connection.
+    Close,
+}
+
+impl<F: Fn(&Request) -> Response> Conn<F> {
+    /// Answers the requests at the start of `input`, in order, into the empty `out`.
+    /// Also returns how many bytes of input are done with.
+    fn answer(&mut self, input: &[u8], out: &mut Vec<u8>) -> (usize, Stop) {
+        let date = self.shared.date();
+        let mut room = [const { Header::EMPTY }; MAX_HEADERS];
+        let mut pos = 0;
+        while out.len() < BATCH {
+            let rest = &input[pos..];
+            // Never look past the limit: the outcome must not depend on how bytes arrive.
+            let buf = &rest[..rest.len().min(MAX_HEAD)];
+            let scanned = mem::take(&mut self.scanned) as usize;
+            // A head is parsed from its start every time, so do it only when a line ended.
+            // `MAX_HEADERS` then limits how often a client that sends byte by byte costs that.
+            let worth_parsing =
+                scanned == 0 || buf.len() == MAX_HEAD || buf[scanned..].contains(&b'\n');
+            let parsed = if worth_parsing {
+                parse_head(buf, &mut room)
+            } else {
+                Ok(None)
+            };
+            let head = match parsed {
+                Ok(Some(head)) if head.has_body(buf) => Err(Status::NOT_IMPLEMENTED),
+                Ok(Some(head)) => Ok(head),
+                Ok(None) if buf.len() < MAX_HEAD => {
+                    self.scanned = buf.len() as u32;
+                    return (pos, Stop::Incomplete);
+                }
+                Ok(None) | Err(ParseError::TooManyHeaders) => {
+                    Err(Status::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                }
+                Err(ParseError::UnsupportedVersion) => Err(Status::HTTP_VERSION_NOT_SUPPORTED),
+                Err(_) => Err(Status::BAD_REQUEST),
+            };
+            let head = match head {
+                Ok(head) => head,
+                Err(status) => {
+                    let response = Response {
+                        status,
+                        ..Response::text(status.reason())
+                    };
+                    write_response(out, &response, &date, Some("close"), true);
+                    // Where the next request would start is unknown: drop everything.
+                    return (input.len(), Stop::Close);
+                }
+            };
+
+            pos += head.len;
+            let keep_alive = head.keep_alive(buf);
+            let connection = match head.line.version {
+                _ if !keep_alive => Some("close"),
+                Version::Http10 => Some("keep-alive"), // not its default, so say it
+                Version::Http11 => None,
+            };
+            let request = Request { buf, head };
+            let response = (self.shared.respond)(&request);
+            // A body in an answer to HEAD would be read as the start of the next answer.
+            let with_body = request.method() != b"HEAD";
+            write_response(out, &response, &date, connection, with_body);
+            if !keep_alive {
+                return (input.len(), Stop::Close);
+            }
+        }
+        (pos, Stop::BatchFull)
+    }
+
+    /// Answers what is in the read buffer for as long as the socket takes the output.
+    fn run(&mut self, io: &mut dyn IoContext) {
+        let mut out = self.shared.out.take();
+        // Hold back while output is queued: a small request can ask for a large response, so
+        // a client that does not read could otherwise fill the memory. `on_writable` goes on.
+        while io.readiness().contains(Readiness::WRITABLE) {
+            let (used, stop) = self.answer(io.read_buf(), &mut out);
+            io.consume(used);
+            io.write(&out);
+            out.clear();
+            match stop {
+                Stop::BatchFull => continue,
+                // The peer sends nothing more: the rest never becomes a request.
+                Stop::Incomplete if !io.readiness().contains(Readiness::READ_CLOSED) => {}
+                Stop::Incomplete | Stop::Close => io.shutdown(),
+            }
+            break;
+        }
+        if out.capacity() <= KEEP_CAPACITY {
+            self.shared.out.set(out);
+        }
+    }
+}
+
+fn write_response(
+    out: &mut Vec<u8>,
+    response: &Response,
+    date: &DateText,
+    connection: Option<&str>,
+    with_body: bool,
+) {
+    let head = ResponseHead {
+        status: response.status,
+        date,
+        content_type: response.content_type,
+        content_length: response.body.len(),
+        connection,
+    };
+    head.write_to(out);
+    if with_body {
+        out.extend_from_slice(&response.body);
+    }
+}
+
+impl<F: Fn(&Request) -> Response> ConnectionHandler for Conn<F> {
+    fn on_data(&mut self, io: &mut dyn IoContext) {
+        self.run(io);
+    }
+
+    fn on_writable(&mut self, io: &mut dyn IoContext) {
+        self.run(io);
+    }
+
+    fn on_timeout(&mut self, io: &mut dyn IoContext) {
+        io.stop();
+    }
+}
+
+/// Unit tests: a fake connection, so that every split and every full socket can be played.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WRITABLE: Readiness = Readiness::WRITABLE;
+
+    /// Takes `room` bytes of output, then reports that the socket is full.
+    struct FakeIo {
+        input: Vec<u8>,
+        output: Vec<u8>,
+        room: usize,
+        readiness: Readiness,
+        closing: bool,
+        stopped: bool,
+    }
+
+    impl IoContext for FakeIo {
+        fn read_buf(&self) -> &[u8] {
+            &self.input
+        }
+
+        fn consume(&mut self, n: usize) {
+            self.input.drain(..n);
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.output.extend_from_slice(bytes);
+            if self.output.len() > self.room {
+                self.readiness.remove(WRITABLE);
+            }
+        }
+
+        fn readiness(&self) -> Readiness {
+            self.readiness
+        }
+
+        fn shutdown(&mut self) {
+            self.closing = true;
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+    }
+
+    fn fake_io(room: usize) -> FakeIo {
+        FakeIo {
+            input: Vec::new(),
+            output: Vec::new(),
+            room,
+            readiness: WRITABLE,
+            closing: false,
+            stopped: false,
+        }
+    }
+
+    /// Answers with the method and target of the request.
+    fn echo_target() -> Box<dyn ConnectionHandler> {
+        let http = Http1::new(|req| {
+            let text = [req.method(), b" ", req.target()].concat();
+            Response::text(String::from_utf8(text).unwrap())
+        });
+        http.handler()
+    }
+
+    /// Feeds `pieces` one by one. Returns the output without dates, and whether it closed.
+    fn serve_pieces<'a>(pieces: impl IntoIterator<Item = &'a [u8]>) -> (String, bool) {
+        let mut io = fake_io(usize::MAX);
+        let mut handler = echo_target();
+        for piece in pieces {
+            if io.closing {
+                break; // a backend does not call `on_data` any more
+            }
+            io.input.extend_from_slice(piece);
+            handler.on_data(&mut io);
+        }
+        let output = String::from_utf8(io.output).unwrap();
+        let lines = output.split_inclusive("\r\n");
+        let output = lines.filter(|l| !l.starts_with("Date: ")).collect();
+        (output, io.closing)
+    }
+
+    fn serve(input: &[u8]) -> (String, bool) {
+        serve_pieces([input])
+    }
+
+    fn status(input: &[u8]) -> (u16, bool) {
+        let (output, closed) = serve(input);
+        (output[9..12].parse().unwrap(), closed)
+    }
+
+    #[test]
+    fn answers_with_a_complete_response() {
+        let (output, closed) = serve(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n");
+        let expected = "HTTP/1.1 200 OK\r\n\
+            Content-Type: text/plain; charset=utf-8\r\n\
+            Content-Length: 6\r\n\r\n\
+            GET /a";
+        assert_eq!((output.as_str(), closed), (expected, false));
+    }
+
+    #[test]
+    fn the_date_is_the_current_one() {
+        let mut io = fake_io(usize::MAX);
+        let before = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let mut handler = echo_target();
+        io.input = b"GET / HTTP/1.1\r\n\r\n".repeat(2);
+        handler.on_data(&mut io);
+        let after = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let output = String::from_utf8(io.output).unwrap();
+        let dates: Vec<_> = output
+            .lines()
+            .filter_map(|l| l.strip_prefix("Date: "))
+            .collect();
+        assert_eq!(dates.len(), 2);
+        let possible = |date: &str| {
+            let time = httpdate::parse_http_date(date).unwrap();
+            let secs = time
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            (before..=after).contains(&secs)
+        };
+        assert!(dates.iter().all(|d| possible(d)), "{dates:?}");
+    }
+
+    #[test]
+    fn every_split_gives_the_same_answers() {
+        for input in [
+            &b"GET /1 HTTP/1.1\r\nA: b\r\n\r\n\r\nHEAD /2 HTTP/1.1\r\n\r\nGET /3 HTTP/1.0\r\n\r\n"[..],
+            b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\nBad header\r\n\r\n",
+            b"GET /1 HTTP/1.1\r\n\r\nPOST / HTTP/1.1\r\nContent-Length: 20\r\n\r\nGET /2 HTTP/1.1\r\n\r\n",
+        ] {
+            let whole = serve(input);
+            assert!(whole.1, "each of these ends the connection");
+            for i in 0..input.len() {
+                for j in i..input.len() {
+                    let pieces = [&input[..i], &input[i..j], &input[j..]];
+                    assert_eq!(serve_pieces(pieces), whole, "split at {i} and {j}");
+                }
+            }
+            assert_eq!(serve_pieces(input.chunks(1)), whole, "byte by byte");
+        }
+    }
+
+    #[test]
+    fn pipelined_requests_are_answered_in_order() {
+        let input: String = (0..2000)
+            .map(|i| format!("GET /{i} HTTP/1.1\r\n\r\n"))
+            .collect();
+        let (output, closed) = serve(input.as_bytes());
+        assert!(!closed);
+        let bodies: Vec<_> = output.split("\r\n\r\n").skip(1).collect();
+        assert_eq!(bodies.len(), 2000);
+        for (i, body) in bodies.iter().enumerate() {
+            assert!(body.starts_with(&format!("GET /{i}")), "{i}: {body}");
+        }
+    }
+
+    #[test]
+    fn keep_alive_and_close() {
+        for (request, header, closes) in [
+            ("GET / HTTP/1.1\r\n\r\n", None, false),
+            (
+                "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+                Some("close"),
+                true,
+            ),
+            ("GET / HTTP/1.0\r\n\r\n", Some("close"), true),
+            (
+                "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+                Some("keep-alive"),
+                false,
+            ),
+        ] {
+            let (output, closed) = serve(request.as_bytes());
+            let got = output.lines().find_map(|l| l.strip_prefix("Connection: "));
+            assert_eq!((got, closed), (header, closes), "{request:?}");
+        }
+        // Nothing after the last request is answered.
+        let (output, _) = serve(b"GET /1 HTTP/1.0\r\n\r\nGET /2 HTTP/1.0\r\n\r\n");
+        assert!(output.ends_with("GET /1"), "{output}");
+    }
+
+    #[test]
+    fn head_gets_the_length_but_no_body() {
+        let (output, _) = serve(b"HEAD /a HTTP/1.1\r\n\r\n");
+        assert!(output.ends_with("Content-Length: 7\r\n\r\n"), "{output}");
+    }
+
+    #[test]
+    fn refused_requests_close_the_connection() {
+        for (request, expected) in [
+            (&b"GET /\r\n\r\n"[..], 400),
+            (b"GET / HTTP/1.1\r\nA : b\r\n\r\n", 400),
+            (b"\x16\x03\x01", 400), // TLS: refused without waiting for a whole head
+            (b"PRI * HTTP/2.0\r\n\r\n", 505),
+            (b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nx", 501),
+            (
+                b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                501,
+            ),
+        ] {
+            assert_eq!(status(request), (expected, true), "{request:?}");
+        }
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n"),
+            (200, false)
+        );
+    }
+
+    #[test]
+    fn limits_do_not_depend_on_how_bytes_arrive() {
+        let with_padding = |n| format!("GET / HTTP/1.1\r\nA: {}\r\n\r\n", "x".repeat(n));
+        let overhead = with_padding(0).len();
+        let headers = |n| format!("GET / HTTP/1.1\r\n{}\r\n", "A: b\r\n".repeat(n));
+        for (request, expected) in [
+            (with_padding(MAX_HEAD - overhead), (200, false)),
+            (with_padding(MAX_HEAD - overhead + 1), (431, true)),
+            ("x".repeat(MAX_HEAD), (431, true)),
+            (headers(MAX_HEADERS), (200, false)),
+            (headers(MAX_HEADERS + 1), (431, true)),
+        ] {
+            let request = request.as_bytes();
+            assert_eq!(status(request), expected);
+            let pieces = serve_pieces(request.chunks(1));
+            assert_eq!(pieces, serve(request));
+        }
+    }
+
+    #[test]
+    fn end_of_stream_closes_after_the_last_answer() {
+        for (input, answers) in [
+            (&b""[..], 0),
+            (b"GET / HTTP/1.1\r\n\r\n", 1),
+            (b"GET / HTTP/1.1\r\n\r\nGET / HT", 1),
+        ] {
+            let mut io = fake_io(usize::MAX);
+            io.input = input.to_vec();
+            io.readiness |= Readiness::READ_CLOSED;
+            echo_target().on_data(&mut io);
+            let output = String::from_utf8(io.output).unwrap();
+            assert_eq!(output.matches("200 OK").count(), answers);
+            assert!(io.closing);
+        }
+    }
+
+    #[test]
+    fn a_full_socket_holds_back_the_remaining_requests() {
+        let mut io = fake_io(0); // full after every write
+        let http = Http1::new(|_| Response::text("z".repeat(100_000)));
+        let mut handler = http.handler();
+        io.input = b"GET / HTTP/1.1\r\n\r\n".repeat(3);
+        io.readiness |= Readiness::READ_CLOSED;
+        handler.on_data(&mut io);
+        for answered in 1..=3 {
+            let got = io.output.iter().filter(|&&b| b == b'z').count();
+            assert_eq!(got, answered * 100_000);
+            assert!(!io.closing, "answers are missing or not sent yet");
+            handler.on_data(&mut io); // still full: nothing may happen
+            assert_eq!(io.output.iter().filter(|&&b| b == b'z').count(), got);
+            io.readiness |= WRITABLE;
+            handler.on_writable(&mut io);
+        }
+        assert!(io.closing && io.input.is_empty());
+        assert_eq!(
+            http.0.out.take().capacity(),
+            0,
+            "a large buffer is not kept"
+        );
+    }
+
+    #[test]
+    fn a_request_gives_access_to_its_headers() {
+        let http = Http1::new(|req| {
+            assert_eq!(req.header("x-id"), Some(&b"7"[..]));
+            assert_eq!(req.header("x-other"), None);
+            Response::text("ok")
+        });
+        let mut io = fake_io(usize::MAX);
+        io.input = b"GET / HTTP/1.1\r\nX-Id: 7\r\nX-ID: 8\r\n\r\n".to_vec();
+        http.handler().on_data(&mut io);
+        assert!(io.output.ends_with(b"ok"));
+    }
+
+    #[test]
+    fn a_timeout_aborts() {
+        let mut io = fake_io(usize::MAX);
+        echo_target().on_timeout(&mut io);
+        assert!(io.stopped);
+    }
+
+    #[test]
+    fn an_idle_connection_stays_small() {
+        assert!(size_of::<Conn<fn(&Request) -> Response>>() <= 16);
+    }
+}
