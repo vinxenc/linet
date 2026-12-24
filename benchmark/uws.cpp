@@ -1,5 +1,6 @@
 #include <sched.h>
 
+#include <cstdio>
 #include <thread>
 #include <vector>
 
@@ -17,7 +18,10 @@ static void serve() {
 
 int main() {
     cpu_set_t cpus;
-    sched_getaffinity(0, sizeof(cpus), &cpus);
+    if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0) {
+        std::perror("sched_getaffinity"); // e.g. a kernel for more than 1024 CPUs
+        return 1;
+    }
     std::vector<std::thread> threads;
     for (int i = 0; i < CPU_COUNT(&cpus); i++) threads.emplace_back(serve);
     for (auto &thread : threads) thread.join();

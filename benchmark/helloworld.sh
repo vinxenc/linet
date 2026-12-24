@@ -16,7 +16,7 @@ CONNS=64
 # server, depth, requests/s, p50 and p99 in µs, failed, server CPU %, wrk CPU %, peak RSS in MiB.
 load() {
     local server=$1 threads=$2 depth before start
-    until (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; do [ -d /proc/1 ]; done
+    wait_ready "$server"
     TIMEFORMAT='wrk-time %R %U %S'
     for depth in 1 16; do
         local wrk=(wrk -t"$threads" -c$CONNS --latency -s /src/benchmark/pipeline.lua)

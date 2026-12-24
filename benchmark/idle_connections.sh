@@ -16,7 +16,7 @@ RUNS=${RUNS:-3} GOALS=${GOALS:-10000 50000} GIB=${GIB:-2}
 # server, connections, bytes of server memory (RSS) per connection.
 measure() {
     local server=$1 rss rss0 goal
-    until (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; do [ -d /proc/1 ]; done
+    wait_ready "$server"
     # Not a coproc: the bash of macOS, which reads this file too, does not know it.
     mkfifo /tmp/to /tmp/from
     /build/target/release/idle_client 1 $GOALS </tmp/to >/tmp/from &

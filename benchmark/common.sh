@@ -24,6 +24,18 @@ build() {
     echo "- uWebSockets $(git -C /uws describe --tags)"
 }
 
+# wait_ready NAME: in a client container, where process 1 is the server, until it listens.
+wait_ready() {
+    local deadline=$((SECONDS + 10))
+    until (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; do
+        if [ ! -d /proc/1 ] || ((SECONDS >= deadline)); then
+            echo "$1 does not listen on port 8080" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+}
+
 # The rest runs on the host.
 
 in_image() { docker run --rm -v "$PWD:/src:ro" "$@"; }
