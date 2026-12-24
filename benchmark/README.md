@@ -41,6 +41,7 @@ What the tables show:
   (386% of 400%).
 - **With pipelining** linet is first too, but `wrk` was at its maximum with 1 CPU, and linet used
   only 175% of its 200% with 2 CPUs: its numbers are lower bounds.
+- linet was measured with its own parser, before the switch to `httparse`.
 - One run of actix with 2 CPUs was far slower than the others in both tables. The cause is not known.
 
 linet over time, requests/s. The other servers moved by less than 3% between the two runs:

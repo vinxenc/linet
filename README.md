@@ -121,7 +121,7 @@ Protocol code is separated from I/O by an intermediate layer modelled on ntex's 
 | Connection state | Slab + generation; one entry of at most 128 bytes (now 104: `Conn` 72, handler box 16, flags, generation), checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
 | Read buffer | One shared buffer per worker; only an incomplete request is kept per connection | The biggest memory saving for idle connections |
 | Write buffer | Allocated lazily on `WouldBlock`, flushed with vectored writes; reading pauses above 64 KiB queued | Connections without backpressure hold nothing |
-| Parser | Hand-written, sans-IO, incremental, zero-copy | Control over performance and security edge cases |
+| Parser | `httparse` plus stricter checks, sans-IO, zero-copy | Widely used and fuzzed; see `docs/adr/0001-httparse.md` |
 | I/O layer | `IoContext`-style trait: lend/return buffers, readiness, lifecycle | io\_uring (or another backend) can be added later |
 | Timers | Coarse timer wheel per worker | No per-connection `Sleep` |
 | TLS | rustls, unbuffered API | We own the buffers, which fits the shared read buffer |
@@ -573,12 +573,12 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 
 #### M1. HTTP/1.1 parser and a fixed response
 
-- [x] Incremental sans-IO parser (`parse_head`): stores offsets, header array on the stack, `memchr` to find the end of a line. It starts over on more input, but the connection loop calls it again only when a line has ended, and the 32-header limit bounds how often.
-- [x] Request line (`proto/h1`): token method, visible-ASCII target, HTTP/1.x; one space between parts, no bare LF.
+- [x] Sans-IO parser (`parse_head`): `httparse` with the header array on the stack. It starts over on more input, but the connection loop calls it again only when a line has ended, and the 32-header limit bounds how often.
+- [x] Request line (`proto/h1`): token method, ASCII target, HTTP/1.0 and 1.1; one space between parts, no bare LF.
 - [x] Header validation: token characters, no whitespace before `:`, reject obs-fold and control characters.
 - [x] Response serializer, `Date` header cached per second, `Content-Length`.
 - [x] Keep-alive, HTTP/1.0, `Connection: close`; pipelined requests answered in order, held back while the socket is full. A request with a body is refused (501, then close) until M2, so that its body is never read as the next request.
-- [x] Byte-split tests at every position, differential tests against `httparse`, first `cargo-fuzz` target (`fuzz/`; the same properties run as proptests in CI).
+- [x] Byte-split tests at every position, first `cargo-fuzz` target (`fuzz/`; the same properties run as proptests in CI).
 - [x] Plaintext benchmark (with and without pipelining) against hyper, actix, ntex (tokio backend) and uWS: `benchmark/helloworld.sh`, results in `benchmark/README.md`. On a laptop; repeat on dedicated hardware before quoting it.
 
 #### M2. Bodies, limits and security
@@ -679,7 +679,7 @@ A milestone is done only when every item below passes on every backend that exis
 #### Correctness and security
 
 - [x] The key invariant: split the same request at every byte position and feed it piece by piece; the result must match feeding it whole.
-- [x] Differential tests against `httparse` with proptest.
+- [x] ~~Differential tests against `httparse`~~: it is the parser now.
 - [ ] Fuzzing with `cargo-fuzz`: one target for the parser, one for the whole read → parse → respond loop.
 - [ ] Smuggling suite: conflicting CL/TE, folded headers, oversized chunk sizes, unusual whitespace.
 - [ ] Lifecycle tests: client disconnects mid-request, half-closed peer, handler panic, graceful shutdown with requests in flight.
@@ -701,11 +701,11 @@ A milestone is done only when every item below passes on every backend that exis
 
 ### Risks and mitigations
 
-The biggest risks are bugs in the hand-written parser and the complexity of io\_uring. Both have safeguards that must pass before release.
+The biggest risks are bugs in the HTTP parsing and the complexity of io\_uring. Both have safeguards that must pass before release.
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| Parser bugs in conformance or request smuggling | Security holes when deployed behind a proxy | Continuous fuzzing, differential tests against `httparse`, smuggling suite (M1, M2, M5) |
+| Parser bugs in conformance or request smuggling | Security holes when deployed behind a proxy | `httparse`, fuzzing of our stricter checks and of the chunked decoder, smuggling suite (M1, M2, M5) |
 | tokio task overhead blocks the memory target | Cannot reach under 1 KB per connection | Resolved by the M0 prototype (65 B per idle connection): worker-owned epoll registered via `AsyncFd` in one task per worker |
 | `unsafe` and re-entrancy in the slab and shared buffer | Undefined behaviour, hard-to-reproduce crashes | Keep `unsafe` in small modules, Miri for pure logic, sanitizers in CI, take/put state pattern with a deferred queue |
 | io\_uring blocked or disabled (Docker's default seccomp, the `io_uring_disabled` sysctl, security policies) | The framework fails inside containers | Fall back to epoll when `io_uring_setup` fails; io\_uring off by default |

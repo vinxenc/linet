@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
-use linet_h1::{Head, Header, ParseError, ResponseHead, Version, parse_head};
+use linet_h1::{EMPTY_HEADER, Error, Head, ResponseHead, parse_head};
 use linet_http::Status;
 use linet_io::{ConnectionHandler, IoContext, Readiness};
 
@@ -24,25 +24,10 @@ type DateText = [u8; 29];
 
 /// A request without a body, borrowed from the connection's input.
 pub struct Request<'a> {
-    buf: &'a [u8],
-    head: Head<'a>,
-}
-
-impl Request<'_> {
     /// Case-sensitive, e.g. `GET`.
-    pub fn method(&self) -> &[u8] {
-        &self.buf[self.head.line.method.clone()]
-    }
-
-    /// Path and query as sent, not percent-decoded. Visible ASCII only.
-    pub fn target(&self) -> &[u8] {
-        &self.buf[self.head.line.target.clone()]
-    }
-
-    /// The first header called `name`, in any case.
-    pub fn header(&self, name: &str) -> Option<&[u8]> {
-        self.head.values(self.buf, name).next()
-    }
+    pub method: &'a str,
+    /// Path and query as sent, not percent-decoded. ASCII only.
+    pub target: &'a str,
 }
 
 /// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
@@ -141,13 +126,19 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
     /// Also returns how many bytes of input are done with.
     fn answer(&mut self, input: &[u8], out: &mut Vec<u8>) -> (usize, Stop) {
         let date = self.shared.date();
-        let mut room = [const { Header::EMPTY }; MAX_HEADERS];
+        let mut room = [EMPTY_HEADER; MAX_HEADERS];
         let mut pos = 0;
         while out.len() < BATCH {
             let rest = &input[pos..];
             // Never look past the limit: the outcome must not depend on how bytes arrive.
             let buf = &rest[..rest.len().min(MAX_HEAD)];
             let scanned = mem::take(&mut self.scanned) as usize;
+            // Some old clients send this after a body (RFC 9112 section 2.2). `httparse` skips it
+            // too, but then many of them would be parsed again and again.
+            if buf.starts_with(b"\r\n") {
+                pos += 2;
+                continue;
+            }
             // A head is parsed from its start every time, so do it only when a line ended.
             // `MAX_HEADERS` then limits how often a client that sends byte by byte costs that.
             let worth_parsing =
@@ -158,16 +149,16 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 Ok(None)
             };
             let head = match parsed {
-                Ok(Some(head)) if head.has_body(buf) => Err(Status::NOT_IMPLEMENTED),
+                Ok(Some(head)) if head.has_body() => Err(Status::NOT_IMPLEMENTED),
                 Ok(Some(head)) => Ok(head),
                 Ok(None) if buf.len() < MAX_HEAD => {
                     self.scanned = buf.len() as u32;
                     return (pos, Stop::Incomplete);
                 }
-                Ok(None) | Err(ParseError::TooManyHeaders) => {
+                Ok(None) | Err(Error::TooManyHeaders) => {
                     Err(Status::REQUEST_HEADER_FIELDS_TOO_LARGE)
                 }
-                Err(ParseError::UnsupportedVersion) => Err(Status::HTTP_VERSION_NOT_SUPPORTED),
+                Err(Error::Version) => Err(Status::HTTP_VERSION_NOT_SUPPORTED),
                 Err(_) => Err(Status::BAD_REQUEST),
             };
             let head = match head {
@@ -184,17 +175,16 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             };
 
             pos += head.len;
-            let keep_alive = head.keep_alive(buf);
-            let connection = match head.line.version {
+            let keep_alive = head.keep_alive();
+            let connection = match head.http10 {
                 _ if !keep_alive => Some("close"),
-                Version::Http10 => Some("keep-alive"), // not its default, so say it
-                Version::Http11 => None,
+                true => Some("keep-alive"), // not its default, so say it
+                false => None,
             };
-            let request = Request { buf, head };
-            let response = (self.shared.respond)(&request);
+            let Head { method, target, .. } = head;
+            let response = (self.shared.respond)(&Request { method, target });
             // A body in an answer to HEAD would be read as the start of the next answer.
-            let with_body = request.method() != b"HEAD";
-            write_response(out, &response, &date, connection, with_body);
+            write_response(out, &response, &date, connection, method != "HEAD");
             if !keep_alive {
                 return (input.len(), Stop::Close);
             }
@@ -319,10 +309,7 @@ mod tests {
 
     /// Answers with the method and target of the request.
     fn echo_target() -> Box<dyn ConnectionHandler> {
-        let http = Http1::new(|req| {
-            let text = [req.method(), b" ", req.target()].concat();
-            Response::text(String::from_utf8(text).unwrap())
-        });
+        let http = Http1::new(|req| Response::text(format!("{} {}", req.method, req.target)));
         http.handler()
     }
 
@@ -531,19 +518,6 @@ mod tests {
             0,
             "a large buffer is not kept"
         );
-    }
-
-    #[test]
-    fn a_request_gives_access_to_its_headers() {
-        let http = Http1::new(|req| {
-            assert_eq!(req.header("x-id"), Some(&b"7"[..]));
-            assert_eq!(req.header("x-other"), None);
-            Response::text("ok")
-        });
-        let mut io = fake_io(usize::MAX);
-        io.input = b"GET / HTTP/1.1\r\nX-Id: 7\r\nX-ID: 8\r\n\r\n".to_vec();
-        http.handler().on_data(&mut io);
-        assert!(io.output.ends_with(b"ok"));
     }
 
     #[test]

@@ -8,9 +8,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-linet-io = { path = "../io" }
 linet-rt-tokio = { path = "../rt-tokio" }
-linet-server = { path = "../server" }
 
 actix-web = { version = "4", default-features = false }
 http-body-util = "0.1"

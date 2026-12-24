@@ -11,7 +11,6 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-httparse = "1"
 libfuzzer-sys = "0.4"
 linet-h1 = { path = "../proto/h1" }
 

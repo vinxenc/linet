@@ -8,10 +8,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# Why: docs/adr/0001-httparse.md
+httparse = "1"
 linet-http = { path = "../../http" }
-# Why: docs/adr/0001-memchr.md
-memchr = "2"
 
 [dev-dependencies]
-httparse = "1"
 proptest = { version = "1", default-features = false, features = ["std"] }

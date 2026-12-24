@@ -66,13 +66,13 @@ mod tests {
             Content-Length: 1234\r\n\r\n";
         assert_eq!(str::from_utf8(&out).unwrap(), expected);
 
-        head.status = Status::NOT_FOUND;
+        head.status = Status::BAD_REQUEST;
         head.content_length = 0;
         head.connection = Some("close");
         out.clear();
         head.write_to(&mut out);
         let out = str::from_utf8(&out).unwrap();
-        assert!(out.starts_with("HTTP/1.1 404 Not Found\r\n"), "{out}");
+        assert!(out.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{out}");
         assert!(
             out.ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"),
             "{out}"

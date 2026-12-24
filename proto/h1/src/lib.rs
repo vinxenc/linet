@@ -3,9 +3,8 @@
 //! Works on byte slices only: no socket, no runtime, no clock, no dependency on the I/O layer.
 
 mod head;
-mod request_line;
 mod response;
 
-pub use head::{Head, Header, parse_head};
-pub use request_line::{ParseError, RequestLine, Version, parse_request_line};
+pub use head::{Head, parse_head};
+pub use httparse::{EMPTY_HEADER, Error, Header};
 pub use response::ResponseHead;

@@ -10,6 +10,8 @@ build() {
     mkdir -p /work/uws && cd /src
     cp -r Cargo.toml Cargo.lock core http io proto rt-tokio server benchmark /work/
     cargo build --release --manifest-path /work/benchmark/Cargo.toml >&2
+    cargo build --release --manifest-path /work/Cargo.toml -p linet-server --example hello >&2
+    cp /build/target/release/examples/hello /build/target/release/linet
     cd /work/uws
     gcc -O3 -flto -DLIBUS_NO_SSL -I/uws/uSockets/src -c /uws/uSockets/src/*.c \
         /uws/uSockets/src/eventing/*.c /uws/uSockets/src/crypto/*.c

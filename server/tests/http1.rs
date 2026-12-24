@@ -16,9 +16,9 @@ fn start() -> SocketAddr {
     let addr = listeners[0].local_addr().unwrap();
     thread::spawn(|| {
         run(listeners, |listener| async {
-            let http = Http1::new(|req| match req.target() {
-                b"/large" => Response::text("x".repeat(1_000_000)),
-                target => Response::text(String::from_utf8(target.to_vec()).unwrap()),
+            let http = Http1::new(|req| match req.target {
+                "/large" => Response::text("x".repeat(1_000_000)),
+                target => Response::text(target.to_owned()),
             });
             serve(listener, Watermarks::default(), || http.handler()).await
         })

@@ -932,9 +932,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "linet-io",
  "linet-rt-tokio",
- "linet-server",
  "ntex",
  "tokio",
 ]
@@ -945,18 +943,6 @@ version = "0.1.0"
 dependencies = [
  "slab",
 ]
-
-[[package]]
-name = "linet-h1"
-version = "0.1.0"
-dependencies = [
- "linet-http",
- "memchr",
-]
-
-[[package]]
-name = "linet-http"
-version = "0.1.0"
 
 [[package]]
 name = "linet-io"
@@ -971,16 +957,6 @@ dependencies = [
  "mio",
  "socket2",
  "tokio",
-]
-
-[[package]]
-name = "linet-server"
-version = "0.1.0"
-dependencies = [
- "httpdate",
- "linet-h1",
- "linet-http",
- "linet-io",
 ]
 
 [[package]]
