@@ -36,22 +36,26 @@ ntex (tokio backend) and uWebSockets, with and without HTTP pipelining.
 
 What the tables show:
 
-- **Without pipelining** linet is first: with 1 CPU 16% ahead of uWebSockets and 36% ahead of
-  hyper. With 2 CPUs its lead over uWebSockets is only 4%, and `wrk` was close to its maximum
-  (386% of 400%).
+- **Without pipelining** linet is first: with 1 CPU 5% ahead of uWebSockets and 24% ahead of hyper.
+  With 2 CPUs it is 3% ahead of uWebSockets, which is within the spread of the runs.
 - **With pipelining** linet is first too, but `wrk` was at its maximum with 1 CPU, and linet used
-  only 175% of its 200% with 2 CPUs: its numbers are lower bounds.
-- linet was measured with its own parser, before the switch to `httparse`.
-- One run of actix with 2 CPUs was far slower than the others in both tables. The cause is not known.
+  only 173% of its 200% with 2 CPUs: its numbers are lower bounds.
+- With 2 CPUs every server had runs far slower than its others. The cause is not known.
 
-linet over time, requests/s. The other servers moved by less than 3% between the two runs:
+linet over time, requests/s. Between the runs the other servers moved by less than 3% with 1 CPU,
+and by up to 7% with 2 CPUs:
 
 | Change | 1 CPU | 1 CPU, pipelining 16 | 2 CPUs | 2 CPUs, pipelining 16 |
 | --- | --- | --- | --- | --- |
 | First version of M1 | 595372 | 6406686 | 971764 | 7660251 |
 | No second read per request, input not copied | 772052 (+30%) | 6491208 (+1%) | 1084479 (+12%) | 7773093 (+1%) |
+| `httparse` instead of our own parser | 705771 (-9%) | 6542409 (+1%) | 1088279 (0%) | 7704354 (-1%) |
 
-- Date 2026-12-24, linet 76c7664-dirty
+The last row also changed how linet is built (the `hello` example). Built in the same way and run in
+turns, `httparse` costs about 6% with 1 CPU without pipelining, and nothing with it. Not filling the
+header array first (`parse_with_uninit_headers`) would win back 2 to 3%.
+
+- Date 2026-12-24, linet 4deed23
 - Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
 - actix-web 4.24.2
 - hyper 1.13.1
@@ -64,41 +68,41 @@ linet over time, requests/s. The other servers moved by less than 3% between the
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 772052 | 758173 – 782254 | 78 / 131 | 99% | 189% | 2 MiB | 0 |
-| hyper | 565710 | 560879 – 575789 | 108 / 145 | 99% | 163% | 3 MiB | 0 |
-| actix | 460602 | 437959 – 465176 | 134 / 471 | 100% | 142% | 4 MiB | 0 |
-| ntex | 473649 | 471673 – 480703 | 128 / 611 | 100% | 129% | 6 MiB | 0 |
-| uws | 667605 | 664031 – 668294 | 76 / 179 | 99% | 174% | 3 MiB | 0 |
+| linet | 705771 | 699828 – 728954 | 84 / 339 | 99% | 181% | 2 MiB | 0 |
+| hyper | 571449 | 566409 – 578846 | 107 / 517 | 99% | 161% | 3 MiB | 0 |
+| actix | 459431 | 456474 – 461895 | 134 / 1090 | 99% | 138% | 4 MiB | 0 |
+| ntex | 475810 | 455805 – 483457 | 128 / 216 | 100% | 126% | 6 MiB | 0 |
+| uws | 673287 | 659682 – 676367 | 78 / 171 | 100% | 175% | 3 MiB | 0 |
 
 #### 1 CPU, 2 GiB RAM, pipelining 16 (wrk: 2 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 6491208 | 6395903 – 6516325 | – | 98% | 199% | 2 MiB | 0 |
-| hyper | 2792060 | 2741595 – 2805250 | – | 100% | 125% | 3 MiB | 0 |
-| actix | 1836411 | 1779502 – 1892354 | – | 100% | 82% | 5 MiB | 0 |
-| ntex | 2464296 | 2377497 – 2477419 | – | 100% | 88% | 6 MiB | 0 |
-| uws | 4131516 | 4042940 – 4161343 | – | 99% | 174% | 3 MiB | 0 |
+| linet | 6542409 | 6310691 – 6602758 | – | 99% | 199% | 2 MiB | 0 |
+| hyper | 2801294 | 2439100 – 2819761 | – | 99% | 122% | 3 MiB | 0 |
+| actix | 1844175 | 1817328 – 1866599 | – | 99% | 81% | 5 MiB | 0 |
+| ntex | 2435724 | 2360147 – 2484953 | – | 100% | 86% | 6 MiB | 0 |
+| uws | 4068209 | 3998426 – 4125729 | – | 99% | 173% | 3 MiB | 0 |
 
 #### 2 CPUs, 4 GiB RAM, pipelining 1 (wrk: 4 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 1084479 | 1078624 – 1099537 | 38 / 158 | 196% | 386% | 2 MiB | 0 |
-| hyper | 965043 | 945081 – 974029 | 49 / 525 | 198% | 356% | 3 MiB | 0 |
-| actix | 844340 | 399090 – 849494 | 60 / 466 | 198% | 320% | 4 MiB | 0 |
-| ntex | 852361 | 818061 – 856099 | 56 / 548 | 199% | 306% | 6 MiB | 0 |
-| uws | 1041565 | 986210 – 1052549 | 42 / 232 | 195% | 367% | 3 MiB | 0 |
+| linet | 1088279 | 852518 – 1101789 | 41 / 153 | 197% | 386% | 2 MiB | 0 |
+| hyper | 976339 | 943391 – 987521 | 48 / 1090 | 197% | 351% | 3 MiB | 0 |
+| actix | 810546 | 326590 – 857907 | 66 / 407 | 198% | 321% | 4 MiB | 0 |
+| ntex | 834185 | 430698 – 869292 | 56 / 722 | 198% | 303% | 6 MiB | 0 |
+| uws | 1052301 | 644819 – 1074267 | 42 / 485 | 193% | 364% | 3 MiB | 0 |
 
 #### 2 CPUs, 4 GiB RAM, pipelining 16 (wrk: 4 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 7773093 | 7684271 – 7896602 | – | 175% | 348% | 2 MiB | 0 |
-| hyper | 6048128 | 5975647 – 6121190 | – | 198% | 309% | 3 MiB | 0 |
-| actix | 3949541 | 2656832 – 3955846 | – | 199% | 166% | 5 MiB | 0 |
-| ntex | 4742375 | 4626192 – 4830760 | – | 199% | 190% | 6 MiB | 0 |
-| uws | 7082522 | 6864596 – 7202684 | – | 191% | 371% | 3 MiB | 0 |
+| linet | 7704354 | 7572565 – 7892617 | – | 173% | 341% | 2 MiB | 0 |
+| hyper | 5626662 | 3857594 – 6210937 | – | 192% | 297% | 3 MiB | 0 |
+| actix | 3767280 | 1600926 – 3950860 | – | 194% | 163% | 5 MiB | 0 |
+| ntex | 4721257 | 3542842 – 4775274 | – | 199% | 186% | 6 MiB | 0 |
+| uws | 7261267 | 3460106 – 7444129 | – | 191% | 372% | 3 MiB | 0 |
 
 ## idle-connections
 
@@ -123,6 +127,7 @@ needed by every server, and was about 4 KB per socket in the M0 prototype.
 
 linet needs about half the memory of uWebSockets per connection. hyper and actix need about 80 times
 as much as linet, ntex almost 100 times. linet has no timeouts yet (milestone M2); they will add to it.
+Measured before the switch to `httparse`.
 
 - Date 2026-12-24, linet 76c7664-dirty
 - Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
