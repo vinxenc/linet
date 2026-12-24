@@ -1,0 +1,25 @@
+# Not a member of the root workspace: the servers it compares with stay out of its Cargo.lock.
+[workspace]
+
+[package]
+name = "linet-benchmark"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+linet-io = { path = "../io" }
+linet-rt-tokio = { path = "../rt-tokio" }
+linet-server = { path = "../server" }
+
+actix-web = { version = "4", default-features = false }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+ntex = { version = "4", features = ["tokio"] }
+tokio = { version = "1", features = ["net", "rt"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
