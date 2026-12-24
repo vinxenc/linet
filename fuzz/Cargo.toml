@@ -1,0 +1,23 @@
+# Not a member of the root workspace: it needs a nightly compiler (see fuzz_targets/h1_head.rs).
+[workspace]
+
+[package]
+name = "linet-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+httparse = "1"
+libfuzzer-sys = "0.4"
+linet-h1 = { path = "../proto/h1" }
+
+[[bin]]
+name = "h1_head"
+path = "fuzz_targets/h1_head.rs"
+test = false
+doc = false
+bench = false
