@@ -31,18 +31,36 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
+            http:
+              - 'http/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
             io:
               - 'io/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
+            # Depends on http.
             h1:
               - 'proto/h1/**'
+              - 'http/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
             # Depends on core and io, so a change there is checked here too.
             rt-tokio:
+              - 'rt-tokio/**'
+              - 'core/**'
+              - 'io/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            # Depends on every other crate; its integration tests use rt-tokio.
+            server:
+              - 'server/**'
+              - 'proto/h1/**'
+              - 'http/**'
               - 'rt-tokio/**'
               - 'core/**'
               - 'io/**'
@@ -94,5 +112,6 @@ jobs:
       - name: Unit tests with coverage
         run: cargo llvm-cov -p linet-${{ matrix.crate }} --lib --locked --fail-under-lines 95
 
-      - name: Integration tests
-        run: cargo test -p linet-${{ matrix.crate }} --test '*' --locked
+      # Not `--test '*'`: that is an error for a crate without integration tests.
+      - name: Unit and integration tests
+        run: cargo test -p linet-${{ matrix.crate }} --tests --locked

@@ -22,6 +22,8 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
+**Next: M2** (bodies, limits and security). M1 is done: `cargo run --release -p linet-server --example hello`.
+
 **Core mechanisms still missing** (from the express-opt review)
 
 - [ ] `panic = "unwind"` + `catch_unwind` around the inline poll and request tasks (answer 500, clear `busy`).
@@ -78,6 +80,7 @@ Rule: after an event, read/write until `WouldBlock`, or no new event comes (edge
 - Feed API prototype (Postgres): idle 82 B/conn vs axum 14.7 KB; CPU per request 15–25 µs vs axum 20–42 µs.
 - Instructions per DB-free request (callgrind): hand-written 4,147; Express layer 4,314 (+4%).
 - Step 3 below: 20 MB echoed to a slow reader with server RSS ~2.2 MB; 1000 idle connections ~2.2 MB RSS.
+- M1 against hyper, actix, ntex and uWS, speed (helloworld) and memory (idle-connections, 135 B each): see `benchmark/README.md`.
 
 ---
 
@@ -115,7 +118,7 @@ Protocol code is separated from I/O by an intermediate layer modelled on ntex's 
 | Event loop | Linux/macOS: one mio Poll per worker (epoll/kqueue inside mio, no hand-written syscalls), its fd registered with tokio via AsyncFd, one task per worker. Windows: one task per connection | M0 prototype: 65 B vs 953 B per idle connection, same throughput |
 | API style | Express-style: app.get(path, handler), (req, res, next) middleware, res consumed into a Sent token | Clear and familiar to Node developers, easy porting; typed helpers sit on top |
 | Connection distribution | SO\_REUSEPORT, one listener per worker (socket2) | No central accept thread |
-| Connection state | Slab + generation; one entry of at most 128 bytes (now 96: `Conn` 64, handler box 16, flags, generation), checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
+| Connection state | Slab + generation; one entry of at most 128 bytes (now 104: `Conn` 72, handler box 16, flags, generation), checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
 | Read buffer | One shared buffer per worker; only an incomplete request is kept per connection | The biggest memory saving for idle connections |
 | Write buffer | Allocated lazily on `WouldBlock`, flushed with vectored writes; reading pauses above 64 KiB queued | Connections without backpressure hold nothing |
 | Parser | Hand-written, sans-IO, incremental, zero-copy | Control over performance and security edge cases |
@@ -269,7 +272,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 ├── tests/                # integration tests, smuggling suite; later Autobahn, h2spec
 ├── fuzz/                 # cargo-fuzz targets, one set per protocol crate
 ├── benches/              # criterion micro-benchmarks (parser, serializer)
-├── loadtest/             # wrk/oha scripts, comparison servers, results/
+├── benchmark/            # wrk scripts, comparison servers, all results in its README.md
 └── docs/adr/             # architecture decision records
 ```
 
@@ -548,11 +551,12 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 #### M0. Foundations and the I/O layer
 
 - [x] Create the Cargo workspace with `core` and `http` (shared lints, release profile).
-- [x] CI on Linux for `core`, `io`, `rt-tokio` and `proto/h1`: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
+- [x] CI on Linux for every crate: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
 - [x] Add the `io` crate.
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
-- [ ] Add the remaining crates following the repository layout: `server`, `router`, `framework` (other crates wait for their milestone).
-- [ ] CI on macOS and Windows, clippy for every crate, and Miri for `proto/h1`.
+- [x] Add the `server` crate: `Http1`, the HTTP/1.1 connection loop on top of `IoContext`.
+- [ ] Add the remaining crates following the repository layout: `router`, `framework` (other crates wait for their milestone).
+- [ ] CI on macOS and Windows, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
 - [x] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker. The first worker to fail ends `run`; stopping the others waits for graceful shutdown.
@@ -562,29 +566,29 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Connection slab with generations (`GenSlab` + `Handle` in `core`).
 - [x] The epoll token carries key + generation to reject stale events.
 - [ ] Re-entrancy handled the ntex way: take state out of a `Cell` and put it back; nested operations go into a queue processed in `tick()`.
-- [ ] Reads: one shared read buffer per worker, drained until `WouldBlock` (edge-triggered). Only unparsed leftovers are copied into a small per-connection buffer.
+- [x] Reads: one shared read buffer per worker, drained until a short read or `WouldBlock` (edge-triggered; after a hang-up, until the end of stream). Only unparsed leftovers are copied into a small per-connection buffer.
 - [x] Writes: write directly; allocate a buffer only after `WouldBlock`. Register `EPOLLOUT` only while output is queued.
 - [x] Read-side backpressure: stop reading above 64 KiB of queued output, resume below 16 KiB (thresholds configurable).
 - [ ] Rerun the memory test at 100k and 1M idle connections on a host with a higher file-descriptor limit, and add ntex (`tokio` and `neon-uring`) and uWS to the comparison.
 
 #### M1. HTTP/1.1 parser and a fixed response
 
-- [ ] Incremental sans-IO parser: stores offsets, header array on the stack, `memchr` to find `\r\n`.
+- [x] Incremental sans-IO parser (`parse_head`): stores offsets, header array on the stack, `memchr` to find the end of a line. It starts over on more input, but the connection loop calls it again only when a line has ended, and the 32-header limit bounds how often.
 - [x] Request line (`proto/h1`): token method, visible-ASCII target, HTTP/1.x; one space between parts, no bare LF.
-- [ ] Header validation: token characters, no whitespace before `:`, reject obs-fold and control characters.
-- [ ] Response serializer, `Date` header cached per second, `Content-Length`.
-- [ ] Keep-alive, HTTP/1.0, `Connection: close`; pipelined requests answered in order.
-- [ ] Byte-split tests at every position, differential tests against `httparse`, first `cargo-fuzz` target.
-- [ ] Plaintext benchmark (with and without pipelining) against hyper, actix, ntex and uWS.
+- [x] Header validation: token characters, no whitespace before `:`, reject obs-fold and control characters.
+- [x] Response serializer, `Date` header cached per second, `Content-Length`.
+- [x] Keep-alive, HTTP/1.0, `Connection: close`; pipelined requests answered in order, held back while the socket is full. A request with a body is refused (501, then close) until M2, so that its body is never read as the next request.
+- [x] Byte-split tests at every position, differential tests against `httparse`, first `cargo-fuzz` target (`fuzz/`; the same properties run as proptests in CI).
+- [x] Plaintext benchmark (with and without pipelining) against hyper, actix, ntex (tokio backend) and uWS: `benchmark/helloworld.sh`, results in `benchmark/README.md`. On a laptop; repeat on dedicated hardware before quoting it.
 
 #### M2. Bodies, limits and security
 
 - [ ] `Content-Length` bodies and a chunked decoder: guard chunk-size overflow, handle chunk extensions and trailers.
 - [ ] Request smuggling defences: both CL and TE, conflicting CLs, or a TE whose final coding is not `chunked` all return 400. A missing `Host` in HTTP/1.1 also returns 400.
-- [ ] Limits on request-line length, total header size, header count and body size.
+- [ ] Limits on request-line length, total header size, header count and body size. (Done in M1, fixed values: 16 KiB for the whole head, 32 headers.)
 - [ ] `Expect: 100-continue`.
 - [ ] Header-read timeout (slowloris), idle keep-alive timeout and body-read timeout, all on the worker's timer wheel.
-- [ ] Error responses 400, 408, 413 and 431, followed by a clean close.
+- [ ] Error responses 400, 408, 413 and 431, followed by a clean close. (400, 431, 501 and 505 done in M1.)
 
 #### M3. Framework API (Express style)
 
@@ -633,7 +637,7 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 - [ ] Middleware chain with ownership passing and the synchronous fast path; global and per-route middleware; `app.on_error`.
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
-- [ ] `HEAD`, 204 and 304 semantics (no body); configurable 404 for unknown paths.
+- [ ] 204 and 304 semantics (no body; `HEAD` done in M1); configurable 404 for unknown paths.
 - [ ] Graceful shutdown: stop accepting, finish in-flight requests, with a timeout. `catch_unwind` around handlers answers 500.
 - [ ] `Upgrade` hook ready: `server` can hand the connection to another `ConnectionHandler` (WebSocket later).
 - [ ] Acceptance: rewrite the Feed API on this API; the 56 functional tests still pass and CPU per request stays within ±5% of the hand-written prototype (prototype: 56/56, +4.5% instructions on DB-free routes, no measurable difference on DB routes).
@@ -674,8 +678,8 @@ A milestone is done only when every item below passes on every backend that exis
 
 #### Correctness and security
 
-- [ ] The key invariant: split the same request at every byte position and feed it piece by piece; the result must match feeding it whole.
-- [ ] Differential tests against `httparse` with proptest.
+- [x] The key invariant: split the same request at every byte position and feed it piece by piece; the result must match feeding it whole.
+- [x] Differential tests against `httparse` with proptest.
 - [ ] Fuzzing with `cargo-fuzz`: one target for the parser, one for the whole read → parse → respond loop.
 - [ ] Smuggling suite: conflicting CL/TE, folded headers, oversized chunk sizes, unusual whitespace.
 - [ ] Lifecycle tests: client disconnects mid-request, half-closed peer, handler panic, graceful shutdown with requests in flight.
@@ -686,7 +690,7 @@ A milestone is done only when every item below passes on every backend that exis
 - [ ] Memory: 100k and 1M idle keep-alive connections, RSS divided by connection count. Report kernel memory (socket buffers) separately from userland.
 - [ ] Same machine and same sysctl (`somaxconn`, `tcp_rmem`/`tcp_wmem`, `ulimit -n`) for every run.
 - [ ] Fixed comparison set: hyper, actix, ntex (`tokio` and `neon-uring`), uWS C++.
-- [ ] Store every run's results in the repo (`loadtest/results/`) to track trends per commit.
+- [ ] Store every run's results in the repo (`benchmark/README.md`) to track trends per commit.
 - [ ] Instruction count per request with callgrind on DB-free routes in CI (`bench/instructions.sh`); the reliable regression signal on shared machines.
 - [ ] Time-based comparisons: median of at least 5 runs with rotated order, on dedicated hardware with Postgres on its own machine.
 
@@ -1058,7 +1062,7 @@ A change is accepted only if it beats or matches the previous run under the same
 
 **Recording**
 
-- [ ] Store every run in `loadtest/results/` with the commit hash, settings and raw output, so trends can be compared across commits.
+- [ ] Store every run in `benchmark/README.md` with the commit hash, settings and raw output, so trends can be compared across commits.
 
 ---
 
