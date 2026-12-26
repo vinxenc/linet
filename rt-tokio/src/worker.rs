@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io::{self, ErrorKind};
+use std::mem;
+use std::task::{Context, Poll as TaskPoll};
 use std::time::Duration;
 
 use linet_core::{GenSlab, Handle};
@@ -8,7 +11,7 @@ use mio::event::Event;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 use tokio::io::unix::AsyncFd;
-use tokio::time::{Instant, timeout_at};
+use tokio_util::time::{DelayQueue, delay_queue};
 
 use crate::Conn;
 
@@ -38,27 +41,30 @@ struct Slot {
     watching_write: bool,
     /// Already in `Worker::queue`.
     queued: bool,
-    /// Already in `Worker::lingering`.
+    /// Only waiting for the peer to finish; `timer` limits that, not the handler's timeout.
     lingering: bool,
+    /// The handler's timeout is over: tell it in the next `drive`, unless that starts a new one.
+    overdue: bool,
+    /// The connection's entry in `Worker::timers`.
+    timer: Option<delay_queue::Key>,
 }
 
-/// Budget per connection, generation included; the handler's own data comes on top.
-const _: () = assert!(size_of::<(u32, Slot)>() <= 128);
+/// Budget per connection, generation included; the handler's own data comes on top. The socket
+/// of `mio` is larger in debug builds.
+const _: () = assert!(size_of::<(u32, Slot)>() <= if cfg!(debug_assertions) { 136 } else { 128 });
 
 struct Worker<F> {
     listener: TcpListener,
     /// Clients may be waiting: `accept` has not answered `WouldBlock` since the last event.
     can_accept: bool,
-    /// When to accept again after a failure.
-    accept_retry: Option<Instant>,
+    /// Accepting failed; the entry of `LISTENER` in `timers` ends the pause.
+    accept_paused: bool,
     registry: Registry,
     conns: GenSlab<Slot>,
     /// Connections with something to do, each at most once.
     queue: VecDeque<Handle>,
-    /// Closing connections and when to give up on them, soonest first.
-    // ponytail: a connection that finishes sooner stays listed (as a stale handle) until its
-    // time is up; use the timer wheel when it exists.
-    lingering: VecDeque<(Instant, Handle)>,
+    /// At most one entry per connection, and one for `LISTENER`.
+    timers: DelayQueue<Handle>,
     rbuf: Box<[u8]>,
     wm: Watermarks,
     new_handler: F,
@@ -84,24 +90,30 @@ where
     let (mut worker, poll) = Worker::new(listener, wm, new_handler)?;
     let mut poll = watch(poll)?;
     let mut events = Events::with_capacity(EVENTS_CAP);
+    let mut more = false;
     loop {
-        if let Some(at) = worker.next_deadline()
-            && timeout_at(at, poll.readable()).await.is_err()
-        {
-            // No event, but something is due.
-            while worker.turn(poll.get_mut(), &mut events)? {
-                tokio::task::yield_now().await;
+        // Sleeps until there are events or a timer is due. Events first: bytes that are already
+        // here count before a timeout does.
+        let has_events = poll_fn(|cx| match poll.poll_read_ready(cx) {
+            TaskPoll::Ready(guard) => TaskPoll::Ready(guard.map(|_| true)),
+            TaskPoll::Pending if more || worker.run_timers(cx) => TaskPoll::Ready(Ok(false)),
+            TaskPoll::Pending => TaskPoll::Pending,
+        })
+        .await?;
+        if has_events {
+            let mut guard = poll.readable_mut().await?; // at once
+            more = worker.turn(guard.get_inner_mut(), &mut events)?;
+            if !more {
+                // Not otherwise: tokio reports only new events, not the ones left behind.
+                guard.clear_ready();
             }
-            continue;
-        }
-        // Sleeps until mio has events; returns at once while the ready flag is still set.
-        let mut guard = poll.readable_mut().await?;
-        let more = worker.turn(guard.get_inner_mut(), &mut events)?;
-        if more {
-            // Keep the flag: tokio reports only new events, not the ones left behind.
-            tokio::task::yield_now().await;
         } else {
-            guard.clear_ready();
+            more = worker.turn(poll.get_mut(), &mut events)?;
+        }
+        if more {
+            // Timers must also run if there is never a pause.
+            poll_fn(|cx| TaskPoll::Ready(worker.run_timers(cx))).await;
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -133,11 +145,11 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         let worker = Self {
             listener,
             can_accept: false,
-            accept_retry: None,
+            accept_paused: false,
             registry: poll.registry().try_clone()?,
             conns: GenSlab::new(),
             queue: VecDeque::new(),
-            lingering: VecDeque::new(),
+            timers: DelayQueue::new(),
             rbuf: vec![0; READ_BUF].into(),
             wm,
             new_handler,
@@ -152,14 +164,13 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(true),
             Err(e) => return Err(e),
         }
-        self.run_deadlines();
         let mut count = 0;
         for event in events.iter() {
             count += 1;
             if event.token() == LISTENER {
                 // While waiting to retry, accepting would only fail again, and on macOS each
                 // failure drops a waiting client. The retry covers this event too.
-                self.can_accept = self.accept_retry.is_none();
+                self.can_accept = !self.accept_paused;
             } else {
                 let hung_up = event.is_read_closed() || event.is_error();
                 let handle = Handle::from_token(event.token().0);
@@ -177,25 +188,35 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         Ok(count == EVENTS_CAP || self.can_accept || !self.queue.is_empty())
     }
 
-    /// The next moment at which something must happen without an event.
-    fn next_deadline(&self) -> Option<Instant> {
-        let linger = self.lingering.front().map(|&(at, _)| at);
-        linger.into_iter().chain(self.accept_retry).min()
-    }
-
-    /// Does what is due: accept again, give up on peers that never finish.
-    fn run_deadlines(&mut self) {
-        if self.next_deadline().is_none() {
-            return; // the usual case: do not even read the clock
+    /// Handles up to `EVENTS_CAP` timers that are due. True if that may have left work for the
+    /// next turn; if not, `cx` is woken for the next timer.
+    fn run_timers(&mut self, cx: &mut Context) -> bool {
+        for _ in 0..EVENTS_CAP {
+            let TaskPoll::Ready(Some(due)) = self.timers.poll_expired(cx) else {
+                return self.can_accept || !self.queue.is_empty();
+            };
+            let handle = due.into_inner();
+            if handle.to_token() == LISTENER.0 {
+                self.accept_paused = false;
+                self.can_accept = true;
+                continue;
+            }
+            let Some(slot) = self.conns.get_mut(handle) else {
+                continue;
+            };
+            slot.timer = None;
+            if slot.lingering {
+                self.close(handle);
+                continue;
+            }
+            // Not at once: bytes that are already here count before the timeout does.
+            slot.overdue = true;
+            if !slot.queued {
+                slot.queued = true;
+                self.queue.push_back(handle);
+            }
         }
-        let now = Instant::now();
-        if self.accept_retry.is_some_and(|at| at <= now) {
-            self.accept_retry = None;
-            self.can_accept = true;
-        }
-        while let Some((_, handle)) = self.lingering.pop_front_if(|(at, _)| *at <= now) {
-            self.close(handle);
-        }
+        true
     }
 
     /// Accepts up to `EVENTS_CAP` clients: one event can stand for many of them.
@@ -217,7 +238,9 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                 // are already waiting, so try again later.
                 Err(_) => {
                     self.can_accept = false;
-                    self.accept_retry = Some(Instant::now() + ACCEPT_RETRY);
+                    self.accept_paused = true;
+                    let listener = Handle::from_token(LISTENER.0);
+                    self.timers.insert(listener, ACCEPT_RETRY);
                 }
             }
         }
@@ -225,14 +248,20 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
 
     fn open(&mut self, sock: TcpStream) {
         let _ = sock.set_nodelay(true); // only a latency hint
+        let mut conn = Conn::new(sock);
+        let mut handler = (self.new_handler)();
+        handler.on_open(&mut conn.io(self.wm, &[]));
         let handle = self.conns.insert(Slot {
-            conn: Conn::new(sock),
-            handler: (self.new_handler)(),
+            conn,
+            handler,
             watching_write: false,
             queued: false,
             lingering: false,
+            overdue: false,
+            timer: None,
         });
         self.watch_conn(handle, true);
+        self.drive(handle); // for what `on_open` did
     }
 
     /// Registers a connection's socket, or updates what it is watched for.
@@ -290,6 +319,11 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             handler.on_data(&mut conn.io(self.wm, new));
             reads += 1;
         }
+        let mut timeout = conn.restarted_timeout();
+        if mem::take(&mut slot.overdue) && timeout.is_none() {
+            handler.on_timeout(&mut conn.io(self.wm, &[]));
+            timeout = conn.restarted_timeout();
+        }
         while reads < READS_CAP && conn.discard(&mut self.rbuf) {
             reads += 1;
         }
@@ -301,7 +335,13 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         let wants_write = conn.wants_write();
         if conn.is_lingering() && !slot.lingering {
             slot.lingering = true;
-            self.lingering.push_back((Instant::now() + LINGER, handle));
+            timeout = Some(LINGER);
+        }
+        if let Some(after) = timeout {
+            match &slot.timer {
+                Some(timer) => self.timers.reset(timer, after),
+                None => slot.timer = Some(self.timers.insert(handle, after)),
+            }
         }
         if reads == READS_CAP {
             slot.queued = true;
@@ -316,6 +356,9 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     /// Forgets a connection. Dropping its socket closes it, which also ends its registration.
     fn close(&mut self, handle: Handle) {
         if let Some(mut slot) = self.conns.remove(handle) {
+            if let Some(timer) = &slot.timer {
+                self.timers.remove(timer);
+            }
             slot.handler.on_close();
         }
     }
@@ -341,12 +384,13 @@ mod tests {
     use std::io::Write;
     use std::net::SocketAddr;
     use std::rc::Rc;
+    use std::task::Waker;
     use std::thread;
 
     use linet_io::IoContext;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream as Client;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::{Instant, sleep, timeout};
 
     use super::*;
 
@@ -379,10 +423,15 @@ mod tests {
     }
 
     /// Runs `client` against a server on the same thread; fails if it takes too long.
-    async fn with_server<T>(echo: &Echo, client: impl AsyncFnOnce(SocketAddr) -> T) -> T {
+    async fn with_server<T, H: ConnectionHandler + Clone + 'static>(
+        handler: &H,
+        client: impl AsyncFnOnce(SocketAddr) -> T,
+    ) -> T {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = serve(listener, Watermarks::default(), || Box::new(echo.clone()));
+        let server = serve(listener, Watermarks::default(), || {
+            Box::new(handler.clone())
+        });
         tokio::select! {
             result = server => panic!("server ended: {result:?}"),
             out = timeout(Duration::from_secs(10), client(addr)) => out.expect("client is stuck"),
@@ -561,6 +610,48 @@ mod tests {
         drop(clients); // open until here: a hang-up would be an event
     }
 
+    #[tokio::test]
+    async fn an_overdue_connection_gets_one_more_turn() {
+        // What arrives in that turn, and how many timeouts there are after it.
+        for (bytes, fired) in [(&b"again"[..], 0), (b"x", 1), (b"", 1)] {
+            for lingering in [false, true] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut client =
+                    std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (sock, _) = listener.accept().unwrap();
+                sock.set_nonblocking(true).unwrap();
+                let timed = Timed::default();
+                let (mut worker, _poll) = Worker::new(listener, Watermarks::default(), || {
+                    Box::new(timed.clone()) as Box<dyn ConnectionHandler>
+                })
+                .unwrap();
+                worker.open(TcpStream::from_std(sock));
+                let handle = Handle {
+                    key: 0,
+                    generation: 0,
+                };
+                client.write_all(bytes).unwrap();
+                worker.wake(handle, Readiness::READABLE, false);
+                let slot = worker.conns.get_mut(handle).unwrap();
+                slot.lingering = lingering;
+                worker
+                    .timers
+                    .reset(slot.timer.as_ref().unwrap(), Duration::ZERO);
+                sleep(Duration::from_millis(5)).await; // timers count in ms
+                worker.run_timers(&mut Context::from_waker(Waker::noop()));
+                assert_eq!(timed.0.get(), 0, "it still has work");
+                // Even then the time to linger is over, or it could go on forever.
+                assert_eq!(worker.conns.get_mut(handle).is_none(), lingering);
+                worker.drive(handle);
+                assert_eq!(
+                    timed.0.get(),
+                    if lingering { 0 } else { fired },
+                    "{bytes:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     #[should_panic(expected = "timers are disabled")]
     fn a_runtime_without_timers_is_refused_at_once() {
@@ -686,5 +777,121 @@ mod tests {
         })
         .await;
         assert_eq!(echo.closed.get(), 1);
+    }
+
+    /// Gives each connection `TIMEOUT` from its start, and again after bytes that are not `x`.
+    /// At the timeout it says so and closes.
+    #[derive(Clone, Default)]
+    struct Timed(Rc<Cell<usize>>);
+
+    const TIMEOUT: Duration = Duration::from_millis(300);
+
+    impl ConnectionHandler for Timed {
+        fn on_open(&mut self, io: &mut dyn IoContext) {
+            io.set_timeout(TIMEOUT);
+        }
+
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            match io.read_buf() {
+                b"x" => {}
+                b"large" => io.write(&vec![b'l'; LARGE]),
+                _ => io.set_timeout(TIMEOUT),
+            }
+            io.consume(usize::MAX);
+        }
+
+        fn on_timeout(&mut self, io: &mut dyn IoContext) {
+            self.0.set(self.0.get() + 1);
+            if io.readiness().contains(Readiness::WRITABLE) {
+                io.write(b"timeout");
+                io.shutdown();
+            } else {
+                io.stop();
+            }
+        }
+    }
+
+    /// Far more than the socket buffers of both sides hold.
+    const LARGE: usize = 20_000_000;
+
+    /// Runs `client` against `Timed`. Returns how many timeouts there were.
+    async fn with_timeouts(client: impl AsyncFnOnce(SocketAddr)) -> usize {
+        let timed = Timed::default();
+        with_server(&timed, client).await;
+        timed.0.get()
+    }
+
+    /// Reads until the server closes.
+    async fn read_all(c: &mut Client) -> Vec<u8> {
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        got
+    }
+
+    #[tokio::test]
+    async fn silent_connections_time_out_all_of_them() {
+        let fired = with_timeouts(async |addr| {
+            let start = Instant::now();
+            let mut clients = Vec::new();
+            for _ in 0..EVENTS_CAP * 5 {
+                clients.push(Client::connect(addr).await.unwrap());
+            }
+            for c in &mut clients {
+                assert_eq!(read_all(c).await, b"timeout");
+            }
+            assert!(start.elapsed() >= TIMEOUT);
+        })
+        .await;
+        assert_eq!(fired, EVENTS_CAP * 5);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_moves_only_when_the_handler_sets_it() {
+        with_timeouts(async |addr| {
+            let mut moved = Client::connect(addr).await.unwrap();
+            let mut fixed = Client::connect(addr).await.unwrap();
+            let start = Instant::now();
+            while start.elapsed() < TIMEOUT * 2 {
+                moved.write_all(b"again").await.unwrap();
+                let _ = fixed.write_all(b"x").await; // fails once it is closed
+                sleep(TIMEOUT / 6).await;
+            }
+            let last = Instant::now();
+            let mut got = [0; 7];
+            fixed.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"timeout");
+            assert!(last.elapsed() < TIMEOUT * 2 / 3, "a byte moved it");
+            assert_eq!(read_all(&mut moved).await, b"timeout");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_does_not_time_out_but_one_that_stopped_does() {
+        let fired = with_timeouts(async |addr| {
+            let mut slow = Client::connect(addr).await.unwrap();
+            slow.write_all(b"large").await.unwrap();
+            let start = Instant::now();
+            let (mut got, mut buf) = (Vec::new(), vec![0; LARGE / 32]);
+            while let n @ 1.. = slow.read(&mut buf).await.unwrap() {
+                got.extend_from_slice(&buf[..n]);
+                sleep(TIMEOUT / 10).await;
+            }
+            assert!(start.elapsed() > TIMEOUT, "too fast to prove anything");
+            // All of it, and only then the timeout.
+            assert_eq!(got.len(), LARGE + b"timeout".len());
+            assert!(got.ends_with(b"timeout"));
+
+            let mut stopped = Client::connect(addr).await.unwrap();
+            stopped.write_all(b"large").await.unwrap();
+            sleep(TIMEOUT * 3).await;
+            let mut got = 0;
+            while let Ok(n @ 1..) = stopped.read(&mut buf).await {
+                got += n;
+            }
+            assert!(got < LARGE, "the output was dropped");
+        })
+        .await;
+        assert_eq!(fired, 2);
     }
 }

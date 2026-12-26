@@ -8,17 +8,21 @@ use std::time::Duration;
 
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
-use linet_server::{Http1, Response};
+use linet_server::{Config, Http1, Response};
 
-/// A server whose answer is the target of the request, or 1 MB for `/large`.
+/// A server whose answer is the target and body of the request, or 1 MB for `/large`.
 fn start() -> SocketAddr {
+    start_with(Config::default())
+}
+
+fn start_with(config: Config) -> SocketAddr {
     let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
     let addr = listeners[0].local_addr().unwrap();
-    thread::spawn(|| {
-        run(listeners, |listener| async {
-            let http = Http1::new(|req| match req.target {
+    thread::spawn(move || {
+        run(listeners, move |listener| async move {
+            let http = Http1::with_config(config, |req| match req.target {
                 "/large" => Response::text("x".repeat(1_000_000)),
-                target => Response::text(target.to_owned()),
+                target => Response::text(format!("{target}{}", str::from_utf8(req.body).unwrap())),
             });
             serve(listener, Watermarks::default(), || http.handler()).await
         })
@@ -78,6 +82,55 @@ fn a_refused_request_gets_its_answer_before_the_close() {
     let mut answer = String::new();
     client.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+}
+
+/// Slowloris: bytes keep coming, but the head never ends.
+#[test]
+fn a_head_that_never_ends_gets_408() {
+    let mut client = connect(start_with(Config {
+        head_timeout: Duration::from_millis(300),
+        ..Config::default()
+    }));
+    let mut sender = client.try_clone().unwrap();
+    write!(sender, "GET / HTTP/1.1\r\nA: ").unwrap();
+    // Paced by the answer: each read waits a little for it.
+    client
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let mut answer = Vec::new();
+    let mut buf = [0; 1024];
+    for i in 0.. {
+        assert!(i < 500, "still open");
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                answer.extend_from_slice(&buf[..n]);
+                let _ = client.shutdown(Shutdown::Write);
+            }
+            Err(_) => drop(sender.write_all(b"x")),
+        }
+    }
+    assert!(
+        answer.starts_with(b"HTTP/1.1 408 "),
+        "{}",
+        answer.escape_ascii()
+    );
+}
+
+/// Far more than the backend buffers for one connection, and then a request right behind it.
+#[test]
+fn a_large_body_arrives_whole() {
+    let mut client = connect(start());
+    let body: String = ('a'..='z').cycle().take(1024 * 1024).collect();
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}\
+         GET /next HTTP/1.1\r\nHost: a\r\n\r\n",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).unwrap();
+    let got = read_response(&mut client).1;
+    assert!(got[1..] == body, "got {} bytes", got.len());
+    assert_eq!(read_response(&mut client).1, "/next");
 }
 
 /// 50 MB of answers to a client that sent all requests and its end of stream first: covers

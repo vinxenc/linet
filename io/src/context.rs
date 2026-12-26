@@ -1,4 +1,12 @@
+use std::time::Duration;
+
 use crate::Readiness;
+
+/// A backend stops reading while this many bytes wait for the handler to consume them.
+///
+/// A handler that needs more than this to make progress is not called again, so its own
+/// limits (request head size, for example) must not be higher.
+pub const MAX_INPUT: usize = 64 * 1024;
 
 /// What a connection handler may do with its connection's I/O.
 ///
@@ -17,6 +25,13 @@ pub trait IoContext {
 
     /// Last readiness reported for the socket, e.g. `READ_CLOSED` once the peer is done.
     fn readiness(&self) -> Readiness;
+
+    /// Asks for one call of `on_timeout` when `after` is over, in place of the one asked for
+    /// before.
+    ///
+    /// While output is queued, the time starts again whenever the peer takes some of it: a slow
+    /// reader is fine, one that stopped is not.
+    fn set_timeout(&mut self, after: Duration);
 
     /// Graceful close: stop reading, send everything already written, then close.
     ///

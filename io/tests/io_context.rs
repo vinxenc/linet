@@ -1,6 +1,8 @@
 //! Integration tests: a backend written outside the crate implements `IoContext`, and a
 //! `ConnectionHandler` drives it through `dyn IoContext` only, the way `server` will.
 
+use std::time::Duration;
+
 use linet_io::{ConnectionHandler, IoContext, Readiness, Watermarks, WriteBuf};
 
 /// In-memory backend: `inbox` plays the bytes read from the socket, `wire` the bytes
@@ -69,6 +71,8 @@ impl IoContext for FakeConn {
     fn readiness(&self) -> Readiness {
         self.readiness
     }
+
+    fn set_timeout(&mut self, _after: Duration) {}
 
     fn shutdown(&mut self) {
         self.closing = true;

@@ -8,3 +8,6 @@
 "Transfer-Encoding: chunked\x0d\x0a"
 ": "
 "\x09"
+"1\x0d\x0ax\x0d\x0a"
+"0\x0d\x0a\x0d\x0a"
+";a=b"

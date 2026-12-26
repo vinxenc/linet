@@ -9,7 +9,7 @@ mod handler;
 mod readiness;
 mod write_buf;
 
-pub use context::IoContext;
+pub use context::{IoContext, MAX_INPUT};
 pub use handler::ConnectionHandler;
 pub use readiness::Readiness;
 pub use write_buf::{Watermarks, WriteBuf};

@@ -1,6 +1,7 @@
 //! The properties every input must satisfy. Shared by the proptest and the fuzz target.
+#![allow(dead_code, reason = "each fuzz target uses only one of them")]
 
-use linet_h1::{Body, EMPTY_HEADER, parse_head};
+use linet_h1::{Body, Chunked, EMPTY_HEADER, parse_head};
 
 /// Panics if `parse_head` breaks a promise on `data`.
 pub fn check_head(data: &[u8]) {
@@ -35,5 +36,26 @@ pub fn check_head(data: &[u8]) {
             }
             decided => assert_eq!(decided, whole, "after {n} bytes"),
         }
+    }
+}
+
+/// Panics if a chunked body decodes differently when it arrives in two pieces, or if a limit
+/// is not kept.
+pub fn check_chunked(data: &[u8]) {
+    const MAX: usize = 8;
+    let mut content = Vec::new();
+    let whole = Chunked::default().decode(data, &mut content, MAX);
+    assert!(content.len() <= MAX);
+    for n in 0..data.len() {
+        let (mut decoder, mut body) = (Chunked::default(), Vec::new());
+        let result = match decoder.decode(&data[..n], &mut body, MAX) {
+            Ok((used, false)) => {
+                let result = decoder.decode(&data[used..], &mut body, MAX);
+                result.map(|(more, done)| (used + more, done))
+            }
+            decided => decided,
+        };
+        assert_eq!(result, whole, "after {n} bytes");
+        assert_eq!(body, content, "after {n} bytes");
     }
 }

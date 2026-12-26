@@ -46,9 +46,7 @@ pub fn parse_head<'h, 'b>(
     let Status::Complete(len) = request.parse(buf)? else {
         return Ok(None);
     };
-    // No early exit, so that the compiler can check many bytes per instruction.
-    let bare_lf = |bad, (&a, &b): (&u8, &u8)| bad | (a != b'\r' && b == b'\n');
-    if buf[0] == b'\n' || buf[..len].iter().zip(&buf[1..len]).fold(false, bare_lf) {
+    if has_bare_lf(&buf[..len]) {
         return Err(Error::NewLine);
     }
     // A complete request has all of them.
@@ -65,6 +63,13 @@ pub fn parse_head<'h, 'b>(
         headers: request.headers,
         len,
     }))
+}
+
+/// True if a line in `buf`, which is not empty, ends with LF alone. `httparse` allows that.
+pub(crate) fn has_bare_lf(buf: &[u8]) -> bool {
+    // No early exit, so that the compiler can check many bytes per instruction.
+    let bare_lf = |bad, (&a, &b): (&u8, &u8)| bad | (a != b'\r' && b == b'\n');
+    buf[0] == b'\n' || buf.iter().zip(&buf[1..]).fold(false, bare_lf)
 }
 
 /// Finds the body, and refuses what another server may understand differently.
@@ -120,22 +125,33 @@ impl<'b> Head<'_, 'b> {
             .map(|h| h.value)
     }
 
+    /// The parts of every header called `name`, whose value is a list separated by commas.
+    fn list(&self, name: &str) -> impl Iterator<Item = &'b [u8]> {
+        let values = self.values(name);
+        values.flat_map(|v| v.split(|&b| b == b',').map(<[u8]>::trim_ascii))
+    }
+
     /// True if the client wants to send more requests on this connection.
     ///
     /// The default is yes for HTTP/1.1 and no for HTTP/1.0; `close` wins over `keep-alive`.
     pub fn keep_alive(&self) -> bool {
         let mut keep = !self.http10;
-        for option in self
-            .values("connection")
-            .flat_map(|v| v.split(|&b| b == b','))
-        {
-            let option = option.trim_ascii();
+        for option in self.list("connection") {
             if option.eq_ignore_ascii_case(b"close") {
                 return false;
             }
             keep |= option.eq_ignore_ascii_case(b"keep-alive");
         }
         keep
+    }
+
+    /// True if the client waits for [`CONTINUE`](crate::CONTINUE) before it sends the body.
+    /// Other expectations are ignored, and so is this one in HTTP/1.0 (RFC 9110 section 10.1.1).
+    pub fn expects_continue(&self) -> bool {
+        !self.http10
+            && self
+                .list("expect")
+                .any(|v| v.eq_ignore_ascii_case(b"100-continue"))
     }
 }
 
@@ -203,6 +219,28 @@ mod tests {
             let keep = |line| with_head(line, headers, |head| head.keep_alive());
             assert_eq!(keep("GET / HTTP/1.1"), http11, "1.1 {headers:?}");
             assert_eq!(keep("GET / HTTP/1.0"), http10, "1.0 {headers:?}");
+        }
+    }
+
+    #[test]
+    fn expects_continue() {
+        for (line, headers, expected) in [
+            ("GET / HTTP/1.1", "Host: a\r\n", false),
+            (
+                "GET / HTTP/1.1",
+                "Host: a\r\nEXPECT: 100-Continue\r\n",
+                true,
+            ),
+            ("GET / HTTP/1.1", "Host: a\r\nExpect: 200-ok\r\n", false),
+            (
+                "GET / HTTP/1.1",
+                "Host: a\r\nExpect: x , 100-continue\r\n",
+                true,
+            ),
+            ("GET / HTTP/1.0", "Expect: 100-continue\r\n", false),
+        ] {
+            let expects = with_head(line, headers, |head| head.expects_continue());
+            assert_eq!(expects, expected, "{line} {headers:?}");
         }
     }
 

@@ -1,4 +1,4 @@
-//! linet-core: errors, config, slab + generation handles, timer wheel.
+//! linet-core: errors, config, slab + generation handles.
 
 mod gen_slab;
 mod handle;

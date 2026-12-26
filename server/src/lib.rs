@@ -5,5 +5,5 @@
 
 mod http1;
 
-pub use http1::{Http1, Request, Response};
-pub use linet_http::Status;
+pub use http1::{Config, Http1, Request, Response};
+pub use linet_http::StatusCode;
