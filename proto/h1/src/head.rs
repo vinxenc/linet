@@ -1,4 +1,15 @@
+use std::mem;
+
 use httparse::{Error, Header, Request, Status};
+
+/// How to find the end of a request's body, which starts right after the head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// Exactly this many bytes. 0 also when no header announces a body.
+    Length(u64),
+    /// Chunks, each with its own length, until an empty one.
+    Chunked,
+}
 
 /// A parsed request head, borrowed from the buffer that was parsed.
 #[derive(Debug, PartialEq, Eq)]
@@ -11,6 +22,8 @@ pub struct Head<'h, 'b> {
     pub http10: bool,
     /// In the order they were sent; a name may appear more than once.
     pub headers: &'h [Header<'b>],
+    /// What follows the head. Read or refuse it, but never parse it as the next request.
+    pub body: Body,
     /// Bytes used, including the empty line: the body or the next request starts here.
     pub len: usize,
 }
@@ -23,7 +36,8 @@ pub struct Head<'h, 'b> {
 /// much it buffers.
 ///
 /// This is `httparse`, but stricter where a proxy in front may read a lenient case differently
-/// (request smuggling): lines must end with CRLF, and the target must be ASCII.
+/// (request smuggling): lines must end with CRLF, the target must be ASCII, and `Host`,
+/// `Content-Length` and `Transfer-Encoding` must leave no doubt (see [`Body`]).
 pub fn parse_head<'h, 'b>(
     buf: &'b [u8],
     headers: &'h mut [Header<'b>],
@@ -42,13 +56,59 @@ pub fn parse_head<'h, 'b>(
     if !target.is_ascii() {
         return Err(Error::Token);
     }
+    let http10 = request.version == Some(0);
     Ok(Some(Head {
         method,
         target,
-        http10: request.version == Some(0),
+        http10,
+        body: check_headers(http10, request.headers)?,
         headers: request.headers,
         len,
     }))
+}
+
+/// Finds the body, and refuses what another server may understand differently.
+///
+/// Stricter than RFC 9112 where that is simpler: a repeated `Content-Length` is refused even if
+/// the values agree, and `chunked` is the only transfer coding.
+fn check_headers(http10: bool, headers: &[Header]) -> Result<Body, Error> {
+    let (mut host, mut length, mut chunked) = (false, None, false);
+    for &Header { name, value } in headers {
+        let valid = if name.eq_ignore_ascii_case("host") {
+            !mem::replace(&mut host, true) && value.iter().all(|&b| is_host_byte(b))
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length.replace(parse_length(value)?).is_none()
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            !mem::replace(&mut chunked, true) && value.eq_ignore_ascii_case(b"chunked")
+        } else {
+            true
+        };
+        if !valid {
+            return Err(Error::HeaderValue);
+        }
+    }
+    match (length, chunked) {
+        _ if !host && !http10 => Err(Error::HeaderName),
+        (None, true) if !http10 => Ok(Body::Chunked),
+        // Both headers, or chunks in HTTP/1.0, which does not have them.
+        (_, true) => Err(Error::HeaderValue),
+        (length, false) => Ok(Body::Length(length.unwrap_or(0))),
+    }
+}
+
+fn parse_length(value: &[u8]) -> Result<u64, Error> {
+    // `parse` alone would also accept `+5`. It refuses an empty value and an overflow.
+    let digits = str::from_utf8(value).ok();
+    let digits = digits.filter(|v| v.bytes().all(|b| b.is_ascii_digit()));
+    digits
+        .and_then(|v| v.parse().ok())
+        .ok_or(Error::HeaderValue)
+}
+
+/// True for what a host and port may contain (RFC 3986 section 3.2.2). So no `/`, `@` or
+/// space, which could make a proxy see another host than we do.
+fn is_host_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:[]".contains(&b)
 }
 
 impl<'b> Head<'_, 'b> {
@@ -76,17 +136,6 @@ impl<'b> Head<'_, 'b> {
             keep |= option.eq_ignore_ascii_case(b"keep-alive");
         }
         keep
-    }
-
-    /// True if bytes of a body may follow the head, or if that is not clear.
-    ///
-    /// Reading a body as the next request would let a client smuggle one past a proxy, so
-    /// only a missing `Content-Length`, or one that is plainly zero, counts as no body.
-    pub fn has_body(&self) -> bool {
-        self.values("transfer-encoding").next().is_some()
-            || self
-                .values("content-length")
-                .any(|v| v.is_empty() || v.iter().any(|&b| b != b'0'))
     }
 }
 
@@ -118,17 +167,18 @@ mod tests {
 
     #[test]
     fn smuggling_tricks_are_refused() {
+        // Each has a `Host`, so that a missing one is never the reason.
         for buf in [
-            &b"GET / HTTP/1.1\nA: b\r\n\r\n"[..],
-            b"GET / HTTP/1.1\r\nA: b\nC: d\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\r\n\n",
-            b"\nGET / HTTP/1.1\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\rC: d\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA : b\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\r\n c\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\0\r\n\r\n",
-            b"GET  / HTTP/1.1\r\n\r\n",
-            b"GET /\xc4\x91 HTTP/1.1\r\n\r\n",
+            &b"GET / HTTP/1.1\nHost: a\r\nA: b\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\nC: d\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\r\n\n",
+            b"\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\rC: d\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA : b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\r\n c\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\0\r\n\r\n",
+            b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /\xc4\x91 HTTP/1.1\r\nHost: a\r\n\r\n",
         ] {
             let result = parse_head(buf, &mut [EMPTY_HEADER; 8]).map(|head| head.is_some());
             assert!(result.is_err(), "{:?}", buf.escape_ascii().to_string());
@@ -149,26 +199,76 @@ mod tests {
             ),
             ("Connection: closed\r\n", true, false), // not the same word
         ] {
+            let headers = &format!("Host: a\r\n{headers}");
             let keep = |line| with_head(line, headers, |head| head.keep_alive());
             assert_eq!(keep("GET / HTTP/1.1"), http11, "1.1 {headers:?}");
             assert_eq!(keep("GET / HTTP/1.0"), http10, "1.0 {headers:?}");
         }
     }
 
+    /// The body announced by `headers`, or `None` if the request is refused.
+    fn body(version: &str, headers: &str) -> Option<Body> {
+        let buf = format!("POST / HTTP/{version}\r\n{headers}\r\n");
+        let mut room = [EMPTY_HEADER; 8];
+        let head = parse_head(buf.as_bytes(), &mut room).ok()?;
+        Some(head.expect("complete").body)
+    }
+
     #[test]
-    fn has_body() {
+    fn finds_the_body() {
         for (headers, expected) in [
-            ("Host: a\r\n", false),
-            ("Content-Length: 0\r\n", false),
-            ("content-length: 5\r\n", true),
-            ("Content-Length: 0\r\nContent-Length: 5\r\n", true),
-            ("Content-Length:\r\n", true),
-            ("Content-Length: 0, 5\r\n", true),
-            ("Transfer-Encoding: chunked\r\n", true),
-            ("Transfer-Encoding:\r\n", true),
+            ("", Some(Body::Length(0))),
+            ("Content-Length: 0\r\n", Some(Body::Length(0))),
+            ("content-length: \t005 \r\n", Some(Body::Length(5))),
+            (
+                "Content-Length: 18446744073709551615\r\n",
+                Some(Body::Length(u64::MAX)),
+            ),
+            ("Content-Length: 18446744073709551616\r\n", None),
+            ("Content-Length:\r\n", None),
+            ("Content-Length: +5\r\n", None),
+            ("Content-Length: -5\r\n", None),
+            ("Content-Length: 0x5\r\n", None),
+            ("Content-Length: 5 5\r\n", None),
+            ("Content-Length: 5, 5\r\n", None),
+            ("Content-Length: 5\r\nContent-Length: 5\r\n", None),
+            ("Content-Length: 0\r\nContent-Length: 5\r\n", None),
+            ("Transfer-Encoding: chunked\r\n", Some(Body::Chunked)),
+            ("transfer-encoding: CHUNKED\r\n", Some(Body::Chunked)),
+            ("Transfer-Encoding:\r\n", None),
+            ("Transfer-Encoding: xchunked\r\n", None),
+            ("Transfer-Encoding: identity\r\n", None),
+            ("Transfer-Encoding: gzip, chunked\r\n", None),
+            ("Transfer-Encoding: chunked, gzip\r\n", None),
+            (
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+                None,
+            ),
+            ("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", None),
+            ("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n", None),
         ] {
-            let got = with_head("POST / HTTP/1.1", headers, |head| head.has_body());
-            assert_eq!(got, expected, "{headers:?}");
+            let headers = format!("Host: a\r\n{headers}");
+            assert_eq!(body("1.1", &headers), expected, "{headers:?}");
+        }
+        assert_eq!(body("1.0", "Content-Length: 5\r\n"), Some(Body::Length(5)));
+        assert_eq!(body("1.0", "Transfer-Encoding: chunked\r\n"), None);
+    }
+
+    #[test]
+    fn host() {
+        for (headers, http11, http10) in [
+            ("", false, true),
+            ("Host:\r\n", true, true), // allowed for a target without a host
+            ("hOST: a.b-c:80\r\n", true, true),
+            ("Host: [::1]:80\r\n", true, true),
+            ("Host: a\r\nHost: a\r\n", false, false),
+            ("Host: a b\r\n", false, false),
+            ("Host: a/b\r\n", false, false),
+            ("Host: a@b\r\n", false, false),
+            ("Host: \u{111}\r\n", false, false),
+        ] {
+            assert_eq!(body("1.1", headers).is_some(), http11, "1.1 {headers:?}");
+            assert_eq!(body("1.0", headers).is_some(), http10, "1.0 {headers:?}");
         }
     }
 }

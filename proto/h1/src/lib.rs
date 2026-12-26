@@ -5,6 +5,6 @@
 mod head;
 mod response;
 
-pub use head::{Head, parse_head};
+pub use head::{Body, Head, parse_head};
 pub use httparse::{EMPTY_HEADER, Error, Header};
 pub use response::ResponseHead;

@@ -584,7 +584,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 #### M2. Bodies, limits and security
 
 - [ ] `Content-Length` bodies and a chunked decoder: guard chunk-size overflow, handle chunk extensions and trailers.
-- [ ] Request smuggling defences: both CL and TE, conflicting CLs, or a TE whose final coding is not `chunked` all return 400. A missing `Host` in HTTP/1.1 also returns 400.
+- [x] Request smuggling defences (`parse_head`): both CL and TE, more than one CL, or any TE other than exactly `chunked` all return 400. A missing `Host` in HTTP/1.1, a repeated one or an invalid one also returns 400.
 - [ ] Limits on request-line length, total header size, header count and body size. (Done in M1, fixed values: 16 KiB for the whole head, 32 headers.)
 - [ ] `Expect: 100-continue`.
 - [ ] Header-read timeout (slowloris), idle keep-alive timeout and body-read timeout, all on the worker's timer wheel.

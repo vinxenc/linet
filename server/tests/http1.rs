@@ -61,7 +61,11 @@ fn a_connection_is_reused_until_the_client_asks_to_close() {
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         assert_eq!(body, target);
     }
-    write!(client, "GET /3 HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+    write!(
+        client,
+        "GET /3 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
     let mut rest = String::new();
     client.read_to_string(&mut rest).unwrap(); // ends only when the server closes
     assert!(rest.ends_with("/3"), "{rest}");
@@ -70,7 +74,7 @@ fn a_connection_is_reused_until_the_client_asks_to_close() {
 #[test]
 fn a_refused_request_gets_its_answer_before_the_close() {
     let mut client = connect(start());
-    write!(client, "GET / HTTP/1.1\r\nBad header\r\n\r\n").unwrap();
+    write!(client, "GET / HTTP/1.1\r\nHost: a\r\nBad header\r\n\r\n").unwrap();
     let mut answer = String::new();
     client.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
@@ -81,7 +85,8 @@ fn a_refused_request_gets_its_answer_before_the_close() {
 #[test]
 fn large_pipelined_answers_all_arrive() {
     let mut client = connect(start());
-    let requests = "GET /large HTTP/1.1\r\n\r\n".repeat(49) + "GET /last HTTP/1.1\r\n\r\n";
+    let requests = "GET /large HTTP/1.1\r\nHost: a\r\n\r\n".repeat(49)
+        + "GET /last HTTP/1.1\r\nHost: a\r\n\r\n";
     client.write_all(requests.as_bytes()).unwrap();
     client.shutdown(Shutdown::Write).unwrap();
     for _ in 0..49 {

@@ -19,6 +19,8 @@ const PIECES: &[&str] = &[
     "\t",
     "A",
     "Host: a\r\n",
+    "Content-Length: 1\r\n",
+    "Transfer-Encoding: chunked\r\n",
     "\0",
     "\u{7f}",
     "\u{111}",
@@ -34,5 +36,6 @@ proptest! {
         let data = parts.concat();
         common::check_head(data.as_bytes());
         common::check_head(format!("GET / HTTP/1.1\r\n{data}").as_bytes());
+        common::check_head(format!("GET / HTTP/1.1\r\nHost: a\r\n{data}\r\n").as_bytes());
     }
 }
