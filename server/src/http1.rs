@@ -39,7 +39,8 @@ pub struct Config {
     /// `max_body` on the slowest connection that should work.
     pub body_timeout: Duration,
     /// How long a connection stays open without a request, or while the client takes nothing
-    /// of an answer.
+    /// of an answer. While output is queued, only this one counts; the time for the rest of a
+    /// head or body starts again after that.
     pub idle_timeout: Duration,
 }
 
@@ -71,6 +72,7 @@ pub struct Request<'a> {
 /// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
 /// when it is sent.
 pub struct Response {
+    /// The body is left out for 204 and 304. 1xx is no answer and becomes 500.
     pub status: StatusCode,
     pub content_type: &'static str,
     pub body: Cow<'static, [u8]>,
@@ -345,11 +347,19 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             false => None,
         };
         let &Head { method, target, .. } = head;
-        let response = (self.shared.respond)(&Request {
+        let mut response = (self.shared.respond)(&Request {
             method,
             target,
             body,
         });
+        if response.status.is_informational() {
+            // Not an answer: the client would go on waiting for one.
+            let status = StatusCode::INTERNAL_SERVER_ERROR;
+            response = Response {
+                status,
+                ..Response::text(status.canonical_reason().unwrap_or_default())
+            };
+        }
         // A body in an answer to HEAD would be read as the start of the next answer.
         write_response(out, &response, date, connection, method != "HEAD");
         keep_alive
@@ -434,15 +444,17 @@ fn write_response(
     connection: Option<&str>,
     with_body: bool,
 ) {
+    // The client does not expect a body after these, and would read it as the next answer.
+    let bodyless = [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&response.status);
     let head = ResponseHead {
         status: response.status,
         date,
         content_type: response.content_type,
-        content_length: response.body.len(),
+        content_length: (!bodyless).then_some(response.body.len()),
         connection,
     };
     head.write_to(out);
-    if with_body {
+    if with_body && !bodyless {
         out.extend_from_slice(&response.body);
     }
 }
@@ -739,6 +751,39 @@ mod tests {
         // Nothing to wait for, or a body that is not wanted.
         assert_eq!(status(head("Content-Length: 0").as_bytes()), (200, false));
         assert_eq!(status(head("Content-Length: 101").as_bytes()), (413, true));
+    }
+
+    #[test]
+    fn answers_that_cannot_have_a_body_have_none() {
+        for (status, line, length) in [
+            (StatusCode::NO_CONTENT, "204 No Content", None),
+            (StatusCode::NOT_MODIFIED, "304 Not Modified", None),
+            // Not an answer: the client would wait for another one.
+            (
+                StatusCode::CONTINUE,
+                "500 Internal Server Error",
+                Some("21"),
+            ),
+        ] {
+            let mut io = fake_io(usize::MAX);
+            io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+            let respond = move |_: &Request| Response {
+                status,
+                ..Response::text("x")
+            };
+            Http1::new(respond).handler().on_data(&mut io);
+            let output = String::from_utf8(io.output).unwrap();
+            let (head, body) = output.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.starts_with(&format!("HTTP/1.1 {line}\r\n")),
+                "{output}"
+            );
+            let got = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "));
+            assert_eq!(got, length, "{output}");
+            assert_eq!(body.len().to_string(), length.unwrap_or("0"), "{output}");
+        }
     }
 
     #[test]

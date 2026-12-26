@@ -125,16 +125,18 @@ impl<'b> Head<'_, 'b> {
             .map(|h| h.value)
     }
 
+    /// The parts of every header called `name`, whose value is a list separated by commas.
+    fn list(&self, name: &str) -> impl Iterator<Item = &'b [u8]> {
+        let values = self.values(name);
+        values.flat_map(|v| v.split(|&b| b == b',').map(<[u8]>::trim_ascii))
+    }
+
     /// True if the client wants to send more requests on this connection.
     ///
     /// The default is yes for HTTP/1.1 and no for HTTP/1.0; `close` wins over `keep-alive`.
     pub fn keep_alive(&self) -> bool {
         let mut keep = !self.http10;
-        for option in self
-            .values("connection")
-            .flat_map(|v| v.split(|&b| b == b','))
-        {
-            let option = option.trim_ascii();
+        for option in self.list("connection") {
             if option.eq_ignore_ascii_case(b"close") {
                 return false;
             }
@@ -148,7 +150,7 @@ impl<'b> Head<'_, 'b> {
     pub fn expects_continue(&self) -> bool {
         !self.http10
             && self
-                .values("expect")
+                .list("expect")
                 .any(|v| v.eq_ignore_ascii_case(b"100-continue"))
     }
 }
@@ -230,6 +232,11 @@ mod tests {
                 true,
             ),
             ("GET / HTTP/1.1", "Host: a\r\nExpect: 200-ok\r\n", false),
+            (
+                "GET / HTTP/1.1",
+                "Host: a\r\nExpect: x , 100-continue\r\n",
+                true,
+            ),
             ("GET / HTTP/1.0", "Expect: 100-continue\r\n", false),
         ] {
             let expects = with_head(line, headers, |head| head.expects_continue());

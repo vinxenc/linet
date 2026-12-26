@@ -13,8 +13,9 @@ pub struct ResponseHead<'a> {
     pub date: &'a [u8],
     /// Must not hold a CR or LF: it would let the text start a header or response of its own.
     pub content_type: &'a str,
-    /// Length of the body. In an answer to `HEAD`, of the body that `GET` would get.
-    pub content_length: usize,
+    /// Length of the body. In an answer to `HEAD`, of the body that `GET` would get. `None` if
+    /// the status does not allow a body.
+    pub content_length: Option<usize>,
     /// Value of the `Connection` header; `None` leaves it out.
     pub connection: Option<&'a str>,
 }
@@ -39,8 +40,9 @@ impl ResponseHead<'_> {
         out.extend_from_slice(self.date);
         out.extend_from_slice(b"\r\nContent-Type: ");
         out.extend_from_slice(self.content_type.as_bytes());
-        out.extend_from_slice(b"\r\nContent-Length: ");
-        write!(out, "{}", self.content_length).expect("writing to a Vec cannot fail");
+        if let Some(length) = self.content_length {
+            write!(out, "\r\nContent-Length: {length}").expect("writing to a Vec cannot fail");
+        }
         if let Some(connection) = self.connection {
             out.extend_from_slice(b"\r\nConnection: ");
             out.extend_from_slice(connection.as_bytes());
@@ -59,7 +61,7 @@ mod tests {
             status: StatusCode::OK,
             date: b"Sun, 06 Nov 1994 08:49:37 GMT",
             content_type: "text/plain",
-            content_length: 1234,
+            content_length: Some(1234),
             connection: None,
         };
         let mut out = b"before".to_vec(); // appends, so that pipelined answers can share it
@@ -71,7 +73,7 @@ mod tests {
         assert_eq!(str::from_utf8(&out).unwrap(), expected);
 
         head.status = StatusCode::BAD_REQUEST;
-        head.content_length = 0;
+        head.content_length = Some(0);
         head.connection = Some("close");
         out.clear();
         head.write_to(&mut out);
