@@ -3,14 +3,7 @@ use std::mem;
 use std::net::Shutdown;
 use std::time::Duration;
 
-use linet_io::{IoContext, Readiness, Watermarks, WriteBuf};
-
-/// Stop reading while this many bytes wait for the handler to consume them.
-///
-/// A handler that needs more than this to make progress is not called again, so its own
-/// limits (request head size, for example) must be lower.
-// ponytail: fixed; move it next to `Watermarks` when a protocol needs another value.
-const MAX_INPUT: usize = 64 * 1024;
+use linet_io::{IoContext, MAX_INPUT, Readiness, Watermarks, WriteBuf};
 
 /// What `Conn` needs from a socket.
 pub trait Socket: Read + Write {

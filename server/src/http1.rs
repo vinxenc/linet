@@ -10,12 +10,10 @@ use linet_h1::{
     Body, CONTINUE, Chunked, ChunkedError, EMPTY_HEADER, Error, Head, ResponseHead, parse_head,
 };
 use linet_http::Status;
-use linet_io::{ConnectionHandler, IoContext, Readiness};
+use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
-/// A longer request head is refused. Must stay below what a backend buffers for one
-/// connection (64 KiB in `rt-tokio`), or a long head would hang instead.
-const MAX_HEAD: usize = 16 * 1024;
-const MAX_HEADERS: usize = 32;
+/// The highest `Config::max_headers`: room for this many is on the stack.
+const MAX_HEADERS: usize = 128;
 /// Answers to pipelined requests are sent together, once this many bytes are ready.
 const BATCH: usize = 16 * 1024;
 /// A buffer that grew beyond this is not kept for later.
@@ -27,6 +25,11 @@ type DateText = [u8; 29];
 /// What one connection may use.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// A request with a longer head is refused with 431. This covers the request line, all
+    /// headers and the empty line after them. At most 64 KiB ([`MAX_INPUT`]).
+    pub max_head: usize,
+    /// A request with more headers is refused with 431. At most 128.
+    pub max_headers: usize,
     /// A request with a longer body is refused with 413. Each connection can hold this much.
     pub max_body: usize,
     /// For the rest of a request head, from its first byte; for a new connection, also for the
@@ -43,6 +46,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            max_head: 16 * 1024,
+            max_headers: 32,
             max_body: 1024 * 1024,
             head_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(30),
@@ -109,7 +114,11 @@ impl<F: Fn(&Request) -> Response + 'static> Http1<F> {
         Self::with_config(Config::default(), respond)
     }
 
+    /// # Panics
+    /// If `max_head` is 0, or it or `max_headers` is higher than it can be.
     pub fn with_config(config: Config, respond: F) -> Self {
+        assert!((1..=MAX_INPUT).contains(&config.max_head), "max_head");
+        assert!(config.max_headers <= MAX_HEADERS, "max_headers");
         Self(Rc::new(Shared {
             respond,
             config,
@@ -223,7 +232,12 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
     /// Also returns how many bytes of input are done with.
     fn answer(&mut self, input: &[u8], out: &mut Vec<u8>) -> (usize, Stop) {
         let date = self.shared.date();
-        let max_body = self.shared.config.max_body;
+        let Config {
+            max_head,
+            max_headers,
+            max_body,
+            ..
+        } = self.shared.config;
         let mut room = [EMPTY_HEADER; MAX_HEADERS];
         let mut pos = 0;
         while out.len() < BATCH {
@@ -250,7 +264,7 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             }
             let rest = &input[pos..];
             // Never look past the limit: the outcome must not depend on how bytes arrive.
-            let buf = &rest[..rest.len().min(MAX_HEAD)];
+            let buf = &rest[..rest.len().min(max_head)];
             let scanned = mem::take(&mut self.scanned) as usize;
             // Some old clients send this after a body (RFC 9112 section 2.2). `httparse` skips it
             // too, but then many of them would be parsed again and again.
@@ -259,11 +273,11 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 continue;
             }
             // A head is parsed from its start every time, so do it only when a line ended.
-            // `MAX_HEADERS` then limits how often a client that sends byte by byte costs that.
+            // `max_headers` then limits how often a client that sends byte by byte costs that.
             let worth_parsing =
-                scanned == 0 || buf.len() == MAX_HEAD || buf[scanned..].contains(&b'\n');
+                scanned == 0 || buf.len() == max_head || buf[scanned..].contains(&b'\n');
             let parsed = if worth_parsing {
-                parse_head(buf, &mut room)
+                parse_head(buf, &mut room[..max_headers])
             } else {
                 Ok(None)
             };
@@ -278,7 +292,7 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                         _ => Err(Status::CONTENT_TOO_LARGE),
                     },
                 },
-                Ok(None) if buf.len() < MAX_HEAD => {
+                Ok(None) if buf.len() < max_head => {
                     self.scanned = buf.len() as u32;
                     return (pos, Stop::Incomplete);
                 }
@@ -526,6 +540,8 @@ mod tests {
         }
     }
 
+    const HEAD_SIZE: usize = 1000;
+    const HEADERS: usize = 10;
     const MAX_BODY: usize = 100;
     const HEAD: Duration = Duration::from_secs(1);
     const BODY: Duration = Duration::from_secs(2);
@@ -534,6 +550,8 @@ mod tests {
     /// Answers with the method, target and body of the request.
     fn echo_target() -> Box<dyn ConnectionHandler> {
         let config = Config {
+            max_head: HEAD_SIZE,
+            max_headers: HEADERS,
             max_body: MAX_BODY,
             head_timeout: HEAD,
             body_timeout: BODY,
@@ -790,16 +808,53 @@ mod tests {
         // One more than `n`, with `Host`.
         let headers = |n| format!("GET / HTTP/1.1\r\nHost: a\r\n{}\r\n", "A: b\r\n".repeat(n));
         for (request, expected) in [
-            (with_padding(MAX_HEAD - overhead), (200, false)),
-            (with_padding(MAX_HEAD - overhead + 1), (431, true)),
-            ("x".repeat(MAX_HEAD), (431, true)),
-            (headers(MAX_HEADERS - 1), (200, false)),
-            (headers(MAX_HEADERS), (431, true)),
+            (with_padding(HEAD_SIZE - overhead), (200, false)),
+            (with_padding(HEAD_SIZE - overhead + 1), (431, true)),
+            ("x".repeat(HEAD_SIZE), (431, true)),
+            (headers(HEADERS - 1), (200, false)),
+            (headers(HEADERS), (431, true)),
         ] {
             let request = request.as_bytes();
             assert_eq!(status(request), expected);
             let pieces = serve_pieces(request.chunks(1));
             assert_eq!(pieces, serve(request));
+        }
+    }
+
+    #[test]
+    fn the_highest_limits_work() {
+        let config = Config {
+            max_head: MAX_INPUT,
+            max_headers: MAX_HEADERS,
+            ..Config::default()
+        };
+        let start = "GET / HTTP/1.0\r\n".to_owned() + &"A: b\r\n".repeat(MAX_HEADERS - 1) + "A: ";
+        for (length, status) in [(MAX_INPUT, "200"), (MAX_INPUT + 1, "431")] {
+            let mut io = fake_io(usize::MAX);
+            let padding = "x".repeat(length - start.len() - 4);
+            io.input = format!("{start}{padding}\r\n\r\n").into();
+            Http1::with_config(config, |_| Response::text(""))
+                .handler()
+                .on_data(&mut io);
+            assert_eq!(&io.output[9..12], status.as_bytes());
+        }
+        for bad in [
+            Config {
+                max_head: MAX_INPUT + 1,
+                ..config
+            },
+            Config {
+                max_head: 0,
+                ..config
+            },
+            Config {
+                max_headers: MAX_HEADERS + 1,
+                ..config
+            },
+        ] {
+            let result =
+                std::panic::catch_unwind(|| drop(Http1::with_config(bad, |_| Response::text(""))));
+            assert!(result.is_err(), "{bad:?}");
         }
     }
 

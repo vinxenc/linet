@@ -2,6 +2,12 @@ use std::time::Duration;
 
 use crate::Readiness;
 
+/// A backend stops reading while this many bytes wait for the handler to consume them.
+///
+/// A handler that needs more than this to make progress is not called again, so its own
+/// limits (request head size, for example) must not be higher.
+pub const MAX_INPUT: usize = 64 * 1024;
+
 /// What a connection handler may do with its connection's I/O.
 ///
 /// A backend (`rt-tokio`, later `rt-uring`) implements this and lends it as

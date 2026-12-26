@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M2** (bodies, limits and security). M1 is done: `cargo run --release -p linet-server --example hello`.
+**Next: M3** (framework API, Express style). M2 is done: bodies, limits and timeouts are in `linet_server::Config`. Try it: `cargo run --release -p linet-server --example hello`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -585,7 +585,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 
 - [x] `Content-Length` bodies and a chunked decoder (`Chunked` in `proto/h1`: `httparse` reads the sizes and trailers, our checks are stricter). Extensions and trailers are checked, limited and dropped. A body is collected in memory, up to `Config::max_body`.
 - [x] Request smuggling defences (`parse_head`): both CL and TE, more than one CL, or any TE other than exactly `chunked` all return 400. A missing `Host` in HTTP/1.1, a repeated one or an invalid one also returns 400.
-- [ ] Limits on request-line length, total header size, header count and body size. (Done in M1, fixed values: 16 KiB for the whole head, 32 headers.)
+- [x] Limits on head size, header count and body size, all in `Config`: 16 KiB, 32 headers and 1 MiB by default. The request line has no limit of its own: it counts towards the head, so a long one gets 431 and not 414.
 - [x] `Expect: 100-continue`: answered once the head is accepted, unless a part of the body is already there. A body that is too long gets 413 instead.
 - [x] Header-read timeout (slowloris), idle keep-alive timeout and body-read timeout, all on the worker's timer wheel (`DelayQueue` of `tokio-util`, one entry per connection). A handler asks with `IoContext::set_timeout`. A client that takes nothing of its answer for the idle timeout is cut off too.
 - [x] Error responses 400, 408, 413 and 431, followed by a clean close.
