@@ -395,7 +395,8 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             Waiting::Reader
         } else if self.partial.is_some() {
             Waiting::Body
-        } else if !io.read_buf().is_empty() {
+        } else if !matches!(io.read_buf(), b"" | b"\r") {
+            // Not for a lone CR: it may belong to an empty line, which is ignored.
             Waiting::Head
         } else {
             Waiting::Request
@@ -979,6 +980,8 @@ mod tests {
         // The timeout that each piece starts, if any.
         for (piece, timeout) in [
             ("\r\n", None), // no request yet
+            ("\r", None),
+            ("\n", None),
             ("GET", Some(HEAD)),
             (" / HTTP/1.1\r\n", None),
             ("Host: a\r\n\r\n", Some(IDLE)),
