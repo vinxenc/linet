@@ -20,3 +20,10 @@ path = "fuzz_targets/h1_head.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "h1_chunked"
+path = "fuzz_targets/h1_chunked.rs"
+test = false
+doc = false
+bench = false

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
-use linet_h1::{Body, EMPTY_HEADER, Error, Head, ResponseHead, parse_head};
+use linet_h1::{Body, Chunked, ChunkedError, EMPTY_HEADER, Error, Head, ResponseHead, parse_head};
 use linet_http::Status;
 use linet_io::{ConnectionHandler, IoContext, Readiness};
 
@@ -74,8 +74,7 @@ impl Response {
 /// Create it on the worker's thread and call [`handler`](Self::handler) for each connection:
 /// they share the function that answers, the current date and an output buffer.
 ///
-/// `respond` is called once the whole body is there. Chunked bodies are refused with 501 until
-/// they are supported, and so is `CONNECT`.
+/// `respond` is called once the whole body is there. `CONNECT` is refused with 501.
 // ponytail: `respond` is synchronous and returns the whole body; the `Service` trait of
 // milestone M3 replaces it.
 pub struct Http1<F>(Rc<Shared<F>>);
@@ -145,7 +144,36 @@ struct Partial {
     head: Vec<u8>,
     /// Grows with what arrives: the announced length may be a lie.
     body: Vec<u8>,
-    missing: usize,
+    rest: Rest,
+}
+
+/// How to find the end of a partial body.
+enum Rest {
+    /// This many bytes are missing.
+    Length(usize),
+    Chunked(Chunked),
+}
+
+impl Partial {
+    /// Adds the start of `input` to the body. Returns how many bytes are done with, and
+    /// whether the body is complete.
+    fn fill(&mut self, input: &[u8], max_body: usize) -> Result<(usize, bool), Status> {
+        match &mut self.rest {
+            Rest::Length(missing) => {
+                let new = &input[..input.len().min(*missing)];
+                self.body.extend_from_slice(new);
+                *missing -= new.len();
+                Ok((new.len(), *missing == 0))
+            }
+            Rest::Chunked(chunked) => {
+                let result = chunked.decode(input, &mut self.body, max_body);
+                result.map_err(|e| match e {
+                    ChunkedError::Invalid => Status::BAD_REQUEST,
+                    ChunkedError::TooLarge => Status::CONTENT_TOO_LARGE,
+                })
+            }
+        }
+    }
 }
 
 /// Why [`Conn::answer`] stopped.
@@ -163,16 +191,20 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
     /// Also returns how many bytes of input are done with.
     fn answer(&mut self, input: &[u8], out: &mut Vec<u8>) -> (usize, Stop) {
         let date = self.shared.date();
+        let max_body = self.shared.config.max_body;
         let mut room = [EMPTY_HEADER; MAX_HEADERS];
         let mut pos = 0;
         while out.len() < BATCH {
             if let Some(mut partial) = self.partial.take() {
-                let new = &input[pos..];
-                let new = &new[..new.len().min(partial.missing)];
-                partial.body.extend_from_slice(new);
-                partial.missing -= new.len();
-                pos += new.len();
-                if partial.missing > 0 {
+                let (used, complete) = match partial.fill(&input[pos..], max_body) {
+                    Ok(progress) => progress,
+                    Err(status) => {
+                        refuse(out, status, &date, &partial.head);
+                        return (input.len(), Stop::Close);
+                    }
+                };
+                pos += used;
+                if !complete {
                     self.partial = Some(partial);
                     return (pos, Stop::Incomplete);
                 }
@@ -203,15 +235,14 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             } else {
                 Ok(None)
             };
-            let max_body = self.shared.config.max_body;
             let accepted = match parsed {
                 // A 2xx answer would open a tunnel (RFC 9110 section 9.3.6): a proxy in front
                 // would then pass on requests it has not checked, and we would answer them.
                 Ok(Some(head)) if head.method == "CONNECT" => Err(Status::NOT_IMPLEMENTED),
                 Ok(Some(head)) => match head.body {
-                    Body::Chunked => Err(Status::NOT_IMPLEMENTED),
+                    Body::Chunked => Ok((head, Rest::Chunked(Chunked::default()))),
                     Body::Length(n) => match usize::try_from(n) {
-                        Ok(length) if length <= max_body => Ok((head, length)),
+                        Ok(length) if length <= max_body => Ok((head, Rest::Length(length))),
                         _ => Err(Status::CONTENT_TOO_LARGE),
                     },
                 },
@@ -225,7 +256,7 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 Err(Error::Version) => Err(Status::HTTP_VERSION_NOT_SUPPORTED),
                 Err(_) => Err(Status::BAD_REQUEST),
             };
-            let (head, length) = match accepted {
+            let (head, body) = match accepted {
                 Ok(accepted) => accepted,
                 Err(status) => {
                     refuse(out, status, &date, buf);
@@ -234,19 +265,23 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 }
             };
 
+            pos += head.len;
             let (head_bytes, rest) = rest.split_at(head.len);
-            let Some(body) = rest.get(..length) else {
-                self.partial = Some(Box::new(Partial {
-                    head: head_bytes.to_vec(),
-                    body: rest.to_vec(),
-                    missing: length - rest.len(),
-                }));
-                return (input.len(), Stop::Incomplete);
-            };
-            pos += head.len + length;
-            if !self.respond(&head, body, &date, out) {
-                return (input.len(), Stop::Close);
+            // The usual case, without a copy: all of the body is here, or there is none.
+            if let Rest::Length(length) = body
+                && let Some(body) = rest.get(..length)
+            {
+                pos += length;
+                if !self.respond(&head, body, &date, out) {
+                    return (input.len(), Stop::Close);
+                }
+                continue;
             }
+            self.partial = Some(Box::new(Partial {
+                head: head_bytes.to_vec(),
+                body: Vec::new(),
+                rest: body,
+            }));
         }
         (pos, Stop::BatchFull)
     }
@@ -485,6 +520,9 @@ mod tests {
             // The body looks like a request, and must not be answered as one.
             b"POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 18\r\n\r\nGET /2 HTTP/1.0\r\n\r\nGET /3 HTTP/1.0\r\n\r\n",
             b"POST /1 HTTP/1.0\r\nContent-Length: 3\r\n\r\nabcGET /2 HTTP/1.0\r\n\r\n",
+            b"POST /1 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3;x\r\nabc\r\n1\r\nd\r\n0\r\nA: b\r\n\r\nGET /2 HTTP/1.0\r\n\r\n",
+            b"POST /1 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcd\r\n0\r\n\r\nGET /2 HTTP/1.0\r\n\r\n",
+            b"POST /1 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n62\r\nGET /2 HTTP/1.0\r\n\r\n",
             b"POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n\r\nGET /2 HTTP/1.0\r\n\r\n",
         ] {
             let whole = serve(input);
@@ -539,12 +577,26 @@ mod tests {
     }
 
     #[test]
+    fn a_chunked_body_is_decoded() {
+        let (output, closed) = serve(
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\
+              3\r\nabc\r\n1\r\nd\r\n0\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n",
+        );
+        assert!(
+            output.contains("\r\n\r\nPOST /abcdHTTP/1.1 200"),
+            "{output}"
+        );
+        assert!(output.ends_with("GET /2") && !closed, "{output}");
+    }
+
+    #[test]
     fn head_gets_the_length_but_no_body() {
         let (output, _) = serve(b"HEAD /a HTTP/1.1\r\nHost: a\r\n\r\n");
         assert!(output.ends_with("Content-Length: 7\r\n\r\n"), "{output}");
         // Also when the request is refused, whether or not its head could be parsed.
         for request in [
             &b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n\r\n"[..],
+            b"HEAD / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nx",
             b"HEAD / HTTP/1.1\r\nHost: a\r\nA : b\r\n\r\n",
             b"HEAD / HTTP/2.0\r\n\r\n",
         ] {
@@ -571,8 +623,12 @@ mod tests {
             (b"\x16\x03\x01", 400), // TLS: refused without waiting for a whole head
             (b"PRI * HTTP/2.0\r\n\r\n", 505),
             (
-                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
-                501,
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nx",
+                400,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n65\r\n",
+                413,
             ),
             (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n", 501),
         ] {

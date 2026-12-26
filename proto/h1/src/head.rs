@@ -46,9 +46,7 @@ pub fn parse_head<'h, 'b>(
     let Status::Complete(len) = request.parse(buf)? else {
         return Ok(None);
     };
-    // No early exit, so that the compiler can check many bytes per instruction.
-    let bare_lf = |bad, (&a, &b): (&u8, &u8)| bad | (a != b'\r' && b == b'\n');
-    if buf[0] == b'\n' || buf[..len].iter().zip(&buf[1..len]).fold(false, bare_lf) {
+    if has_bare_lf(&buf[..len]) {
         return Err(Error::NewLine);
     }
     // A complete request has all of them.
@@ -65,6 +63,13 @@ pub fn parse_head<'h, 'b>(
         headers: request.headers,
         len,
     }))
+}
+
+/// True if a line in `buf`, which is not empty, ends with LF alone. `httparse` allows that.
+pub(crate) fn has_bare_lf(buf: &[u8]) -> bool {
+    // No early exit, so that the compiler can check many bytes per instruction.
+    let bare_lf = |bad, (&a, &b): (&u8, &u8)| bad | (a != b'\r' && b == b'\n');
+    buf[0] == b'\n' || buf.iter().zip(&buf[1..]).fold(false, bare_lf)
 }
 
 /// Finds the body, and refuses what another server may understand differently.

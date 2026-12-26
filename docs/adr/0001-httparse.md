@@ -15,3 +15,8 @@ alone is faster on small heads (`benchmark/README.md`). One dependency, which ha
 and uses `unsafe` for SIMD. A malformed version is answered with 505 instead of 400, because
 `httparse` does not tell the two apart, and HTTP/1.2 and later, which do not exist, are refused
 instead of treated as HTTP/1.1.
+
+**Chunked bodies** (added 2026-12-26). `httparse` also reads the chunk sizes and the trailers; only
+the steps between them are ours. The crates that decode a whole body did not fit:
+`chunked_transfer`, the common one, cannot go on after a size line that arrived in part, has no
+limit for such a line, accepts `+5` as a size and refuses trailers. The others are new and hardly used.
