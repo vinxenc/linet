@@ -28,7 +28,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 - [ ] `panic = "unwind"` + `catch_unwind` around the inline poll and request tasks (answer 500, clear `busy`).
 - [ ] Handler timeout on a timer wheel with a per-request sequence number checked in `complete`.
-- [ ] Keep-alive timeout, and header / body read timeout from the first byte (slowloris).
+- [x] Keep-alive timeout, and header / body read timeout from the first byte (slowloris).
 - [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
 - [ ] Graceful shutdown on SIGTERM: stop accepting, drain with a deadline, close idle connections.
 - [ ] `AcceptPolicy` hook, `WorkerStats`, handler poll hook — each measured to cost nothing when unused.
@@ -239,7 +239,7 @@ server.accept_policy(MaxConnections::new(50_000).then(AcceptRate::per_sec(2_000)
 
 - [ ] Switch the release profile from `panic = "abort"` to `panic = "unwind"`, and add `catch_unwind` around the inline poll (it runs while `Server` is mutably borrowed) and around request tasks.
 - [ ] Handler timeout on the timer wheel, answering 503, with a per-request sequence number checked in `complete()` alongside the generation.
-- [ ] Header and body read timeout, counted from the first byte of a request.
+- [x] Header and body read timeout, counted from the first byte of a request.
 - [x] File-descriptor exhaustion: when `accept` fails with EMFILE/ENFILE, retry from a timer (the mio listener is edge-triggered and may not signal again).
 - [ ] Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests with a deadline, close idle connections.
 - [ ] `AcceptPolicy` hook, `WorkerStats`, and the handler poll hook, each measured to cost nothing when unused.
@@ -252,7 +252,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 <name>/
 ├── Cargo.toml            # workspace: members, shared deps, lints, release profile
 ├── crates/
-│   ├── core/             # <name>-core: errors, config, slab + generation handles, timer wheel
+│   ├── core/             # <name>-core: errors, config, slab + generation handles
 │   ├── io/               # <name>-io: IoContext and ConnectionHandler traits, read/write buffers, readiness
 │   ├── rt-tokio/         # <name>-rt-tokio: tokio backend, workers, SO_REUSEPORT listeners
 │   ├── rt-uring/         # <name>-rt-uring: io_uring backend, Linux only        [M6]
@@ -279,7 +279,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 **Rules that keep it scalable**
 
 - **Dependencies point one way.** `framework` → `server`, `router` → `proto/*` → `http` → `core`, and separately `rt-*` → `io` → `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
-- **One protocol interface.** `server` implements the `ConnectionHandler` trait (`on_data`, `on_writable`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `server`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
+- **One protocol interface.** `server` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `server`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
 - **Shared HTTP types.** `http` holds the request/response views used by both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
 - **Opt-in feature flags** on the `framework` crate: `tls`, `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
 - **Each protocol owns its tests:** a fuzz target and a conformance suite per crate (byte-split tests for h1, Autobahn for ws, h2spec for h2).
@@ -587,8 +587,8 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Request smuggling defences (`parse_head`): both CL and TE, more than one CL, or any TE other than exactly `chunked` all return 400. A missing `Host` in HTTP/1.1, a repeated one or an invalid one also returns 400.
 - [ ] Limits on request-line length, total header size, header count and body size. (Done in M1, fixed values: 16 KiB for the whole head, 32 headers.)
 - [x] `Expect: 100-continue`: answered once the head is accepted, unless a part of the body is already there. A body that is too long gets 413 instead.
-- [ ] Header-read timeout (slowloris), idle keep-alive timeout and body-read timeout, all on the worker's timer wheel.
-- [ ] Error responses 400, 408, 413 and 431, followed by a clean close. (Missing: 408.)
+- [x] Header-read timeout (slowloris), idle keep-alive timeout and body-read timeout, all on the worker's timer wheel (`DelayQueue` of `tokio-util`, one entry per connection). A handler asks with `IoContext::set_timeout`. A client that takes nothing of its answer for the idle timeout is cut off too.
+- [x] Error responses 400, 408, 413 and 431, followed by a clean close.
 
 #### M3. Framework API (Express style)
 

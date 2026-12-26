@@ -7,6 +7,7 @@ pub struct Status(u16);
 impl Status {
     pub const OK: Self = Self(200);
     pub const BAD_REQUEST: Self = Self(400);
+    pub const REQUEST_TIMEOUT: Self = Self(408);
     pub const CONTENT_TOO_LARGE: Self = Self(413);
     pub const REQUEST_HEADER_FIELDS_TOO_LARGE: Self = Self(431);
     pub const NOT_IMPLEMENTED: Self = Self(501);
@@ -22,6 +23,7 @@ impl Status {
         match self {
             Self::OK => "OK",
             Self::BAD_REQUEST => "Bad Request",
+            Self::REQUEST_TIMEOUT => "Request Timeout",
             Self::CONTENT_TOO_LARGE => "Content Too Large",
             Self::REQUEST_HEADER_FIELDS_TOO_LARGE => "Request Header Fields Too Large",
             Self::NOT_IMPLEMENTED => "Not Implemented",
@@ -40,6 +42,7 @@ mod tests {
         for status in [
             Status::OK,
             Status::BAD_REQUEST,
+            Status::REQUEST_TIMEOUT,
             Status::CONTENT_TOO_LARGE,
             Status::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Status::NOT_IMPLEMENTED,

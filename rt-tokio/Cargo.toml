@@ -14,6 +14,8 @@ mio = { version = "1.2", features = ["net", "os-poll"] }
 # `all` unlocks `set_reuse_port`, which the standard library does not offer.
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.55", features = ["net", "rt", "time"] }
+# Why: docs/adr/0003-delay-queue.md
+tokio-util = { version = "0.7", features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1.55", features = ["io-util", "macros"] }

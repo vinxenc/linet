@@ -1,5 +1,7 @@
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::net::Shutdown;
+use std::time::Duration;
 
 use linet_io::{IoContext, Readiness, Watermarks, WriteBuf};
 
@@ -43,6 +45,11 @@ pub struct Conn<S> {
     readiness: Readiness,
     /// An event said that the peer is done or the socket failed: read until that shows.
     hung_up: bool,
+    /// What the handler gave to `set_timeout`, in ms; 0 for nothing yet. A `Duration` would
+    /// take four times the space in every connection.
+    timeout: u32,
+    /// The time of `timeout` starts now: it was set, or the peer took some output.
+    restart_timeout: bool,
     /// Graceful close requested: send `out`, then `finish`, then wait for the peer's end.
     closing: bool,
     /// `finish` was called on the socket.
@@ -61,6 +68,8 @@ impl<S: Socket> Conn<S> {
             // A new socket has room to write; it is readable once an event says so.
             readiness: Readiness::WRITABLE,
             hung_up: false,
+            timeout: 0,
+            restart_timeout: false,
             closing: false,
             end_sent: false,
             stopped: false,
@@ -173,7 +182,14 @@ impl<S: Socket> Conn<S> {
             return false;
         };
         self.out.consume(sent, wm);
+        self.restart_timeout |= sent > 0;
         sent > 0 && !self.closing && !self.out.read_paused()
+    }
+
+    /// The handler's timeout, if it starts now.
+    pub fn restarted_timeout(&mut self) -> Option<Duration> {
+        let restart = mem::take(&mut self.restart_timeout) && self.timeout > 0;
+        restart.then(|| Duration::from_millis(self.timeout.into()))
     }
 
     /// The view of this connection to lend to a handler for one call. `new` is what `read`
@@ -272,6 +288,12 @@ impl<S: Socket> IoContext for ConnIo<'_, S> {
 
     fn readiness(&self) -> Readiness {
         self.conn.readiness
+    }
+
+    fn set_timeout(&mut self, after: Duration) {
+        // At most 49 days, which is also far below what the timers can take.
+        self.conn.timeout = u32::try_from(after.as_millis()).map_or(u32::MAX, |ms| ms.max(1));
+        self.conn.restart_timeout = true;
     }
 
     fn shutdown(&mut self) {
@@ -612,5 +634,24 @@ mod tests {
         c.set_ready(Readiness::WRITABLE);
         assert!(!c.flush(WM));
         assert!(c.is_finished());
+    }
+
+    #[test]
+    fn the_timeout_starts_again_when_the_peer_takes_output() {
+        let mut c = conn([], 2);
+        assert_eq!(c.restarted_timeout(), None);
+        let second = Duration::from_secs(1);
+        let mut io = c.io(WM, &[]);
+        io.set_timeout(second);
+        io.write(b"hello");
+        drop(io);
+        assert_eq!(c.restarted_timeout(), Some(second));
+        c.set_ready(Readiness::WRITABLE);
+        c.flush(WM);
+        assert_eq!(c.restarted_timeout(), None, "the socket is still full");
+        c.sock.room = 1;
+        c.set_ready(Readiness::WRITABLE);
+        c.flush(WM);
+        assert_eq!(c.restarted_timeout(), Some(second));
     }
 }

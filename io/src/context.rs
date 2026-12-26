@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::Readiness;
 
 /// What a connection handler may do with its connection's I/O.
@@ -17,6 +19,13 @@ pub trait IoContext {
 
     /// Last readiness reported for the socket, e.g. `READ_CLOSED` once the peer is done.
     fn readiness(&self) -> Readiness;
+
+    /// Asks for one call of `on_timeout` when `after` is over, in place of the one asked for
+    /// before.
+    ///
+    /// While output is queued, the time starts again whenever the peer takes some of it: a slow
+    /// reader is fine, one that stopped is not.
+    fn set_timeout(&mut self, after: Duration);
 
     /// Graceful close: stop reading, send everything already written, then close.
     ///

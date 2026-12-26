@@ -118,7 +118,7 @@ The machine and Docker are those of [helloworld](#helloworld).
 | --- | --- |
 | Server limits | **1 CPU, 2 GiB RAM**: `--cpuset-cpus`, `--memory`, no swap |
 | Client | `idle_client` in its own container on the other CPUs, over loopback |
-| Changed settings | Longer keep-alive timeouts for actix, ntex and uWebSockets, and higher connection limits for actix and ntex: by default they close these connections |
+| Changed settings | Longer keep-alive timeouts for linet (since it has one), actix, ntex and uWebSockets, and higher connection limits for actix and ntex: by default they close these connections |
 
 Kernel memory (socket buffers) is not included: OrbStack does not count it per container. It is
 needed by every server, and was about 4 KB per socket in the M0 prototype.
@@ -126,8 +126,8 @@ needed by every server, and was about 4 KB per socket in the M0 prototype.
 ### Results: 2026-12-24
 
 linet needs about half the memory of uWebSockets per connection. hyper and actix need about 80 times
-as much as linet, ntex almost 100 times. linet has no timeouts yet (milestone M2); they will add to it.
-Measured before the switch to `httparse`.
+as much as linet, ntex almost 100 times. Measured before the switch to `httparse`
+and before linet had timeouts, which add to it.
 
 - Date 2026-12-24, linet 76c7664-dirty
 - Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)

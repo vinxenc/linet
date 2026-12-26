@@ -24,17 +24,31 @@ const KEEP_CAPACITY: usize = 4 * BATCH;
 /// The value of a `Date` header, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`: always this long.
 type DateText = [u8; 29];
 
-/// What one connection may use. Everything has a limit: there is no value for "unlimited".
+/// What one connection may use.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// A request with a longer body is refused with 413. Each connection can hold this much.
     pub max_body: usize,
+    /// For the rest of a request head, from its first byte; for a new connection, also for the
+    /// first byte. Then the answer is 408.
+    pub head_timeout: Duration,
+    /// For the whole body, from the end of the head. Then the answer is 408. Must be enough for
+    /// `max_body` on the slowest connection that should work.
+    pub body_timeout: Duration,
+    /// How long a connection stays open without a request, or while the client takes nothing
+    /// of an answer.
+    pub idle_timeout: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             max_body: 1024 * 1024,
+            head_timeout: Duration::from_secs(10),
+            body_timeout: Duration::from_secs(30),
+            // Longer than the 60 s of common proxies: the side that sends must close first, or
+            // it may send a request into a connection that is just being closed.
+            idle_timeout: Duration::from_secs(75),
         }
     }
 }
@@ -109,6 +123,7 @@ impl<F: Fn(&Request) -> Response + 'static> Http1<F> {
         Box::new(Conn {
             shared: self.0.clone(),
             scanned: 0,
+            waiting: Waiting::Request,
             partial: None,
         })
     }
@@ -135,8 +150,23 @@ struct Conn<F> {
     shared: Rc<Shared<F>>,
     /// Bytes at the start of the input known to hold no complete head.
     scanned: u32,
+    /// What the current timeout is for.
+    waiting: Waiting,
     /// The request whose body is arriving. The input starts inside that body.
     partial: Option<Box<Partial>>,
+}
+
+/// What a connection needs from the client to go on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waiting {
+    /// The first byte of a request.
+    Request,
+    /// The rest of a head.
+    Head,
+    /// The rest of a body.
+    Body,
+    /// To take the output that is queued.
+    Reader,
 }
 
 /// A request without the end of its body. Taken out of the input, because a backend buffers
@@ -314,6 +344,7 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
     /// Answers what is in the read buffer for as long as the socket takes the output.
     fn run(&mut self, io: &mut dyn IoContext) {
         let mut out = self.shared.out.take();
+        let (mut answered, mut closing) = (false, false);
         // Hold back while output is queued: a small request can ask for a large response, so
         // a client that does not read could otherwise fill the memory. `on_writable` goes on.
         while io.readiness().contains(Readiness::WRITABLE) {
@@ -322,19 +353,47 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             }
             let (used, stop) = self.answer(io.read_buf(), &mut out);
             io.consume(used);
+            answered |= !out.is_empty();
             io.write(&out);
             out.clear();
             match stop {
                 Stop::BatchFull => continue,
                 // The peer sends nothing more: the rest never becomes a request.
                 Stop::Incomplete if !io.readiness().contains(Readiness::READ_CLOSED) => {}
-                Stop::Incomplete | Stop::Close => io.shutdown(),
+                Stop::Incomplete | Stop::Close => {
+                    io.shutdown();
+                    closing = true;
+                }
             }
             break;
+        }
+        let waiting = if closing || !io.readiness().contains(Readiness::WRITABLE) {
+            Waiting::Reader
+        } else if self.partial.is_some() {
+            Waiting::Body
+        } else if !io.read_buf().is_empty() {
+            Waiting::Head
+        } else {
+            Waiting::Request
+        };
+        // Bytes alone change nothing: a client that sends one now and then gets no extra time.
+        if answered || waiting != self.waiting {
+            self.wait_for(waiting, io);
         }
         if out.capacity() <= KEEP_CAPACITY {
             self.shared.out.set(out);
         }
+    }
+
+    /// Starts the time that the client has for `waiting`.
+    fn wait_for(&mut self, waiting: Waiting, io: &mut dyn IoContext) {
+        let config = &self.shared.config;
+        self.waiting = waiting;
+        io.set_timeout(match waiting {
+            Waiting::Head => config.head_timeout,
+            Waiting::Body => config.body_timeout,
+            Waiting::Request | Waiting::Reader => config.idle_timeout,
+        });
     }
 }
 
@@ -375,6 +434,11 @@ fn write_response(
 }
 
 impl<F: Fn(&Request) -> Response> ConnectionHandler for Conn<F> {
+    fn on_open(&mut self, io: &mut dyn IoContext) {
+        // Not the idle timeout: this client has not sent a single request yet.
+        io.set_timeout(self.shared.config.head_timeout);
+    }
+
     fn on_data(&mut self, io: &mut dyn IoContext) {
         self.run(io);
     }
@@ -384,7 +448,17 @@ impl<F: Fn(&Request) -> Response> ConnectionHandler for Conn<F> {
     }
 
     fn on_timeout(&mut self, io: &mut dyn IoContext) {
-        io.stop();
+        let head = match (self.waiting, &self.partial) {
+            (Waiting::Head, _) => io.read_buf(),
+            (Waiting::Body, Some(partial)) => &partial.head,
+            // There is no request to answer, or no way to send an answer.
+            _ => return io.stop(),
+        };
+        let mut out = Vec::new();
+        refuse(&mut out, Status::REQUEST_TIMEOUT, &self.shared.date(), head);
+        io.write(&out);
+        io.shutdown();
+        self.wait_for(Waiting::Reader, io);
     }
 }
 
@@ -403,6 +477,8 @@ mod tests {
         readiness: Readiness,
         closing: bool,
         stopped: bool,
+        /// What was given to `set_timeout` since a test last took it.
+        timeout: Option<Duration>,
     }
 
     impl IoContext for FakeIo {
@@ -425,6 +501,10 @@ mod tests {
             self.readiness
         }
 
+        fn set_timeout(&mut self, after: Duration) {
+            self.timeout = Some(after);
+        }
+
         fn shutdown(&mut self) {
             self.closing = true;
         }
@@ -442,14 +522,23 @@ mod tests {
             readiness: WRITABLE,
             closing: false,
             stopped: false,
+            timeout: None,
         }
     }
 
     const MAX_BODY: usize = 100;
+    const HEAD: Duration = Duration::from_secs(1);
+    const BODY: Duration = Duration::from_secs(2);
+    const IDLE: Duration = Duration::from_secs(3);
 
     /// Answers with the method, target and body of the request.
     fn echo_target() -> Box<dyn ConnectionHandler> {
-        let config = Config { max_body: MAX_BODY };
+        let config = Config {
+            max_body: MAX_BODY,
+            head_timeout: HEAD,
+            body_timeout: BODY,
+            idle_timeout: IDLE,
+        };
         let http = Http1::with_config(config, |req| {
             let body = str::from_utf8(req.body).unwrap();
             Response::text(format!("{} {}{body}", req.method, req.target))
@@ -777,10 +866,83 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_aborts() {
+    fn each_part_of_a_request_has_its_time() {
         let mut io = fake_io(usize::MAX);
-        echo_target().on_timeout(&mut io);
-        assert!(io.stopped);
+        let mut handler = echo_target();
+        handler.on_open(&mut io);
+        assert_eq!(io.timeout.take(), Some(HEAD));
+        // The timeout that each piece starts, if any.
+        for (piece, timeout) in [
+            ("\r\n", None), // no request yet
+            ("GET", Some(HEAD)),
+            (" / HTTP/1.1\r\n", None),
+            ("Host: a\r\n\r\n", Some(IDLE)),
+            ("\r\n", None),
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", Some(IDLE)),
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\nPO", Some(HEAD)),
+            (
+                "ST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n",
+                Some(BODY),
+            ),
+            ("x", None),
+            (
+                "xPOST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+                Some(BODY),
+            ),
+            ("1\r", None),
+            ("\nx\r\n0\r\n\r\nG", Some(HEAD)),
+            ("ET / HTTP/1.0\r\n\r\n", Some(IDLE)),
+        ] {
+            io.input.extend_from_slice(piece.as_bytes());
+            handler.on_data(&mut io);
+            assert_eq!(io.timeout.take(), timeout, "{piece:?}");
+        }
+        assert!(io.closing);
+    }
+
+    #[test]
+    fn a_timeout_is_answered_only_within_a_request() {
+        for (input, room, answer) in [
+            ("", usize::MAX, None),
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", usize::MAX, None),
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /", 0, None), // the socket is full
+            ("GET / HTTP/1.1\r\n", usize::MAX, Some("Request Timeout")),
+            (
+                "HEAD / HTTP/1.1\r\n",
+                usize::MAX,
+                Some("Connection: close\r\n\r\n"),
+            ),
+            (
+                "POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\nx",
+                usize::MAX,
+                Some("Request Timeout"),
+            ),
+        ] {
+            let mut io = fake_io(room);
+            let mut handler = echo_target();
+            handler.on_open(&mut io);
+            io.input = input.into();
+            handler.on_data(&mut io);
+            io.output.clear();
+            handler.on_timeout(&mut io);
+            let output = String::from_utf8(io.output.clone()).unwrap();
+            assert_eq!(
+                (io.closing, io.stopped),
+                (answer.is_some(), answer.is_none())
+            );
+            if let Some(end) = answer {
+                assert!(
+                    output.starts_with("HTTP/1.1 408 ") && output.ends_with(end),
+                    "{output}"
+                );
+                // The client may still not take the answer.
+                assert_eq!(io.timeout, Some(IDLE));
+                handler.on_timeout(&mut io);
+                assert!(io.stopped);
+            } else {
+                assert!(output.is_empty(), "{output}");
+            }
+        }
     }
 
     #[test]

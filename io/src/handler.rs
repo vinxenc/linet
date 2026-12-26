@@ -7,6 +7,10 @@ use crate::IoContext;
 /// on any crate above it. The slab entry holds a `Box<dyn ConnectionHandler>`: switching
 /// protocol on a live connection means swapping that box.
 pub trait ConnectionHandler {
+    /// The connection was accepted. Called once, first; `read_buf` is still empty. The place
+    /// to limit how long the client may stay silent, since `on_data` may never be called.
+    fn on_open(&mut self, _io: &mut dyn IoContext) {}
+
     /// New bytes are in `read_buf`, or the peer finished sending (`READ_CLOSED`, possibly
     /// with no new bytes). Bytes not consumed are offered again, with more after them.
     fn on_data(&mut self, io: &mut dyn IoContext);
@@ -18,7 +22,7 @@ pub trait ConnectionHandler {
     /// lacks `WRITABLE` after a `write`; otherwise keep writing.
     fn on_writable(&mut self, _io: &mut dyn IoContext) {}
 
-    /// The connection's timer expired. No default: ignoring it would keep a dead
+    /// The time given to `set_timeout` is over. No default: ignoring it would keep a dead
     /// connection open forever.
     fn on_timeout(&mut self, io: &mut dyn IoContext);
 

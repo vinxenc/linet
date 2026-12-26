@@ -52,11 +52,12 @@ print_versions() {
     echo "- Docker host: $vm_cpus CPUs, $((vm_mem >> 20)) MiB in total"
 }
 
-# start_server NAME CPUS GIB: on the first CPUs, without swap.
+# start_server NAME CPUS GIB: on the first CPUs, without swap. Only linet reads IDLE_TIMEOUT;
+# the others have theirs in the source.
 start_server() {
     docker run -d --name $SERVER --cpuset-cpus "0-$(($2 - 1))" --memory "${3}g" --memory-swap "${3}g" \
         --ulimit nofile=200000:200000 --sysctl net.ipv4.ip_local_port_range="1024 65535" \
-        -v $IMAGE:/build:ro $IMAGE "/build/target/release/$1" >/dev/null
+        -e IDLE_TIMEOUT=600 -v $IMAGE:/build:ro $IMAGE "/build/target/release/$1" >/dev/null
 }
 
 stop_server() { docker rm -f $SERVER >/dev/null 2>&1 || true; }
