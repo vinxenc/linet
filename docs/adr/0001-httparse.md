@@ -3,7 +3,8 @@
 Date: 2026-12-24. Status: accepted. Replaces the hand-written parser of the original plan.
 
 **Decision.** `linet-h1` parses with `httparse`, which hyper uses as well, and adds the checks that
-it leaves out: a line must end with CRLF, not a bare LF, and the target must be ASCII.
+it leaves out: a line must end with CRLF, not a bare LF, the target must be ASCII, and the headers
+that say where the body ends and which host is meant must be unambiguous.
 
 **Why.** The parser is where bugs become request smuggling, and `httparse` is widely used and
 fuzzed. The hand-written one accepted the same requests and was about 400 lines to maintain, tests

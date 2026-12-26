@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
-use linet_h1::{EMPTY_HEADER, Error, Head, ResponseHead, parse_head};
+use linet_h1::{Body, EMPTY_HEADER, Error, Head, ResponseHead, parse_head};
 use linet_http::Status;
 use linet_io::{ConnectionHandler, IoContext, Readiness};
 
@@ -149,7 +149,7 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 Ok(None)
             };
             let head = match parsed {
-                Ok(Some(head)) if head.has_body() => Err(Status::NOT_IMPLEMENTED),
+                Ok(Some(head)) if head.body != Body::Length(0) => Err(Status::NOT_IMPLEMENTED),
                 // A 2xx answer would open a tunnel (RFC 9110 section 9.3.6): a proxy in front
                 // would then pass on requests it has not checked, and we would answer them.
                 Ok(Some(head)) if head.method == "CONNECT" => Err(Status::NOT_IMPLEMENTED),
@@ -362,7 +362,7 @@ mod tests {
         let mut io = fake_io(usize::MAX);
         let before = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
         let mut handler = echo_target();
-        io.input = b"GET / HTTP/1.1\r\n\r\n".repeat(2);
+        io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(2);
         handler.on_data(&mut io);
         let after = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
         let output = String::from_utf8(io.output).unwrap();
@@ -385,9 +385,9 @@ mod tests {
     #[test]
     fn every_split_gives_the_same_answers() {
         for input in [
-            &b"GET /1 HTTP/1.1\r\nA: b\r\n\r\n\r\nHEAD /2 HTTP/1.1\r\n\r\nGET /3 HTTP/1.0\r\n\r\n"[..],
-            b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\nBad header\r\n\r\n",
-            b"GET /1 HTTP/1.1\r\n\r\nPOST / HTTP/1.1\r\nContent-Length: 20\r\n\r\nGET /2 HTTP/1.1\r\n\r\n",
+            &b"GET /1 HTTP/1.1\r\nHost: a\r\nA: b\r\n\r\n\r\nHEAD /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3 HTTP/1.0\r\n\r\n"[..],
+            b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\nBad header\r\n\r\n",
+            b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nPOST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n",
         ] {
             let whole = serve(input);
             assert!(whole.1, "each of these ends the connection");
@@ -404,7 +404,7 @@ mod tests {
     #[test]
     fn pipelined_requests_are_answered_in_order() {
         let input: String = (0..2000)
-            .map(|i| format!("GET /{i} HTTP/1.1\r\n\r\n"))
+            .map(|i| format!("GET /{i} HTTP/1.1\r\nHost: a\r\n\r\n"))
             .collect();
         let (output, closed) = serve(input.as_bytes());
         assert!(!closed);
@@ -418,9 +418,9 @@ mod tests {
     #[test]
     fn keep_alive_and_close() {
         for (request, header, closes) in [
-            ("GET / HTTP/1.1\r\n\r\n", None, false),
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", None, false),
             (
-                "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+                "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
                 Some("close"),
                 true,
             ),
@@ -442,12 +442,12 @@ mod tests {
 
     #[test]
     fn head_gets_the_length_but_no_body() {
-        let (output, _) = serve(b"HEAD /a HTTP/1.1\r\n\r\n");
+        let (output, _) = serve(b"HEAD /a HTTP/1.1\r\nHost: a\r\n\r\n");
         assert!(output.ends_with("Content-Length: 7\r\n\r\n"), "{output}");
         // Also when the request is refused, whether or not its head could be parsed.
         for request in [
-            &b"HEAD / HTTP/1.1\r\nContent-Length: 1\r\n\r\nx"[..],
-            b"HEAD / HTTP/1.1\r\nA : b\r\n\r\n",
+            &b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"[..],
+            b"HEAD / HTTP/1.1\r\nHost: a\r\nA : b\r\n\r\n",
             b"HEAD / HTTP/2.0\r\n\r\n",
         ] {
             let (output, closed) = serve(request);
@@ -462,35 +462,43 @@ mod tests {
     fn refused_requests_close_the_connection() {
         for (request, expected) in [
             (&b"GET /\r\n\r\n"[..], 400),
-            (b"GET / HTTP/1.1\r\nA : b\r\n\r\n", 400),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nA : b\r\n\r\n", 400),
+            // No `Host`, or two ways to find the end of the body: 400 comes before 501.
+            (b"GET / HTTP/1.1\r\n\r\n", 400),
+            (b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nx", 400),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                400,
+            ),
             (b"\x16\x03\x01", 400), // TLS: refused without waiting for a whole head
             (b"PRI * HTTP/2.0\r\n\r\n", 505),
-            (b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nx", 501),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx", 501),
             (
-                b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
                 501,
             ),
-            (b"CONNECT a:443 HTTP/1.1\r\n\r\n", 501),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n", 501),
         ] {
             assert_eq!(status(request), (expected, true), "{request:?}");
         }
         assert_eq!(
-            status(b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n"),
+            status(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"),
             (200, false)
         );
     }
 
     #[test]
     fn limits_do_not_depend_on_how_bytes_arrive() {
-        let with_padding = |n| format!("GET / HTTP/1.1\r\nA: {}\r\n\r\n", "x".repeat(n));
+        let with_padding = |n| format!("GET / HTTP/1.1\r\nHost: a\r\nA: {}\r\n\r\n", "x".repeat(n));
         let overhead = with_padding(0).len();
-        let headers = |n| format!("GET / HTTP/1.1\r\n{}\r\n", "A: b\r\n".repeat(n));
+        // One more than `n`, with `Host`.
+        let headers = |n| format!("GET / HTTP/1.1\r\nHost: a\r\n{}\r\n", "A: b\r\n".repeat(n));
         for (request, expected) in [
             (with_padding(MAX_HEAD - overhead), (200, false)),
             (with_padding(MAX_HEAD - overhead + 1), (431, true)),
             ("x".repeat(MAX_HEAD), (431, true)),
-            (headers(MAX_HEADERS), (200, false)),
-            (headers(MAX_HEADERS + 1), (431, true)),
+            (headers(MAX_HEADERS - 1), (200, false)),
+            (headers(MAX_HEADERS), (431, true)),
         ] {
             let request = request.as_bytes();
             assert_eq!(status(request), expected);
@@ -503,8 +511,8 @@ mod tests {
     fn end_of_stream_closes_after_the_last_answer() {
         for (input, answers) in [
             (&b""[..], 0),
-            (b"GET / HTTP/1.1\r\n\r\n", 1),
-            (b"GET / HTTP/1.1\r\n\r\nGET / HT", 1),
+            (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1),
+            (b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HT", 1),
         ] {
             let mut io = fake_io(usize::MAX);
             io.input = input.to_vec();
@@ -540,7 +548,7 @@ mod tests {
         let mut io = fake_io(0); // full after every write
         let http = Http1::new(|_| Response::text("z".repeat(100_000)));
         let mut handler = http.handler();
-        io.input = b"GET / HTTP/1.1\r\n\r\n".repeat(3);
+        io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(3);
         io.readiness |= Readiness::READ_CLOSED;
         handler.on_data(&mut io);
         for answered in 1..=3 {

@@ -4,5 +4,7 @@
 "\x0d\x0a"
 "\x0d\x0a\x0d\x0a"
 "Host: a\x0d\x0a"
+"Content-Length: 1\x0d\x0a"
+"Transfer-Encoding: chunked\x0d\x0a"
 ": "
 "\x09"
