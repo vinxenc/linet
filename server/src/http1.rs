@@ -9,7 +9,7 @@ use httpdate::HttpDate;
 use linet_h1::{
     Body, CONTINUE, Chunked, ChunkedError, EMPTY_HEADER, Error, Head, ResponseHead, parse_head,
 };
-use linet_http::Status;
+use linet_http::StatusCode;
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
 /// The highest `Config::max_headers`: room for this many is on the stack.
@@ -71,7 +71,7 @@ pub struct Request<'a> {
 /// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
 /// when it is sent.
 pub struct Response {
-    pub status: Status,
+    pub status: StatusCode,
     pub content_type: &'static str,
     pub body: Cow<'static, [u8]>,
 }
@@ -80,7 +80,7 @@ impl Response {
     /// Status 200 with a plain text body.
     pub fn text(body: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            status: Status::OK,
+            status: StatusCode::OK,
             content_type: "text/plain; charset=utf-8",
             body: match body.into() {
                 Cow::Borrowed(text) => text.as_bytes().into(),
@@ -198,7 +198,7 @@ enum Rest {
 impl Partial {
     /// Adds the start of `input` to the body. Returns how many bytes are done with, and
     /// whether the body is complete.
-    fn fill(&mut self, input: &[u8], max_body: usize) -> Result<(usize, bool), Status> {
+    fn fill(&mut self, input: &[u8], max_body: usize) -> Result<(usize, bool), StatusCode> {
         match &mut self.rest {
             Rest::Length(missing) => {
                 let new = &input[..input.len().min(*missing)];
@@ -209,8 +209,8 @@ impl Partial {
             Rest::Chunked(chunked) => {
                 let result = chunked.decode(input, &mut self.body, max_body);
                 result.map_err(|e| match e {
-                    ChunkedError::Invalid => Status::BAD_REQUEST,
-                    ChunkedError::TooLarge => Status::CONTENT_TOO_LARGE,
+                    ChunkedError::Invalid => StatusCode::BAD_REQUEST,
+                    ChunkedError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
                 })
             }
         }
@@ -284,12 +284,12 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             let accepted = match parsed {
                 // A 2xx answer would open a tunnel (RFC 9110 section 9.3.6): a proxy in front
                 // would then pass on requests it has not checked, and we would answer them.
-                Ok(Some(head)) if head.method == "CONNECT" => Err(Status::NOT_IMPLEMENTED),
+                Ok(Some(head)) if head.method == "CONNECT" => Err(StatusCode::NOT_IMPLEMENTED),
                 Ok(Some(head)) => match head.body {
                     Body::Chunked => Ok((head, Rest::Chunked(Chunked::default()))),
                     Body::Length(n) => match usize::try_from(n) {
                         Ok(length) if length <= max_body => Ok((head, Rest::Length(length))),
-                        _ => Err(Status::CONTENT_TOO_LARGE),
+                        _ => Err(StatusCode::PAYLOAD_TOO_LARGE),
                     },
                 },
                 Ok(None) if buf.len() < max_head => {
@@ -297,10 +297,10 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                     return (pos, Stop::Incomplete);
                 }
                 Ok(None) | Err(Error::TooManyHeaders) => {
-                    Err(Status::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                    Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
                 }
-                Err(Error::Version) => Err(Status::HTTP_VERSION_NOT_SUPPORTED),
-                Err(_) => Err(Status::BAD_REQUEST),
+                Err(Error::Version) => Err(StatusCode::HTTP_VERSION_NOT_SUPPORTED),
+                Err(_) => Err(StatusCode::BAD_REQUEST),
             };
             let (head, body) = match accepted {
                 Ok(accepted) => accepted,
@@ -413,10 +413,10 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
 
 /// Answers a request that cannot be served, as the last answer on its connection. `head` is
 /// how it starts: looks at the bytes, because a head that was refused has no method.
-fn refuse(out: &mut Vec<u8>, status: Status, date: &DateText, head: &[u8]) {
+fn refuse(out: &mut Vec<u8>, status: StatusCode, date: &DateText, head: &[u8]) {
     let response = Response {
         status,
-        ..Response::text(status.reason())
+        ..Response::text(status.canonical_reason().unwrap_or_default())
     };
     write_response(
         out,
@@ -469,7 +469,12 @@ impl<F: Fn(&Request) -> Response> ConnectionHandler for Conn<F> {
             _ => return io.stop(),
         };
         let mut out = Vec::new();
-        refuse(&mut out, Status::REQUEST_TIMEOUT, &self.shared.date(), head);
+        refuse(
+            &mut out,
+            StatusCode::REQUEST_TIMEOUT,
+            &self.shared.date(),
+            head,
+        );
         io.write(&out);
         io.shutdown();
         self.wait_for(Waiting::Reader, io);

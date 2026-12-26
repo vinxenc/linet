@@ -6,3 +6,7 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Why: docs/adr/0004-http-types.md
+http = "1"
