@@ -2,6 +2,9 @@ use std::io::Write;
 
 use linet_http::Status;
 
+/// Tells the client to send the body. The answer to the request still follows.
+pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
 /// Everything of a response before its body.
 #[derive(Clone, Debug)]
 pub struct ResponseHead<'a> {

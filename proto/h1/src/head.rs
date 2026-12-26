@@ -142,6 +142,15 @@ impl<'b> Head<'_, 'b> {
         }
         keep
     }
+
+    /// True if the client waits for [`CONTINUE`](crate::CONTINUE) before it sends the body.
+    /// Other expectations are ignored, and so is this one in HTTP/1.0 (RFC 9110 section 10.1.1).
+    pub fn expects_continue(&self) -> bool {
+        !self.http10
+            && self
+                .values("expect")
+                .any(|v| v.eq_ignore_ascii_case(b"100-continue"))
+    }
 }
 
 /// Unit tests: what we refuse although `httparse` may not, and what the headers mean.
@@ -208,6 +217,23 @@ mod tests {
             let keep = |line| with_head(line, headers, |head| head.keep_alive());
             assert_eq!(keep("GET / HTTP/1.1"), http11, "1.1 {headers:?}");
             assert_eq!(keep("GET / HTTP/1.0"), http10, "1.0 {headers:?}");
+        }
+    }
+
+    #[test]
+    fn expects_continue() {
+        for (line, headers, expected) in [
+            ("GET / HTTP/1.1", "Host: a\r\n", false),
+            (
+                "GET / HTTP/1.1",
+                "Host: a\r\nEXPECT: 100-Continue\r\n",
+                true,
+            ),
+            ("GET / HTTP/1.1", "Host: a\r\nExpect: 200-ok\r\n", false),
+            ("GET / HTTP/1.0", "Expect: 100-continue\r\n", false),
+        ] {
+            let expects = with_head(line, headers, |head| head.expects_continue());
+            assert_eq!(expects, expected, "{line} {headers:?}");
         }
     }
 

@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
-use linet_h1::{Body, Chunked, ChunkedError, EMPTY_HEADER, Error, Head, ResponseHead, parse_head};
+use linet_h1::{
+    Body, CONTINUE, Chunked, ChunkedError, EMPTY_HEADER, Error, Head, ResponseHead, parse_head,
+};
 use linet_http::Status;
 use linet_io::{ConnectionHandler, IoContext, Readiness};
 
@@ -276,6 +278,10 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                     return (input.len(), Stop::Close);
                 }
                 continue;
+            }
+            // The head is accepted. If a part of the body is here, the client did not wait.
+            if rest.is_empty() && head.expects_continue() {
+                out.extend_from_slice(CONTINUE);
             }
             self.partial = Some(Box::new(Partial {
                 head: head_bytes.to_vec(),
@@ -587,6 +593,40 @@ mod tests {
             "{output}"
         );
         assert!(output.ends_with("GET /2") && !closed, "{output}");
+    }
+
+    #[test]
+    fn a_client_that_waits_for_100_is_told_to_continue() {
+        let head =
+            |body| format!("POST /1 HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n{body}\r\n\r\n");
+        for (body_header, body) in [
+            ("Content-Length: 1", "x"),
+            ("Transfer-Encoding: chunked", "1\r\nx\r\n0\r\n\r\n"),
+        ] {
+            let head = head(body_header);
+            // Behind the answer to an earlier request, and only once.
+            let first = format!("GET /0 HTTP/1.1\r\nHost: a\r\n\r\n{head}");
+            let (output, _) = serve(first.as_bytes());
+            assert!(
+                output.ends_with("GET /0HTTP/1.1 100 Continue\r\n\r\n"),
+                "{output}"
+            );
+            let (output, closed) =
+                serve_pieces(first.as_bytes().chunks(1).chain([body.as_bytes()]));
+            assert_eq!(
+                output
+                    .matches("100 Continue\r\n\r\nHTTP/1.1 200 OK")
+                    .count(),
+                1
+            );
+            assert!(output.ends_with("POST /1x") && !closed, "{output}");
+            // It did not wait.
+            let (output, _) = serve((head + body).as_bytes());
+            assert!(output.starts_with("HTTP/1.1 200 OK"), "{output}");
+        }
+        // Nothing to wait for, or a body that is not wanted.
+        assert_eq!(status(head("Content-Length: 0").as_bytes()), (200, false));
+        assert_eq!(status(head("Content-Length: 101").as_bytes()), (413, true));
     }
 
     #[test]
