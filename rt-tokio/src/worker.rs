@@ -871,15 +871,16 @@ mod tests {
         let fired = with_timeouts(async |addr| {
             let mut slow = Client::connect(addr).await.unwrap();
             slow.write_all(b"large").await.unwrap();
-            let (start, mut got) = (Instant::now(), 0);
-            let mut buf = vec![0; LARGE / 32];
-            while got < LARGE {
-                got += slow.read(&mut buf).await.unwrap();
+            let start = Instant::now();
+            let (mut got, mut buf) = (Vec::new(), vec![0; LARGE / 32]);
+            while let n @ 1.. = slow.read(&mut buf).await.unwrap() {
+                got.extend_from_slice(&buf[..n]);
                 sleep(TIMEOUT / 10).await;
             }
             assert!(start.elapsed() > TIMEOUT, "too fast to prove anything");
-            assert_eq!(got, LARGE);
-            assert_eq!(read_all(&mut slow).await, b"timeout");
+            // All of it, and only then the timeout.
+            assert_eq!(got.len(), LARGE + b"timeout".len());
+            assert!(got.ends_with(b"timeout"));
 
             let mut stopped = Client::connect(addr).await.unwrap();
             stopped.write_all(b"large").await.unwrap();
