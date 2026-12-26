@@ -7,6 +7,7 @@ pub struct Status(u16);
 impl Status {
     pub const OK: Self = Self(200);
     pub const BAD_REQUEST: Self = Self(400);
+    pub const CONTENT_TOO_LARGE: Self = Self(413);
     pub const REQUEST_HEADER_FIELDS_TOO_LARGE: Self = Self(431);
     pub const NOT_IMPLEMENTED: Self = Self(501);
     pub const HTTP_VERSION_NOT_SUPPORTED: Self = Self(505);
@@ -21,6 +22,7 @@ impl Status {
         match self {
             Self::OK => "OK",
             Self::BAD_REQUEST => "Bad Request",
+            Self::CONTENT_TOO_LARGE => "Content Too Large",
             Self::REQUEST_HEADER_FIELDS_TOO_LARGE => "Request Header Fields Too Large",
             Self::NOT_IMPLEMENTED => "Not Implemented",
             Self::HTTP_VERSION_NOT_SUPPORTED => "HTTP Version Not Supported",
@@ -38,6 +40,7 @@ mod tests {
         for status in [
             Status::OK,
             Status::BAD_REQUEST,
+            Status::CONTENT_TOO_LARGE,
             Status::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Status::NOT_IMPLEMENTED,
             Status::HTTP_VERSION_NOT_SUPPORTED,

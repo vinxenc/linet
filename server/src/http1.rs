@@ -22,12 +22,29 @@ const KEEP_CAPACITY: usize = 4 * BATCH;
 /// The value of a `Date` header, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`: always this long.
 type DateText = [u8; 29];
 
-/// A request without a body, borrowed from the connection's input.
+/// What one connection may use. Everything has a limit: there is no value for "unlimited".
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// A request with a longer body is refused with 413. Each connection can hold this much.
+    pub max_body: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            max_body: 1024 * 1024,
+        }
+    }
+}
+
+/// A complete request, borrowed from the connection's input.
 pub struct Request<'a> {
     /// Case-sensitive, e.g. `GET`.
     pub method: &'a str,
     /// Path and query as sent, not percent-decoded. ASCII only.
     pub target: &'a str,
+    /// Empty if the request has none.
+    pub body: &'a [u8],
 }
 
 /// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
@@ -57,13 +74,15 @@ impl Response {
 /// Create it on the worker's thread and call [`handler`](Self::handler) for each connection:
 /// they share the function that answers, the current date and an output buffer.
 ///
-/// Requests with a body are refused with 501 until bodies are supported, and so is `CONNECT`.
+/// `respond` is called once the whole body is there. Chunked bodies are refused with 501 until
+/// they are supported, and so is `CONNECT`.
 // ponytail: `respond` is synchronous and returns the whole body; the `Service` trait of
 // milestone M3 replaces it.
 pub struct Http1<F>(Rc<Shared<F>>);
 
 struct Shared<F> {
     respond: F,
+    config: Config,
     /// The second that `date` was formatted for, and the result.
     date: Cell<(u64, DateText)>,
     /// Empty between calls; kept for its capacity. Taken out while in use.
@@ -72,8 +91,13 @@ struct Shared<F> {
 
 impl<F: Fn(&Request) -> Response + 'static> Http1<F> {
     pub fn new(respond: F) -> Self {
+        Self::with_config(Config::default(), respond)
+    }
+
+    pub fn with_config(config: Config, respond: F) -> Self {
         Self(Rc::new(Shared {
             respond,
+            config,
             date: Cell::new((u64::MAX, [0; 29])), // no second yet
             out: Cell::default(),
         }))
@@ -84,6 +108,7 @@ impl<F: Fn(&Request) -> Response + 'static> Http1<F> {
         Box::new(Conn {
             shared: self.0.clone(),
             scanned: 0,
+            partial: None,
         })
     }
 }
@@ -109,6 +134,18 @@ struct Conn<F> {
     shared: Rc<Shared<F>>,
     /// Bytes at the start of the input known to hold no complete head.
     scanned: u32,
+    /// The request whose body is arriving. The input starts inside that body.
+    partial: Option<Box<Partial>>,
+}
+
+/// A request without the end of its body. Taken out of the input, because a backend buffers
+/// only a limited amount there.
+struct Partial {
+    /// The bytes of the head, which was valid. Parsed again when the body is complete.
+    head: Vec<u8>,
+    /// Grows with what arrives: the announced length may be a lie.
+    body: Vec<u8>,
+    missing: usize,
 }
 
 /// Why [`Conn::answer`] stopped.
@@ -129,6 +166,24 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
         let mut room = [EMPTY_HEADER; MAX_HEADERS];
         let mut pos = 0;
         while out.len() < BATCH {
+            if let Some(mut partial) = self.partial.take() {
+                let new = &input[pos..];
+                let new = &new[..new.len().min(partial.missing)];
+                partial.body.extend_from_slice(new);
+                partial.missing -= new.len();
+                pos += new.len();
+                if partial.missing > 0 {
+                    self.partial = Some(partial);
+                    return (pos, Stop::Incomplete);
+                }
+                let mut room = [EMPTY_HEADER; MAX_HEADERS];
+                let head = parse_head(&partial.head, &mut room);
+                let head = head.ok().flatten().expect("it was valid before");
+                if !self.respond(&head, &partial.body, &date, out) {
+                    return (input.len(), Stop::Close);
+                }
+                continue;
+            }
             let rest = &input[pos..];
             // Never look past the limit: the outcome must not depend on how bytes arrive.
             let buf = &rest[..rest.len().min(MAX_HEAD)];
@@ -148,12 +203,18 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             } else {
                 Ok(None)
             };
-            let head = match parsed {
-                Ok(Some(head)) if head.body != Body::Length(0) => Err(Status::NOT_IMPLEMENTED),
+            let max_body = self.shared.config.max_body;
+            let accepted = match parsed {
                 // A 2xx answer would open a tunnel (RFC 9110 section 9.3.6): a proxy in front
                 // would then pass on requests it has not checked, and we would answer them.
                 Ok(Some(head)) if head.method == "CONNECT" => Err(Status::NOT_IMPLEMENTED),
-                Ok(Some(head)) => Ok(head),
+                Ok(Some(head)) => match head.body {
+                    Body::Chunked => Err(Status::NOT_IMPLEMENTED),
+                    Body::Length(n) => match usize::try_from(n) {
+                        Ok(length) if length <= max_body => Ok((head, length)),
+                        _ => Err(Status::CONTENT_TOO_LARGE),
+                    },
+                },
                 Ok(None) if buf.len() < MAX_HEAD => {
                     self.scanned = buf.len() as u32;
                     return (pos, Stop::Incomplete);
@@ -164,37 +225,49 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 Err(Error::Version) => Err(Status::HTTP_VERSION_NOT_SUPPORTED),
                 Err(_) => Err(Status::BAD_REQUEST),
             };
-            let head = match head {
-                Ok(head) => head,
+            let (head, length) = match accepted {
+                Ok(accepted) => accepted,
                 Err(status) => {
-                    let response = Response {
-                        status,
-                        ..Response::text(status.reason())
-                    };
-                    // Looks at the bytes, because a head that was refused has no method.
-                    let with_body = !buf.starts_with(b"HEAD ");
-                    write_response(out, &response, &date, Some("close"), with_body);
+                    refuse(out, status, &date, buf);
                     // Where the next request would start is unknown: drop everything.
                     return (input.len(), Stop::Close);
                 }
             };
 
-            pos += head.len;
-            let keep_alive = head.keep_alive();
-            let connection = match head.http10 {
-                _ if !keep_alive => Some("close"),
-                true => Some("keep-alive"), // not its default, so say it
-                false => None,
+            let (head_bytes, rest) = rest.split_at(head.len);
+            let Some(body) = rest.get(..length) else {
+                self.partial = Some(Box::new(Partial {
+                    head: head_bytes.to_vec(),
+                    body: rest.to_vec(),
+                    missing: length - rest.len(),
+                }));
+                return (input.len(), Stop::Incomplete);
             };
-            let Head { method, target, .. } = head;
-            let response = (self.shared.respond)(&Request { method, target });
-            // A body in an answer to HEAD would be read as the start of the next answer.
-            write_response(out, &response, &date, connection, method != "HEAD");
-            if !keep_alive {
+            pos += head.len + length;
+            if !self.respond(&head, body, &date, out) {
                 return (input.len(), Stop::Close);
             }
         }
         (pos, Stop::BatchFull)
+    }
+
+    /// Answers one request. False if the connection ends after it.
+    fn respond(&self, head: &Head, body: &[u8], date: &DateText, out: &mut Vec<u8>) -> bool {
+        let keep_alive = head.keep_alive();
+        let connection = match head.http10 {
+            _ if !keep_alive => Some("close"),
+            true => Some("keep-alive"), // not its default, so say it
+            false => None,
+        };
+        let &Head { method, target, .. } = head;
+        let response = (self.shared.respond)(&Request {
+            method,
+            target,
+            body,
+        });
+        // A body in an answer to HEAD would be read as the start of the next answer.
+        write_response(out, &response, date, connection, method != "HEAD");
+        keep_alive
     }
 
     /// Answers what is in the read buffer for as long as the socket takes the output.
@@ -222,6 +295,22 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
             self.shared.out.set(out);
         }
     }
+}
+
+/// Answers a request that cannot be served, as the last answer on its connection. `head` is
+/// how it starts: looks at the bytes, because a head that was refused has no method.
+fn refuse(out: &mut Vec<u8>, status: Status, date: &DateText, head: &[u8]) {
+    let response = Response {
+        status,
+        ..Response::text(status.reason())
+    };
+    write_response(
+        out,
+        &response,
+        date,
+        Some("close"),
+        !head.starts_with(b"HEAD "),
+    );
 }
 
 fn write_response(
@@ -315,9 +404,15 @@ mod tests {
         }
     }
 
-    /// Answers with the method and target of the request.
+    const MAX_BODY: usize = 100;
+
+    /// Answers with the method, target and body of the request.
     fn echo_target() -> Box<dyn ConnectionHandler> {
-        let http = Http1::new(|req| Response::text(format!("{} {}", req.method, req.target)));
+        let config = Config { max_body: MAX_BODY };
+        let http = Http1::with_config(config, |req| {
+            let body = str::from_utf8(req.body).unwrap();
+            Response::text(format!("{} {}{body}", req.method, req.target))
+        });
         http.handler()
     }
 
@@ -387,7 +482,10 @@ mod tests {
         for input in [
             &b"GET /1 HTTP/1.1\r\nHost: a\r\nA: b\r\n\r\n\r\nHEAD /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3 HTTP/1.0\r\n\r\n"[..],
             b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\nBad header\r\n\r\n",
-            b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nPOST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n",
+            // The body looks like a request, and must not be answered as one.
+            b"POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 18\r\n\r\nGET /2 HTTP/1.0\r\n\r\nGET /3 HTTP/1.0\r\n\r\n",
+            b"POST /1 HTTP/1.0\r\nContent-Length: 3\r\n\r\nabcGET /2 HTTP/1.0\r\n\r\n",
+            b"POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n\r\nGET /2 HTTP/1.0\r\n\r\n",
         ] {
             let whole = serve(input);
             assert!(whole.1, "each of these ends the connection");
@@ -446,7 +544,7 @@ mod tests {
         assert!(output.ends_with("Content-Length: 7\r\n\r\n"), "{output}");
         // Also when the request is refused, whether or not its head could be parsed.
         for request in [
-            &b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"[..],
+            &b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n\r\n"[..],
             b"HEAD / HTTP/1.1\r\nHost: a\r\nA : b\r\n\r\n",
             b"HEAD / HTTP/2.0\r\n\r\n",
         ] {
@@ -472,7 +570,6 @@ mod tests {
             ),
             (b"\x16\x03\x01", 400), // TLS: refused without waiting for a whole head
             (b"PRI * HTTP/2.0\r\n\r\n", 505),
-            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx", 501),
             (
                 b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
                 501,
@@ -481,10 +578,24 @@ mod tests {
         ] {
             assert_eq!(status(request), (expected, true), "{request:?}");
         }
-        assert_eq!(
-            status(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"),
-            (200, false)
-        );
+    }
+
+    #[test]
+    fn bodies_up_to_the_limit() {
+        let post = |announced: u64, sent| {
+            let body = "x".repeat(sent);
+            format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {announced}\r\n\r\n{body}")
+        };
+        for n in [0, 1, MAX_BODY] {
+            let (output, closed) = serve(post(n as u64, n).as_bytes());
+            let body = output.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(body, format!("POST /{}", "x".repeat(n)));
+            assert!(!closed);
+        }
+        // Refused at once, without waiting for the body.
+        for n in [MAX_BODY as u64 + 1, u64::MAX] {
+            assert_eq!(status(post(n, 0).as_bytes()), (413, true));
+        }
     }
 
     #[test]
@@ -513,6 +624,7 @@ mod tests {
             (&b""[..], 0),
             (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1),
             (b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HT", 1),
+            (b"POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\nx", 0),
         ] {
             let mut io = fake_io(usize::MAX);
             io.input = input.to_vec();
@@ -577,6 +689,6 @@ mod tests {
 
     #[test]
     fn an_idle_connection_stays_small() {
-        assert!(size_of::<Conn<fn(&Request) -> Response>>() <= 16);
+        assert!(size_of::<Conn<fn(&Request) -> Response>>() <= 24);
     }
 }

@@ -583,12 +583,12 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 
 #### M2. Bodies, limits and security
 
-- [ ] `Content-Length` bodies and a chunked decoder: guard chunk-size overflow, handle chunk extensions and trailers.
+- [ ] `Content-Length` bodies and a chunked decoder: guard chunk-size overflow, handle chunk extensions and trailers. (`Content-Length` done: a body is collected in memory, up to `Config::max_body`.)
 - [x] Request smuggling defences (`parse_head`): both CL and TE, more than one CL, or any TE other than exactly `chunked` all return 400. A missing `Host` in HTTP/1.1, a repeated one or an invalid one also returns 400.
 - [ ] Limits on request-line length, total header size, header count and body size. (Done in M1, fixed values: 16 KiB for the whole head, 32 headers.)
 - [ ] `Expect: 100-continue`.
 - [ ] Header-read timeout (slowloris), idle keep-alive timeout and body-read timeout, all on the worker's timer wheel.
-- [ ] Error responses 400, 408, 413 and 431, followed by a clean close. (400, 431, 501 and 505 done in M1.)
+- [ ] Error responses 400, 408, 413 and 431, followed by a clean close. (Missing: 408.)
 
 #### M3. Framework API (Express style)
 
