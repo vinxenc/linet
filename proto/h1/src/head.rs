@@ -167,17 +167,18 @@ mod tests {
 
     #[test]
     fn smuggling_tricks_are_refused() {
+        // Each has a `Host`, so that a missing one is never the reason.
         for buf in [
-            &b"GET / HTTP/1.1\nA: b\r\n\r\n"[..],
-            b"GET / HTTP/1.1\r\nA: b\nC: d\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\r\n\n",
-            b"\nGET / HTTP/1.1\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\rC: d\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA : b\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\r\n c\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: b\0\r\n\r\n",
-            b"GET  / HTTP/1.1\r\n\r\n",
-            b"GET /\xc4\x91 HTTP/1.1\r\n\r\n",
+            &b"GET / HTTP/1.1\nHost: a\r\nA: b\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\nC: d\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\r\n\n",
+            b"\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\rC: d\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA : b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\r\n c\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nA: b\0\r\n\r\n",
+            b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /\xc4\x91 HTTP/1.1\r\nHost: a\r\n\r\n",
         ] {
             let result = parse_head(buf, &mut [EMPTY_HEADER; 8]).map(|head| head.is_some());
             assert!(result.is_err(), "{:?}", buf.escape_ascii().to_string());
