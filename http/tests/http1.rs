@@ -6,9 +6,9 @@ use std::num::NonZeroUsize;
 use std::thread;
 use std::time::Duration;
 
+use linet_http::{Config, Http1, Response};
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
-use linet_server::{Config, Http1, Response};
 
 /// A server whose answer is the target and body of the request, or 1 MB for `/large`.
 /// `/panic` panics.

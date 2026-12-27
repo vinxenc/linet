@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style). M2 is done: bodies, limits and timeouts are in `linet_server::Config`. Try it: `cargo run --release -p linet-server --example hello`.
+**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), owned `Request` with headers, async handlers (inline poll, then a task), `App` with `Req`/`Res`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -184,7 +184,7 @@ A minimal server built on this backend, split into 7 tested steps: see section 4
 
 ### Design principle: mechanism in core, policy in plugins
 
-The core provides mechanisms and hooks; every policy lives in plugins, middleware or the application. A feature that is not used costs nothing. Read this section before adding anything to the core crates (`proto`, `io`, `rt-*`, `server`, `router`, `express`).
+The core provides mechanisms and hooks; every policy lives in plugins, middleware or the application. A feature that is not used costs nothing. Read this section before adding anything to the core crates (`proto`, `io`, `rt-*`, `http`, `express`).
 
 **Belongs in the core**
 
@@ -254,19 +254,17 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 <name>/
 ├── Cargo.toml            # workspace: members, shared deps, lints, release profile
 ├── crates/
-│   ├── core/             # <name>-core: errors, config, slab + generation handles
+│   ├── core/             # <name>-core: shared basics: slab + generation handles, StatusCode
 │   ├── io/               # <name>-io: IoContext and ConnectionHandler traits, read/write buffers, readiness
 │   ├── rt-tokio/         # <name>-rt-tokio: tokio backend, workers, SO_REUSEPORT listeners
 │   ├── rt-uring/         # <name>-rt-uring: io_uring backend, Linux only        [M6]
 │   ├── tls/              # <name>-tls: rustls unbuffered, SNI, ALPN              [M4]
-│   ├── http/             # <name>-http: protocol-neutral types (method, status, headers, body)
+│   ├── http/             # <name>-http: connection loop, protocol dispatch, timeouts, shutdown; Request, Response, router
 │   ├── proto/
 │   │   ├── h1/           # <name>-h1: sans-IO HTTP/1.1 parser, serializer, chunked codec
 │   │   ├── ws/           # <name>-ws: frame codec, handshake, permessage-deflate  [later]
 │   │   ├── sse/          # <name>-sse: text/event-stream encoder               [later]
 │   │   └── h2/           # <name>-h2: frames, HPACK, flow control              [later]
-│   ├── server/           # <name>-server: connection loop, protocol dispatch, timeouts, shutdown
-│   ├── router/           # <name>-router: route table (matchit) shared by every protocol
 │   ├── pubsub/           # <name>-pubsub: topics, per-worker registry, cross-worker fan-out [later]
 │   ├── grpc/             # <name>-grpc: gRPC over h2, prost codegen             [later]
 │   └── framework/        # <name>: public API (App, handlers), re-exports, feature flags
@@ -280,9 +278,9 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 
 **Rules that keep it scalable**
 
-- **Dependencies point one way.** `framework` → `server`, `router` → `proto/*` → `http` → `core`, and separately `rt-*` → `io` → `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
-- **One protocol interface.** `server` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `server`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
-- **Shared HTTP types.** `http` holds the request/response views used by both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
+- **Dependencies point one way.** `framework` → `http`; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
+- **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
+- **Shared HTTP types.** `http` holds the request and response types used for both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
 - **Opt-in feature flags** on the `framework` crate: `tls`, `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
 - **Each protocol owns its tests:** a fuzz target and a conformance suite per crate (byte-split tests for h1, Autobahn for ws, h2spec for h2).
 
@@ -290,9 +288,9 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 
 | Protocol | Entry point on a connection | New crates | Reuses |
 | --- | --- | --- | --- |
-| WebSocket | HTTP/1.1 `Upgrade: websocket`; `server` swaps the h1 handler for the ws handler on the same connection | `proto/ws`, `pubsub` | router, io, tls, timers, backpressure |
+| WebSocket | HTTP/1.1 `Upgrade: websocket`; `http` swaps the h1 handler for the ws handler on the same connection | `proto/ws`, `pubsub` | router, io, tls, timers, backpressure |
 | SSE | A normal HTTP response with `content-type: text/event-stream`, streamed | `proto/sse` (encoder only) | h1 streaming response, backpressure, `pubsub` |
-| HTTP/2 | ALPN `h2` on TLS, or the prior-knowledge preface on cleartext | `proto/h2` | `http` types, router, server dispatch |
+| HTTP/2 | ALPN `h2` on TLS, or the prior-knowledge preface on cleartext | `proto/h2` | `http` types and dispatch, router |
 | gRPC | HTTP/2 requests with `content-type: application/grpc` | `grpc` | `proto/h2`, `http` types, router |
 
 ### M0 prototype results
@@ -556,8 +554,9 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] CI on Linux for every crate: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
 - [x] Add the `io` crate.
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
-- [x] Add the `server` crate: `Http1`, the HTTP/1.1 connection loop on top of `IoContext`.
-- [ ] Add the remaining crates following the repository layout: `router`, `framework` (other crates wait for their milestone).
+- [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
+- [x] Add `Router` to the `http` crate.
+- [ ] Add the `framework` crate (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
@@ -633,8 +632,9 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 
 **Checklist**
 
+- [x] Route table (`Router` in `http`): `:param`, `*wildcard` at the end, one tree per method, `HEAD` falls back to `GET`, a `/` at the end makes no difference, except that a wildcard includes it. Unlike in Express, case matters and the order of registration does not: fixed text wins over `:param`, and routes with a wildcard come last. See `docs/adr/0005-matchit.md`.
 - [ ] `App<S>` with a per-worker factory; `app.get/post/put/patch/delete/all(path, middleware..., handler)`; `:param` and `*` wildcards; routers mounted with `use_path`.
-- [ ] `Req`: method, path, `param`, `query`, `header`, `header_all`, `body`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `state()`, `locals`.
+- [ ] `Req`: method, path (also from an absolute-form target such as `GET http://a/b`, which the router does not match), `param`, `query`, `header`, `header_all`, `body`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `state()`, `locals`.
 - [ ] `Res`: `status()`, `header()`, `json()`, `send()`, `end()`, streaming `write()` with backpressure (`on_writable`) and cork; `Sent` token; `Drop` without sending answers 500.
 - [ ] Middleware chain with ownership passing and the synchronous fast path; global and per-route middleware; `app.on_error`.
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
@@ -642,7 +642,7 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 - [ ] 204 and 304 semantics (no body; `HEAD` done in M1); configurable 404 for unknown paths.
 - [ ] Graceful shutdown: stop accepting, finish in-flight requests, with a timeout.
 - [ ] `catch_unwind` around handlers answers 500 (done for synchronous ones).
-- [ ] `Upgrade` hook ready: `server` can hand the connection to another `ConnectionHandler` (WebSocket later).
+- [ ] `Upgrade` hook ready: `http` can hand the connection to another `ConnectionHandler` (WebSocket later).
 - [ ] Acceptance: rewrite the Feed API on this API; the 56 functional tests still pass and CPU per request stays within ±5% of the hand-written prototype (prototype: 56/56, +4.5% instructions on DB-free routes, no measurable difference on DB routes).
 
 #### M4. TLS and operations

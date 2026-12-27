@@ -8,9 +8,9 @@ build() {
     export CARGO_TARGET_DIR=/build/target CARGO_HOME=/build/cargo
     # A copy, because /src is read-only and cargo writes next to the sources.
     mkdir -p /work/uws && cd /src
-    cp -r Cargo.toml Cargo.lock core http io proto rt-tokio server benchmark /work/
+    cp -r Cargo.toml Cargo.lock core http io proto rt-tokio benchmark /work/
     cargo build --release --manifest-path /work/benchmark/Cargo.toml >&2
-    cargo build --release --manifest-path /work/Cargo.toml -p linet-server --example hello >&2
+    cargo build --release --manifest-path /work/Cargo.toml -p linet-http --example hello >&2
     cp /build/target/release/examples/hello /build/target/release/linet
     cd /work/uws
     gcc -O3 -flto -DLIBUS_NO_SSL -I/uws/uSockets/src -c /uws/uSockets/src/*.c \

@@ -8,5 +8,14 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-# Why: docs/adr/0004-http-types.md
-http = "1"
+# Why: docs/adr/0002-httpdate.md
+httpdate = "1"
+linet-core = { path = "../core" }
+linet-h1 = { path = "../proto/h1" }
+linet-io = { path = "../io" }
+# Why: docs/adr/0005-matchit.md
+matchit = "0.9"
+
+[dev-dependencies]
+linet-rt-tokio = { path = "../rt-tokio" }
+tokio = { version = "1.55", features = ["rt"] }

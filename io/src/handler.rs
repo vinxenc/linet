@@ -3,7 +3,7 @@ use crate::IoContext;
 /// Protocol logic of one connection (HTTP/1.1 now; WebSocket, HTTP/2 later).
 ///
 /// The backend calls these methods and lends the connection's I/O for the duration of the
-/// call. It lives here, not in `server`, so a backend can call a handler without depending
+/// call. It lives here, not in `http`, so a backend can call a handler without depending
 /// on any crate above it. The slab entry holds a `Box<dyn ConnectionHandler>`: switching
 /// protocol on a live connection means swapping that box.
 pub trait ConnectionHandler {

@@ -1,5 +1,5 @@
 //! Integration tests: a backend written outside the crate implements `IoContext`, and a
-//! `ConnectionHandler` drives it through `dyn IoContext` only, the way `server` will.
+//! `ConnectionHandler` drives it through `dyn IoContext` only, the way `http` does.
 
 use std::time::Duration;
 

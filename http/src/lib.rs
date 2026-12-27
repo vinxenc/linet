@@ -1,3 +1,12 @@
-//! linet-http: protocol-neutral types (method, status, headers, body), from the `http` crate.
+//! linet-http: the HTTP server on top of the I/O layer, its request and response types, and
+//! the router.
+//!
+//! [`Http1`] is the HTTP/1.1 connection loop. It sees only `IoContext`, so it runs on any
+//! backend. [`Router`] knows nothing of it: it only gets a method and a path.
 
-pub use http::StatusCode;
+mod http1;
+mod router;
+
+pub use http1::{Config, Http1, Request, Response};
+pub use linet_core::StatusCode;
+pub use router::{Params, Router};

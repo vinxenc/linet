@@ -8,4 +8,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# Why: docs/adr/0004-http-types.md
+http = "1"
 slab = "0.4.12"
