@@ -3,6 +3,7 @@ use std::future::poll_fn;
 use std::io::{self, ErrorKind};
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll as TaskPoll, Wake, Waker};
 use std::time::Duration;
 
@@ -60,12 +61,16 @@ const _: () = assert!(size_of::<(u32, Slot)>() <= if cfg!(debug_assertions) { 13
 /// Wakes one connection, from any thread. The handle may be stale: then nothing happens.
 struct ConnWaker {
     handle: Handle,
-    woken: UnboundedSender<Handle>,
+    woken: UnboundedSender<Arc<ConnWaker>>,
+    /// In the channel already. So waking again and again does not fill the memory.
+    sent: AtomicBool,
 }
 
 impl Wake for ConnWaker {
     fn wake(self: Arc<Self>) {
-        let _ = self.woken.send(self.handle); // fails if the worker is gone
+        if !self.sent.swap(true, Ordering::AcqRel) {
+            let _ = self.woken.send(self.clone()); // fails if the worker is gone
+        }
     }
 }
 
@@ -82,9 +87,9 @@ struct Worker<F> {
     /// At most one entry per connection, and one for `LISTENER`.
     timers: DelayQueue<Handle>,
     /// Connections whose waker was woken. A channel, because that can happen on any thread.
-    woken: UnboundedReceiver<Handle>,
+    woken: UnboundedReceiver<Arc<ConnWaker>>,
     /// To be cloned for each waker.
-    waker: UnboundedSender<Handle>,
+    waker: UnboundedSender<Arc<ConnWaker>>,
     rbuf: Box<[u8]>,
     wm: Watermarks,
     new_handler: F,
@@ -219,7 +224,11 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     /// True if that may have left work for the next turn; if not, `cx` is woken for the next one.
     fn collect(&mut self, cx: &mut Context) -> bool {
         // Ends in any case: tokio lets a task receive only so much before it has to yield.
-        while let TaskPoll::Ready(Some(handle)) = self.woken.poll_recv(cx) {
+        while let TaskPoll::Ready(Some(waker)) = self.woken.poll_recv(cx) {
+            // Before the handler runs, so that what happens from now on counts again. A swap, not
+            // a store, to see all that was done before a wake that was not sent.
+            waker.sent.swap(false, Ordering::AcqRel);
+            let handle = waker.handle;
             if let Some(slot) = self.conns.get_mut(handle) {
                 slot.woken = true;
                 if !slot.queued {
@@ -407,9 +416,14 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     }
 }
 
-fn waker(woken: &UnboundedSender<Handle>, handle: Handle) -> Waker {
-    let woken = woken.clone();
-    Arc::new(ConnWaker { handle, woken }).into()
+fn waker(woken: &UnboundedSender<Arc<ConnWaker>>, handle: Handle) -> Waker {
+    let (woken, sent) = (woken.clone(), AtomicBool::new(false));
+    Arc::new(ConnWaker {
+        handle,
+        woken,
+        sent,
+    })
+    .into()
 }
 
 /// What an event means for `Conn`, apart from `set_hung_up`. Errors count as writable, so that
@@ -1023,6 +1037,24 @@ mod tests {
             assert_eq!(woken.calls.get(), 2);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn waking_many_times_counts_once_until_the_worker_has_seen_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut worker, _poll) = Worker::new(listener, Watermarks::default(), || {
+            Box::new(Echo::default()) as Box<dyn ConnectionHandler>
+        })
+        .unwrap();
+        let waker = waker(&worker.waker, Handle::from_token(0));
+        for _ in 0..2 {
+            for _ in 0..1000 {
+                waker.wake_by_ref();
+            }
+            assert_eq!(worker.woken.len(), 1);
+            worker.collect(&mut Context::from_waker(Waker::noop()));
+            assert_eq!(worker.woken.len(), 0);
+        }
     }
 
     #[tokio::test]

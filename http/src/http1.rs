@@ -44,10 +44,11 @@ pub struct Config {
     pub body_timeout: Duration,
     /// How long a connection stays open without a request, or while the client takes nothing
     /// of an answer. While output is queued, only this one counts; the time for the rest of a
-    /// head or body starts again after that.
+    /// head or body, or for the handler, starts again after that.
     pub idle_timeout: Duration,
     /// For the handler, from the end of the request. Then it is dropped, wherever it waits, and
-    /// the answer is 503. Cannot stop a handler that never waits.
+    /// the answer is 503. Cannot stop a handler that never waits. Does not count while earlier
+    /// answers are queued, when a 503 could not be sent either: see `idle_timeout`.
     pub handler_timeout: Duration,
 }
 
@@ -226,6 +227,21 @@ impl Partial {
                 })
             }
         }
+    }
+}
+
+impl<F, Fut> Conn<F, Fut> {
+    /// Drops the current request. If its handler is waiting, that ends it, which may panic too.
+    fn cancel(&mut self) {
+        let current = self.current.take();
+        caught(|| drop(current));
+    }
+}
+
+/// Not in `on_close`: that is not called if the whole event loop is dropped.
+impl<F, Fut> Drop for Conn<F, Fut> {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -429,12 +445,6 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         }
     }
 
-    /// Drops the current request. If its handler is waiting, that ends it, which may panic too.
-    fn cancel(&mut self) {
-        let current = self.current.take();
-        caught(|| drop(current));
-    }
-
     /// Answers what is in the read buffer for as long as the socket takes the output.
     fn run(&mut self, io: &mut dyn IoContext) {
         let mut out = self.shared.out.take();
@@ -583,10 +593,6 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
         io.write(&out);
         io.shutdown();
         self.wait_for(Waiting::Reader, io);
-    }
-
-    fn on_close(&mut self) {
-        self.cancel();
     }
 }
 
@@ -1325,7 +1331,7 @@ mod tests {
         io.input = get("/wait").into();
         handler.on_data(&mut io);
         assert!(!gate.is_closed());
-        handler.on_close();
+        drop(handler);
         assert!(gate.is_closed() && io.output.is_empty());
     }
 
@@ -1359,7 +1365,7 @@ mod tests {
         let mut io = fake_io(usize::MAX);
         io.input = get("/").into();
         handler.on_data(&mut io);
-        handler.on_close();
+        drop(handler);
     }
 
     #[test]
