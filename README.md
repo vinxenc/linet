@@ -26,7 +26,8 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 **Core mechanisms still missing** (from the express-opt review)
 
-- [ ] `panic = "unwind"` + `catch_unwind` around the inline poll and request tasks (answer 500, clear `busy`).
+- [x] `catch_unwind` around the synchronous handler: 500, then close; the other connections go on.
+- [ ] The same around the inline poll and request tasks, once handlers are async (clear `busy`).
 - [ ] Handler timeout on a timer wheel with a per-request sequence number checked in `complete`.
 - [x] Keep-alive timeout, header read timeout from the first byte, and body read timeout from the end of the head (slowloris).
 - [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
@@ -237,7 +238,8 @@ server.accept_policy(MaxConnections::new(50_000).then(AcceptRate::per_sec(2_000)
 
 **Core mechanisms still missing in the prototype** (from the express-opt review)
 
-- [ ] Switch the release profile from `panic = "abort"` to `panic = "unwind"`, and add `catch_unwind` around the inline poll (it runs while `Server` is mutably borrowed) and around request tasks.
+- [x] `catch_unwind` around the synchronous handler in `Http1`. The release profile keeps the default `panic = "unwind"`.
+- [ ] `catch_unwind` around the inline poll (it runs while `Server` is mutably borrowed) and around request tasks, once handlers are async.
 - [ ] Handler timeout on the timer wheel, answering 503, with a per-request sequence number checked in `complete()` alongside the generation.
 - [x] Header read timeout, counted from the first byte of a request, and body read timeout, counted from the end of the head.
 - [x] File-descriptor exhaustion: when `accept` fails with EMFILE/ENFILE, retry from a timer (the mio listener is edge-triggered and may not signal again).
@@ -638,7 +640,8 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
 - [ ] 204 and 304 semantics (no body; `HEAD` done in M1); configurable 404 for unknown paths.
-- [ ] Graceful shutdown: stop accepting, finish in-flight requests, with a timeout. `catch_unwind` around handlers answers 500.
+- [ ] Graceful shutdown: stop accepting, finish in-flight requests, with a timeout.
+- [ ] `catch_unwind` around handlers answers 500 (done for synchronous ones).
 - [ ] `Upgrade` hook ready: `server` can hand the connection to another `ConnectionHandler` (WebSocket later).
 - [ ] Acceptance: rewrite the Feed API on this API; the 56 functional tests still pass and CPU per request stays within ±5% of the hand-written prototype (prototype: 56/56, +4.5% instructions on DB-free routes, no measurable difference on DB routes).
 
