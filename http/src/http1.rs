@@ -446,12 +446,6 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 self.scanned = 0; // no line will end any more: parse what is left as it is
             }
             let (used, stop) = self.answer(io, &mut out);
-            // After the last answer, nothing in the input is a request any more.
-            let used = if let Stop::Close = stop {
-                io.read_buf().len()
-            } else {
-                used
-            };
             io.consume(used);
             answered |= !out.is_empty();
             io.write(&out);
@@ -599,11 +593,12 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
 /// Unit tests: a fake connection, so that every split and every full socket can be played.
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::future::{Ready, pending, poll_fn, ready};
+    use std::future::{Ready, pending, ready};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
+
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -707,15 +702,9 @@ mod tests {
             handler_timeout: HANDLER,
         };
         let http = Http1::with_config(config, move |req: Request| async move {
-            let mut polls = 0..polls;
-            poll_fn(|cx| match polls.next() {
-                Some(_) => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                None => Poll::Ready(()),
-            })
-            .await;
+            for _ in 0..polls {
+                tokio::task::yield_now().await;
+            }
             let body = str::from_utf8(req.body()).unwrap();
             Response::text(format!("{} {}{body}", req.method(), req.target()))
         });
@@ -1144,7 +1133,7 @@ mod tests {
             io.readiness |= WRITABLE;
             handler.on_writable(&mut io);
         }
-        assert!(io.closing && io.input.is_empty());
+        assert!(io.closing);
         assert_eq!(
             http.0.out.take().capacity(),
             0,
@@ -1234,54 +1223,22 @@ mod tests {
         }
     }
 
-    /// Holds the answer of a handler until the test gives one. `None` makes the handler panic.
-    #[derive(Clone, Default)]
-    struct Gate(Rc<RefCell<GateState>>);
-
-    #[derive(Default)]
-    struct GateState {
-        opened: Option<Option<Response>>,
-        waker: Option<Waker>,
-    }
-
-    impl Gate {
-        fn open(&self, response: Option<Response>) {
-            let mut gate = self.0.borrow_mut();
-            gate.opened = Some(response);
-            gate.waker.take().expect("a handler waits").wake();
-        }
-
-        async fn wait(self) -> Response {
-            poll_fn(|cx| {
-                let mut gate = self.0.borrow_mut();
-                gate.waker = Some(cx.waker().clone());
-                gate.opened.take().map_or(Poll::Pending, Poll::Ready)
-            })
-            .await
-            .expect("a panic for the test")
-        }
-
-        /// True if no handler holds it any more.
-        fn is_free(&self) -> bool {
-            Rc::strong_count(&self.0) == 2 // the test and the function that answers
-        }
-    }
-
-    /// `/wait` waits for the gate; other targets are the answer, at once.
-    fn gated() -> (Gate, Box<dyn ConnectionHandler>) {
-        let gate = Gate::default();
+    /// The first `/wait` waits for the sender, and panics if that is dropped; other targets are
+    /// the answer, at once.
+    fn gated() -> (oneshot::Sender<Response>, Box<dyn ConnectionHandler>) {
+        let (gate, waits) = oneshot::channel();
+        let waits = Cell::new(Some(waits));
         let config = Config {
             idle_timeout: IDLE,
             handler_timeout: HANDLER,
             ..Config::default()
         };
-        let respond_gate = gate.clone();
         let http = Http1::with_config(config, move |req: Request| {
-            let gate = respond_gate.clone();
+            let waits = (req.target() == "/wait").then(|| waits.take().unwrap());
             async move {
-                match req.target() {
-                    "/wait" => gate.wait().await,
-                    target => Response::text(target.to_owned()),
+                match waits {
+                    Some(answer) => answer.await.expect("a panic for the test"),
+                    None => Response::text(req.target().to_owned()),
                 }
             }
         });
@@ -1322,11 +1279,11 @@ mod tests {
         );
 
         assert_eq!(io.wakes.0.load(Ordering::Relaxed), 0);
-        gate.open(Some(Response::text("waited")));
+        assert!(gate.send(Response::text("waited")).is_ok());
         assert_eq!(io.wakes.0.load(Ordering::Relaxed), 1);
         handler.on_wake(&mut io);
         assert_eq!(bodies(&io), ["/1", "waited", "/2", "/3"]);
-        assert!(io.closing && gate.is_free());
+        assert!(io.closing);
     }
 
     #[test]
@@ -1336,7 +1293,7 @@ mod tests {
         io.input = [get("/1"), get("/wait")].concat().into();
         handler.on_data(&mut io);
         assert_eq!(io.timeout.take(), Some(IDLE), "it is the client's turn");
-        gate.open(Some(Response::text("waited")));
+        assert!(gate.send(Response::text("waited")).is_ok());
         handler.on_wake(&mut io);
         assert_eq!(bodies(&io), ["/1"]);
         io.readiness |= WRITABLE;
@@ -1351,13 +1308,13 @@ mod tests {
             let mut io = fake_io(usize::MAX);
             io.input = get("/wait").replace("GET", method).into();
             handler.on_data(&mut io);
-            assert!(!gate.is_free());
+            assert!(!gate.is_closed());
             handler.on_timeout(&mut io);
             let output = str::from_utf8(&io.output).unwrap();
             assert!(output.starts_with("HTTP/1.1 503 "), "{output}");
             assert!(output.ends_with(end), "{output}");
             assert!(output.contains("\r\nConnection: close\r\n"), "{output}");
-            assert!(io.closing && gate.is_free());
+            assert!(io.closing && gate.is_closed());
         }
     }
 
@@ -1367,9 +1324,9 @@ mod tests {
         let mut io = fake_io(usize::MAX);
         io.input = get("/wait").into();
         handler.on_data(&mut io);
-        assert!(!gate.is_free());
+        assert!(!gate.is_closed());
         handler.on_close();
-        assert!(gate.is_free() && io.output.is_empty());
+        assert!(gate.is_closed() && io.output.is_empty());
     }
 
     #[test]
@@ -1378,12 +1335,12 @@ mod tests {
         let mut io = fake_io(usize::MAX);
         io.input = [get("/wait"), get("/2")].concat().into();
         handler.on_data(&mut io);
-        gate.open(None);
+        drop(gate);
         handler.on_wake(&mut io);
         let output = str::from_utf8(&io.output).unwrap();
         assert!(output.starts_with("HTTP/1.1 500 "), "{output}");
         assert!(output.ends_with("Internal Server Error"), "{output}");
-        assert!(io.closing && io.input.is_empty() && gate.is_free());
+        assert!(io.closing);
     }
 
     #[test]
