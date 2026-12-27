@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::Write;
 use std::mem;
@@ -9,9 +8,11 @@ use std::time::{Duration, SystemTime};
 use httpdate::HttpDate;
 use linet_core::StatusCode;
 use linet_h1::{
-    Body, CONTINUE, Chunked, ChunkedError, EMPTY_HEADER, Error, Head, ResponseHead, parse_head,
+    Body, CONTINUE, Chunked, ChunkedError, EMPTY_HEADER, Error, ResponseHead, parse_head,
 };
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
+
+use crate::{Request, Response};
 
 /// The highest `Config::max_headers`: room for this many is on the stack.
 const MAX_HEADERS: usize = 128;
@@ -60,47 +61,6 @@ impl Default for Config {
     }
 }
 
-/// A complete request, borrowed from the connection's input.
-pub struct Request<'a> {
-    /// Case-sensitive, e.g. `GET`.
-    pub method: &'a str,
-    /// Path and query as sent, not percent-decoded. ASCII only.
-    pub target: &'a str,
-    /// Empty if the request has none.
-    pub body: &'a [u8],
-}
-
-/// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
-/// when it is sent.
-pub struct Response {
-    /// The body is left out for 204 and 304. 1xx is no answer and becomes 500.
-    pub status: StatusCode,
-    pub content_type: &'static str,
-    pub body: Cow<'static, [u8]>,
-}
-
-impl Response {
-    /// Status 200 with a plain text body.
-    pub fn text(body: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            status: StatusCode::OK,
-            content_type: "text/plain; charset=utf-8",
-            body: match body.into() {
-                Cow::Borrowed(text) => text.as_bytes().into(),
-                Cow::Owned(text) => text.into_bytes().into(),
-            },
-        }
-    }
-
-    /// An error with the text of its status as the body.
-    fn error(status: StatusCode) -> Self {
-        Self {
-            status,
-            ..Self::text(status.canonical_reason().unwrap_or_default())
-        }
-    }
-}
-
 /// HTTP/1.1 for all connections of one worker.
 ///
 /// Create it on the worker's thread and call [`handler`](Self::handler) for each connection:
@@ -123,7 +83,7 @@ struct Shared<F> {
     out: Cell<Vec<u8>>,
 }
 
-impl<F: Fn(&Request) -> Response + 'static> Http1<F> {
+impl<F: Fn(Request) -> Response + 'static> Http1<F> {
     pub fn new(respond: F) -> Self {
         Self::with_config(Config::default(), respond)
     }
@@ -195,11 +155,17 @@ enum Waiting {
 /// A request without the end of its body. Taken out of the input, because a backend buffers
 /// only a limited amount there.
 struct Partial {
-    /// The bytes of the head, which was valid. Parsed again when the body is complete.
-    head: Vec<u8>,
-    /// Grows with what arrives: the announced length may be a lie.
-    body: Vec<u8>,
+    /// Its body grows with what arrives: the announced length may be a lie.
+    request: Request,
+    after: After,
     rest: Rest,
+}
+
+/// What the head of a request says about the connection after the answer.
+#[derive(Clone, Copy)]
+struct After {
+    http10: bool,
+    keep_alive: bool,
 }
 
 /// How to find the end of a partial body.
@@ -216,12 +182,12 @@ impl Partial {
         match &mut self.rest {
             Rest::Length(missing) => {
                 let new = &input[..input.len().min(*missing)];
-                self.body.extend_from_slice(new);
+                self.request.body.extend_from_slice(new);
                 *missing -= new.len();
                 Ok((new.len(), *missing == 0))
             }
             Rest::Chunked(chunked) => {
-                let result = chunked.decode(input, &mut self.body, max_body);
+                let result = chunked.decode(input, &mut self.request.body, max_body);
                 result.map_err(|e| match e {
                     ChunkedError::Invalid => StatusCode::BAD_REQUEST,
                     ChunkedError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -241,7 +207,7 @@ enum Stop {
     Close,
 }
 
-impl<F: Fn(&Request) -> Response> Conn<F> {
+impl<F: Fn(Request) -> Response> Conn<F> {
     /// Answers the requests at the start of `input`, in order, into the empty `out`.
     /// Also returns how many bytes of input are done with.
     fn answer(&mut self, input: &[u8], out: &mut Vec<u8>) -> (usize, Stop) {
@@ -259,7 +225,7 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 let (used, complete) = match partial.fill(&input[pos..], max_body) {
                     Ok(progress) => progress,
                     Err(status) => {
-                        refuse(out, status, &date, &partial.head);
+                        refuse(out, status, &date, &partial.request.head);
                         return (input.len(), Stop::Close);
                     }
                 };
@@ -268,10 +234,7 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                     self.partial = Some(partial);
                     return (pos, Stop::Incomplete);
                 }
-                let mut room = [EMPTY_HEADER; MAX_HEADERS];
-                let head = parse_head(&partial.head, &mut room);
-                let head = head.ok().flatten().expect("it was valid before");
-                if !self.respond(&head, &partial.body, &date, out) {
+                if !self.respond(partial.request, partial.after, &date, out) {
                     return (input.len(), Stop::Close);
                 }
                 continue;
@@ -327,12 +290,17 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
 
             pos += head.len;
             let (head_bytes, rest) = rest.split_at(head.len);
-            // The usual case, without a copy: all of the body is here, or there is none.
+            let after = After {
+                http10: head.http10,
+                keep_alive: head.keep_alive(),
+            };
+            // The usual case: all of the body is here, or there is none.
             if let Rest::Length(length) = body
                 && let Some(body) = rest.get(..length)
             {
                 pos += length;
-                if !self.respond(&head, body, &date, out) {
+                let request = Request::new(&head, head_bytes, body);
+                if !self.respond(request, after, &date, out) {
                     return (input.len(), Stop::Close);
                 }
                 continue;
@@ -342,8 +310,8 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
                 out.extend_from_slice(CONTINUE);
             }
             self.partial = Some(Box::new(Partial {
-                head: head_bytes.to_vec(),
-                body: Vec::new(),
+                request: Request::new(&head, head_bytes, &[]),
+                after,
                 rest: body,
             }));
         }
@@ -351,30 +319,25 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
     }
 
     /// Answers one request. False if the connection ends after it.
-    fn respond(&self, head: &Head, body: &[u8], date: &DateText, out: &mut Vec<u8>) -> bool {
-        let &Head { method, target, .. } = head;
-        let request = Request {
-            method,
-            target,
-            body,
-        };
+    fn respond(&self, request: Request, after: After, date: &DateText, out: &mut Vec<u8>) -> bool {
+        let is_head = request.method() == "HEAD";
         // Nothing of ours is changed inside. What `respond` itself shares between requests may
         // be left half changed, as after a panic in a thread that others outlive.
-        let result = catch_unwind(AssertUnwindSafe(|| (self.shared.respond)(&request)));
+        let result = catch_unwind(AssertUnwindSafe(|| (self.shared.respond)(request)));
         // The panic hook has already reported it.
-        let keep_alive = result.is_ok() && head.keep_alive();
+        let keep_alive = result.is_ok() && after.keep_alive;
         let response = match result {
             // 1xx is not an answer: the client would go on waiting for one.
             Ok(response) if !response.status.is_informational() => response,
             _ => Response::error(StatusCode::INTERNAL_SERVER_ERROR),
         };
-        let connection = match head.http10 {
+        let connection = match after.http10 {
             _ if !keep_alive => Some("close"),
             true => Some("keep-alive"), // not its default, so say it
             false => None,
         };
         // A body in an answer to HEAD would be read as the start of the next answer.
-        write_response(out, &response, date, connection, method != "HEAD");
+        write_response(out, &response, date, connection, !is_head);
         keep_alive
     }
 
@@ -469,7 +432,7 @@ fn write_response(
     }
 }
 
-impl<F: Fn(&Request) -> Response> ConnectionHandler for Conn<F> {
+impl<F: Fn(Request) -> Response> ConnectionHandler for Conn<F> {
     fn on_open(&mut self, io: &mut dyn IoContext) {
         // Not the idle timeout: this client has not sent a single request yet.
         io.set_timeout(self.shared.config.head_timeout);
@@ -486,7 +449,7 @@ impl<F: Fn(&Request) -> Response> ConnectionHandler for Conn<F> {
     fn on_timeout(&mut self, io: &mut dyn IoContext) {
         let head = match (self.waiting, &self.partial) {
             (Waiting::Head, _) => io.read_buf(),
-            (Waiting::Body, Some(partial)) => &partial.head,
+            (Waiting::Body, Some(partial)) => &partial.request.head,
             // There is no request to answer, or no way to send an answer.
             _ => return io.stop(),
         };
@@ -585,8 +548,8 @@ mod tests {
             idle_timeout: IDLE,
         };
         let http = Http1::with_config(config, |req| {
-            let body = str::from_utf8(req.body).unwrap();
-            Response::text(format!("{} {}{body}", req.method, req.target))
+            let body = str::from_utf8(req.body()).unwrap();
+            Response::text(format!("{} {}{body}", req.method(), req.target()))
         });
         http.handler()
     }
@@ -650,6 +613,33 @@ mod tests {
             (before..=after).contains(&secs)
         };
         assert!(dates.iter().all(|d| possible(d)), "{dates:?}");
+    }
+
+    #[test]
+    fn a_handler_can_keep_the_request() {
+        let whole = &b"POST /1 HTTP/1.1\r\nHost: a\r\nA: b\r\nContent-Length: 4\r\n\r\nbody"[..];
+        let (start, end) = whole.split_at(whole.len() - 2);
+        for pieces in [&[whole][..], &[start, end]] {
+            let kept = Rc::new(Cell::new(None));
+            let keep = kept.clone();
+            let http = Http1::new(move |request| {
+                keep.set(Some(request));
+                Response::text("")
+            });
+            let mut handler = http.handler();
+            let mut io = fake_io(usize::MAX);
+            for piece in pieces {
+                io.input.extend_from_slice(piece);
+                handler.on_data(&mut io);
+            }
+            // The connection goes on and ends, and the request is still there.
+            io.input = b"GET /2 HTTP/9".to_vec();
+            drop((handler, http, io));
+            let request = kept.take().unwrap();
+            assert_eq!((request.method(), request.target()), ("POST", "/1"));
+            assert_eq!(request.header("a"), Some("b"));
+            assert_eq!(request.body(), b"body");
+        }
     }
 
     #[test]
@@ -777,7 +767,7 @@ mod tests {
         ] {
             let mut io = fake_io(usize::MAX);
             io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
-            let respond = move |_: &Request| Response {
+            let respond = move |_: Request| Response {
                 status,
                 ..Response::text("x")
             };
@@ -1064,6 +1054,6 @@ mod tests {
 
     #[test]
     fn an_idle_connection_stays_small() {
-        assert!(size_of::<Conn<fn(&Request) -> Response>>() <= 24);
+        assert!(size_of::<Conn<fn(Request) -> Response>>() <= 24);
     }
 }

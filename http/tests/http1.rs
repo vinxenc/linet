@@ -21,10 +21,12 @@ fn start_with(config: Config) -> SocketAddr {
     let addr = listeners[0].local_addr().unwrap();
     thread::spawn(move || {
         run(listeners, move |listener| async move {
-            let http = Http1::with_config(config, |req| match req.target {
+            let http = Http1::with_config(config, |req| match req.target() {
                 "/large" => Response::text("x".repeat(1_000_000)),
                 "/panic" => panic!("asked for by the test"),
-                target => Response::text(format!("{target}{}", str::from_utf8(req.body).unwrap())),
+                target => {
+                    Response::text(format!("{target}{}", str::from_utf8(req.body()).unwrap()))
+                }
             });
             serve(listener, Watermarks::default(), || http.handler()).await
         })

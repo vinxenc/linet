@@ -5,8 +5,10 @@
 //! backend. [`Router`] knows nothing of it: it only gets a method and a path.
 
 mod http1;
+mod message;
 mod router;
 
-pub use http1::{Config, Http1, Request, Response};
+pub use http1::{Config, Http1};
 pub use linet_core::StatusCode;
+pub use message::{Request, Response};
 pub use router::{Params, Router};
