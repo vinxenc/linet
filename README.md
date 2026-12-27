@@ -22,13 +22,13 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, async handlers (inline poll, then a task), `App` with `Req`/`Res`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
+**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, ~~async handlers~~, `App` with `Req`/`Res`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
 - [x] `catch_unwind` around the synchronous handler: 500, then close; the other connections go on.
-- [ ] The same around the inline poll and request tasks, once handlers are async (clear `busy`).
-- [ ] Handler timeout on a timer wheel with a per-request sequence number checked in `complete`.
+- [x] The same around every poll of an async handler, and around dropping one.
+- [x] Handler timeout: the handler is dropped and the answer is 503 (`Config::handler_timeout`).
 - [x] Keep-alive timeout, header read timeout from the first byte, and body read timeout from the end of the head (slowloris).
 - [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
 - [ ] Graceful shutdown on SIGTERM: stop accepting, drain with a deadline, close idle connections.
@@ -37,7 +37,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 **Toward the framework**
 
-- [ ] Replace `handle()` with `trait Service { fn call(&self, req: Request) -> ResponseFuture; }` and a per-worker factory.
+- [x] Async handlers: `Http1` takes any `Fn(Request) -> impl Future<Output = Response>`. The closure given to `run` is the per-worker factory. No `Service` trait: nothing needs one yet.
 - [x] Owned `Request`: one copy of the request bytes, and the places of the method, target and headers in it.
 - [ ] `req.param/query` read lazily from the `Request`.
 - [ ] Express layer on `Service`; keep the inline fast path (sync middleware `fn(&mut Req) -> Flow`, no async mutex / spawn / yield in the API layer).
@@ -55,7 +55,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 | Event loop | Each worker owns a mio `Poll`; only its fd goes to tokio via `AsyncFd`; one task drains events | No task or future per connection |
 | Connection distribution | `SO_REUSEPORT`, one listener per worker (socket2) | No accept thread, workers share nothing |
 | Connection state | `Slab` + `generation` | O(1) lookup; generation rejects late answers for a reused slot |
-| Handlers | Poll the handler future once inline; `spawn_local` only if `Pending` | Most requests need no task |
+| Handlers | Poll the handler future inline. If it is `Pending`, the connection keeps it and the worker polls it again when its waker is woken | No task per request; a connection that closes drops its handler |
 | Backpressure | Stop reading above 64 KiB queued output; `WRITABLE` only while output is queued | Keeping `EPOLLOUT` on cost 5–12% in M0 |
 | API style | Express-style (`app.get(path, handler)`, `(req, res, next)` middleware) on top of a `Service` trait | Clear for Node developers; core stays API-agnostic |
 | DI (NestJS / NestRS-style) | Out of scope: existing projects already cover it | Keeps the project focused on the core and the Express API |
@@ -191,7 +191,7 @@ The core provides mechanisms and hooks; every policy lives in plugins, middlewar
 
 - Correct HTTP/1.1 handling and the connection lifecycle.
 - Resource limits that protect the process itself: header size, body size, pipelined-input cap, write backpressure, file-descriptor exhaustion (EMFILE/ENFILE). The values are configurable; the limits cannot be switched off.
-- Failure containment: `catch_unwind` around the inline poll and around request tasks (answer 500, clear `busy`); a handler timeout with a per-request sequence number so a late response is dropped; a header and body read timeout (slowloris); graceful shutdown on SIGTERM.
+- Failure containment: `catch_unwind` around every poll of a handler (answer 500); a handler timeout that drops the handler, so that there is no late response; a header and body read timeout (slowloris); graceful shutdown on SIGTERM.
 - Hooks for plugins: `AcceptPolicy`, `WorkerStats`, a hook around each handler poll, and the middleware chain.
 - The per-worker state factory, and documented semantics for cancellation (a timed-out handler future is dropped) and shutdown order (drain requests, then drop worker state).
 - Running on tokio: handlers can use any tokio library and `tokio::task::spawn_blocking` as is.
@@ -240,8 +240,8 @@ server.accept_policy(MaxConnections::new(50_000).then(AcceptRate::per_sec(2_000)
 **Core mechanisms still missing in the prototype** (from the express-opt review)
 
 - [x] `catch_unwind` around the synchronous handler in `Http1`. The release profile keeps the default `panic = "unwind"`.
-- [ ] `catch_unwind` around the inline poll (it runs while `Server` is mutably borrowed) and around request tasks, once handlers are async.
-- [ ] Handler timeout on the timer wheel, answering 503, with a per-request sequence number checked in `complete()` alongside the generation.
+- [x] `catch_unwind` around every poll of an async handler, and around dropping one.
+- [x] Handler timeout on the timer wheel, answering 503. The handler is dropped, so no late answer can come.
 - [x] Header read timeout, counted from the first byte of a request, and body read timeout, counted from the end of the head.
 - [x] File-descriptor exhaustion: when `accept` fails with EMFILE/ENFILE, retry from a timer (the mio listener is edge-triggered and may not signal again).
 - [ ] Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests with a deadline, close idle connections.
@@ -280,7 +280,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 **Rules that keep it scalable**
 
 - **Dependencies point one way.** `framework` → `http`; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
-- **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
+- **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_wake`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
 - **Shared HTTP types.** `http` holds the request and response types used for both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
 - **Opt-in feature flags** on the `framework` crate: `tls`, `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
 - **Each protocol owns its tests:** a fuzz target and a conformance suite per crate (byte-split tests for h1, Autobahn for ws, h2spec for h2).
@@ -642,7 +642,8 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
 - [ ] 204 and 304 semantics (no body; `HEAD` done in M1); configurable 404 for unknown paths.
 - [ ] Graceful shutdown: stop accepting, finish in-flight requests, with a timeout.
-- [ ] `catch_unwind` around handlers answers 500 (done for synchronous ones).
+- [x] `catch_unwind` around handlers answers 500.
+- [x] Async handlers on any tokio library, without a task: `IoContext::waker` and `ConnectionHandler::on_wake` lead from a waker back to the connection. One request per connection at a time, so pipelined answers stay in order.
 - [ ] `Upgrade` hook ready: `http` can hand the connection to another `ConnectionHandler` (WebSocket later).
 - [ ] Acceptance: rewrite the Feed API on this API; the 56 functional tests still pass and CPU per request stays within ±5% of the hand-written prototype (prototype: 56/56, +4.5% instructions on DB-free routes, no measurable difference on DB routes).
 

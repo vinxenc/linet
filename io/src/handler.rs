@@ -22,6 +22,11 @@ pub trait ConnectionHandler {
     /// lacks `WRITABLE` after a `write`; otherwise keep writing.
     fn on_writable(&mut self, _io: &mut dyn IoContext) {}
 
+    /// A waker from [`IoContext::waker`] was woken. That may have been meant for something that is
+    /// already done, so take it as a reason to look again, not as a result. Not called after
+    /// `shutdown`.
+    fn on_wake(&mut self, _io: &mut dyn IoContext) {}
+
     /// The time given to `set_timeout` is over. No default: ignoring it would keep a dead
     /// connection open forever.
     fn on_timeout(&mut self, io: &mut dyn IoContext);

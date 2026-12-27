@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::io::Write;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
@@ -42,8 +44,12 @@ pub struct Config {
     pub body_timeout: Duration,
     /// How long a connection stays open without a request, or while the client takes nothing
     /// of an answer. While output is queued, only this one counts; the time for the rest of a
-    /// head or body starts again after that.
+    /// head or body, or for the handler, starts again after that.
     pub idle_timeout: Duration,
+    /// For the handler, from the end of the request. Then it is dropped, wherever it waits, and
+    /// the answer is 503. Cannot stop a handler that never waits. Does not count while earlier
+    /// answers are queued, when a 503 could not be sent either: see `idle_timeout`.
+    pub handler_timeout: Duration,
 }
 
 impl Default for Config {
@@ -57,6 +63,8 @@ impl Default for Config {
             // Longer than the 60 s of common proxies: the side that sends must close first, or
             // it may send a request into a connection that is just being closed.
             idle_timeout: Duration::from_secs(75),
+            // The same common proxies have given up by then.
+            handler_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -68,10 +76,13 @@ impl Default for Config {
 ///
 /// `respond` is called once the whole body is there. `CONNECT` is refused with 501.
 ///
-/// If `respond` panics, the client gets a 500 and its connection is closed; all others go on.
-/// Not with `panic = "abort"` in the profile of the binary: then the process ends.
-// ponytail: `respond` is synchronous and returns the whole body; the `Service` trait of
-// milestone M3 replaces it.
+/// Its future runs on the worker's thread, inside the event loop: it need not be `Send`, and
+/// while it does not wait, no other connection of the worker goes on. A connection has one at a
+/// time, so pipelined requests are answered in order. If the connection breaks, the future is
+/// dropped where it waits. Not if the client only finished sending: it may still want the answer.
+///
+/// If `respond` or its future panics, the client gets a 500 and its connection is closed; all
+/// others go on. Not with `panic = "abort"` in the profile of the binary: then the process ends.
 pub struct Http1<F>(Rc<Shared<F>>);
 
 struct Shared<F> {
@@ -83,7 +94,11 @@ struct Shared<F> {
     out: Cell<Vec<u8>>,
 }
 
-impl<F: Fn(Request) -> Response + 'static> Http1<F> {
+impl<F, Fut> Http1<F>
+where
+    F: Fn(Request) -> Fut + 'static,
+    Fut: Future<Output = Response> + 'static,
+{
     pub fn new(respond: F) -> Self {
         Self::with_config(Config::default(), respond)
     }
@@ -107,7 +122,7 @@ impl<F: Fn(Request) -> Response + 'static> Http1<F> {
             shared: self.0.clone(),
             scanned: 0,
             waiting: Waiting::Request,
-            partial: None,
+            current: None,
         })
     }
 }
@@ -129,17 +144,32 @@ impl<F> Shared<F> {
 }
 
 /// The state of one connection between calls. Idle connections hold nothing else.
-struct Conn<F> {
+struct Conn<F, Fut> {
     shared: Rc<Shared<F>>,
     /// Bytes at the start of the input known to hold no complete head.
     scanned: u32,
     /// What the current timeout is for.
     waiting: Waiting,
-    /// The request whose body is arriving. The input starts inside that body.
-    partial: Option<Box<Partial>>,
+    /// The request that comes before the rest of the input.
+    current: Option<Box<Current<Fut>>>,
 }
 
-/// What a connection needs from the client to go on.
+/// A request that has no answer yet.
+enum Current<Fut> {
+    /// Its body is arriving. The input starts inside that body.
+    Partial(Partial),
+    Running(Running<Fut>),
+}
+
+/// A request whose handler waits for something.
+struct Running<Fut> {
+    future: Pin<Box<Fut>>,
+    /// The one that `future` was polled with last.
+    waker: Waker,
+    after: After,
+}
+
+/// What a connection needs to go on: something from the client, or `Handler`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Waiting {
     /// The first byte of a request.
@@ -150,6 +180,8 @@ enum Waiting {
     Body,
     /// To take the output that is queued.
     Reader,
+    /// The answer of the handler.
+    Handler,
 }
 
 /// A request without the end of its body. Taken out of the input, because a backend buffers
@@ -161,9 +193,10 @@ struct Partial {
     rest: Rest,
 }
 
-/// What the head of a request says about the connection after the answer.
+/// What the head of a request says about its answer and the connection after that.
 #[derive(Clone, Copy)]
 struct After {
+    is_head: bool,
     http10: bool,
     keep_alive: bool,
 }
@@ -197,20 +230,56 @@ impl Partial {
     }
 }
 
+impl<F, Fut> Conn<F, Fut> {
+    /// Drops the current request. If its handler is waiting, that ends it, which may panic too.
+    fn cancel(&mut self) {
+        let current = self.current.take();
+        caught(|| drop(current));
+    }
+}
+
+/// Not in `on_close`: that is not called if the whole event loop is dropped.
+impl<F, Fut> Drop for Conn<F, Fut> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Why [`Conn::answer`] stopped.
 enum Stop {
     /// Enough output for one write; there may be more requests.
     BatchFull,
     /// The rest of the input is not a whole request yet.
     Incomplete,
+    /// The handler is not done. It has a waker.
+    Running,
     /// That was the last answer on this connection.
     Close,
 }
 
-impl<F: Fn(Request) -> Response> Conn<F> {
-    /// Answers the requests at the start of `input`, in order, into the empty `out`.
+/// Polls a handler once. Gives it back if it is not done, and else drops it.
+fn poll<Fut: Future>(
+    mut future: Pin<Box<Fut>>,
+    waker: &Waker,
+) -> Result<Fut::Output, Pin<Box<Fut>>> {
+    match future.as_mut().poll(&mut Context::from_waker(waker)) {
+        Poll::Ready(output) => Ok(output),
+        Poll::Pending => Err(future),
+    }
+}
+
+/// Runs code of the application. `None` if it panicked, which the panic hook has reported.
+fn caught<T>(run: impl FnOnce() -> T) -> Option<T> {
+    // Nothing of ours is changed inside. What handlers share between requests may be left half
+    // changed, as after a panic in a thread that others outlive.
+    catch_unwind(AssertUnwindSafe(run)).ok()
+}
+
+impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
+    /// Answers the requests at the start of the input, in order, into the empty `out`.
     /// Also returns how many bytes of input are done with.
-    fn answer(&mut self, input: &[u8], out: &mut Vec<u8>) -> (usize, Stop) {
+    fn answer(&mut self, io: &dyn IoContext, out: &mut Vec<u8>) -> (usize, Stop) {
+        let input = io.read_buf();
         let date = self.shared.date();
         let Config {
             max_head,
@@ -221,21 +290,26 @@ impl<F: Fn(Request) -> Response> Conn<F> {
         let mut room = [EMPTY_HEADER; MAX_HEADERS];
         let mut pos = 0;
         while out.len() < BATCH {
-            if let Some(mut partial) = self.partial.take() {
-                let (used, complete) = match partial.fill(&input[pos..], max_body) {
-                    Ok(progress) => progress,
-                    Err(status) => {
-                        refuse(out, status, &date, &partial.request.head);
-                        return (input.len(), Stop::Close);
+            if let Some(mut current) = self.current.take() {
+                if let Current::Partial(partial) = &mut *current {
+                    match partial.fill(&input[pos..], max_body) {
+                        Ok((used, true)) => pos += used,
+                        Ok((used, false)) => {
+                            self.current = Some(current);
+                            return (pos + used, Stop::Incomplete);
+                        }
+                        Err(status) => {
+                            refuse(out, status, &date, partial.after.is_head);
+                            return (pos, Stop::Close);
+                        }
                     }
-                };
-                pos += used;
-                if !complete {
-                    self.partial = Some(partial);
-                    return (pos, Stop::Incomplete);
                 }
-                if !self.respond(partial.request, partial.after, &date, out) {
-                    return (input.len(), Stop::Close);
+                let stop = match *current {
+                    Current::Partial(p) => self.start(p.request, p.after, io, &date, out),
+                    Current::Running(running) => self.resume(running, &date, out),
+                };
+                if let Some(stop) = stop {
+                    return (pos, stop);
                 }
                 continue;
             }
@@ -282,15 +356,15 @@ impl<F: Fn(Request) -> Response> Conn<F> {
             let (head, body) = match accepted {
                 Ok(accepted) => accepted,
                 Err(status) => {
-                    refuse(out, status, &date, buf);
-                    // Where the next request would start is unknown: drop everything.
-                    return (input.len(), Stop::Close);
+                    refuse(out, status, &date, is_head(buf));
+                    return (pos, Stop::Close);
                 }
             };
 
             pos += head.len;
             let (head_bytes, rest) = rest.split_at(head.len);
             let after = After {
+                is_head: head.method == "HEAD",
                 http10: head.http10,
                 keep_alive: head.keep_alive(),
             };
@@ -300,8 +374,8 @@ impl<F: Fn(Request) -> Response> Conn<F> {
             {
                 pos += length;
                 let request = Request::new(&head, head_bytes, body);
-                if !self.respond(request, after, &date, out) {
-                    return (input.len(), Stop::Close);
+                if let Some(stop) = self.start(request, after, io, &date, out) {
+                    return (pos, stop);
                 }
                 continue;
             }
@@ -309,36 +383,66 @@ impl<F: Fn(Request) -> Response> Conn<F> {
             if rest.is_empty() && head.expects_continue() {
                 out.extend_from_slice(CONTINUE);
             }
-            self.partial = Some(Box::new(Partial {
+            self.current = Some(Box::new(Current::Partial(Partial {
                 request: Request::new(&head, head_bytes, &[]),
                 after,
                 rest: body,
-            }));
+            })));
         }
         (pos, Stop::BatchFull)
     }
 
-    /// Answers one request. False if the connection ends after it.
-    fn respond(&self, request: Request, after: After, date: &DateText, out: &mut Vec<u8>) -> bool {
-        let is_head = request.method() == "HEAD";
-        // Nothing of ours is changed inside. What `respond` itself shares between requests may
-        // be left half changed, as after a panic in a thread that others outlive.
-        let result = catch_unwind(AssertUnwindSafe(|| (self.shared.respond)(request)));
-        // The panic hook has already reported it.
-        let keep_alive = result.is_ok() && after.keep_alive;
-        let response = match result {
-            // 1xx is not an answer: the client would go on waiting for one.
-            Ok(response) if !response.status.is_informational() => response,
-            _ => Response::error(StatusCode::INTERNAL_SERVER_ERROR),
-        };
-        let connection = match after.http10 {
-            _ if !keep_alive => Some("close"),
-            true => Some("keep-alive"), // not its default, so say it
-            false => None,
-        };
-        // A body in an answer to HEAD would be read as the start of the next answer.
-        write_response(out, &response, date, connection, !is_head);
-        keep_alive
+    /// Calls the handler for a request. `None` if that is answered and the next one can follow.
+    fn start(
+        &mut self,
+        request: Request,
+        after: After,
+        io: &dyn IoContext,
+        date: &DateText,
+        out: &mut Vec<u8>,
+    ) -> Option<Stop> {
+        // Most handlers never wait, so this saves them the waker.
+        // ponytail: one allocation per request, about 15 ns. A `Pin<Box<Option<Fut>>>` that the
+        // worker keeps and fills with `Pin::set` saves 9 of them, if that ever matters.
+        let first = caught(|| poll(Box::pin((self.shared.respond)(request)), Waker::noop()));
+        match first {
+            // Only the waker of the last poll counts: poll again with one that works.
+            Some(Err(future)) => {
+                let waker = io.waker();
+                let running = Running {
+                    future,
+                    waker,
+                    after,
+                };
+                self.resume(running, date, out)
+            }
+            done => finish(done.and_then(Result::ok), after, date, out),
+        }
+    }
+
+    /// Goes on with a handler that had to wait. Returns the same as `start`.
+    fn resume(
+        &mut self,
+        running: Running<Fut>,
+        date: &DateText,
+        out: &mut Vec<u8>,
+    ) -> Option<Stop> {
+        let Running {
+            future,
+            waker,
+            after,
+        } = running;
+        match caught(|| poll(future, &waker)) {
+            Some(Err(future)) => {
+                self.current = Some(Box::new(Current::Running(Running {
+                    future,
+                    waker,
+                    after,
+                })));
+                Some(Stop::Running)
+            }
+            done => finish(done.and_then(Result::ok), after, date, out),
+        }
     }
 
     /// Answers what is in the read buffer for as long as the socket takes the output.
@@ -351,13 +455,15 @@ impl<F: Fn(Request) -> Response> Conn<F> {
             if io.readiness().contains(Readiness::READ_CLOSED) {
                 self.scanned = 0; // no line will end any more: parse what is left as it is
             }
-            let (used, stop) = self.answer(io.read_buf(), &mut out);
+            let (used, stop) = self.answer(io, &mut out);
             io.consume(used);
             answered |= !out.is_empty();
             io.write(&out);
             out.clear();
             match stop {
                 Stop::BatchFull => continue,
+                // Also if the peer has finished sending: it may still read.
+                Stop::Running => {}
                 // The peer sends nothing more: the rest never becomes a request.
                 Stop::Incomplete if !io.readiness().contains(Readiness::READ_CLOSED) => {}
                 Stop::Incomplete | Stop::Close => {
@@ -367,15 +473,13 @@ impl<F: Fn(Request) -> Response> Conn<F> {
             }
             break;
         }
-        let waiting = if closing || !io.readiness().contains(Readiness::WRITABLE) {
-            Waiting::Reader
-        } else if self.partial.is_some() {
-            Waiting::Body
-        } else if !matches!(io.read_buf(), b"" | b"\r") {
+        let waiting = match self.current.as_deref() {
+            _ if closing || !io.readiness().contains(Readiness::WRITABLE) => Waiting::Reader,
+            Some(Current::Running(_)) => Waiting::Handler,
+            Some(Current::Partial(_)) => Waiting::Body,
             // Not for a lone CR: it may belong to an empty line, which is ignored.
-            Waiting::Head
-        } else {
-            Waiting::Request
+            None if matches!(io.read_buf(), b"" | b"\r") => Waiting::Request,
+            None => Waiting::Head,
         };
         // Bytes alone change nothing: a client that sends one now and then gets no extra time.
         if answered || waiting != self.waiting {
@@ -394,20 +498,41 @@ impl<F: Fn(Request) -> Response> Conn<F> {
             Waiting::Head => config.head_timeout,
             Waiting::Body => config.body_timeout,
             Waiting::Request | Waiting::Reader => config.idle_timeout,
+            Waiting::Handler => config.handler_timeout,
         });
     }
 }
 
-/// Answers a request that cannot be served, as the last answer on its connection. `head` is
-/// how it starts: looks at the bytes, because a head that was refused has no method.
-fn refuse(out: &mut Vec<u8>, status: StatusCode, date: &DateText, head: &[u8]) {
-    write_response(
-        out,
-        &Response::error(status),
-        date,
-        Some("close"),
-        !head.starts_with(b"HEAD "),
-    );
+/// Writes the answer of a handler, or a 500 if it panicked. Then the connection ends, as it does
+/// if the client wants that.
+fn finish(
+    response: Option<Response>,
+    after: After,
+    date: &DateText,
+    out: &mut Vec<u8>,
+) -> Option<Stop> {
+    let keep_alive = response.is_some() && after.keep_alive;
+    // 1xx is not an answer: the client would go on waiting for one.
+    let response = response.filter(|r| !r.status.is_informational());
+    let response = response.unwrap_or_else(|| Response::error(StatusCode::INTERNAL_SERVER_ERROR));
+    let connection = match after.http10 {
+        _ if !keep_alive => Some("close"),
+        true => Some("keep-alive"), // not its default, so say it
+        false => None,
+    };
+    // A body in an answer to HEAD would be read as the start of the next answer.
+    write_response(out, &response, date, connection, !after.is_head);
+    (!keep_alive).then_some(Stop::Close)
+}
+
+/// Answers a request that cannot be served, as the last answer on its connection.
+fn refuse(out: &mut Vec<u8>, status: StatusCode, date: &DateText, is_head: bool) {
+    write_response(out, &Response::error(status), date, Some("close"), !is_head);
+}
+
+/// For a request whose head may be incomplete or not valid.
+fn is_head(input: &[u8]) -> bool {
+    input.starts_with(b"HEAD ")
 }
 
 fn write_response(
@@ -432,7 +557,7 @@ fn write_response(
     }
 }
 
-impl<F: Fn(Request) -> Response> ConnectionHandler for Conn<F> {
+impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler for Conn<F, Fut> {
     fn on_open(&mut self, io: &mut dyn IoContext) {
         // Not the idle timeout: this client has not sent a single request yet.
         io.set_timeout(self.shared.config.head_timeout);
@@ -446,20 +571,25 @@ impl<F: Fn(Request) -> Response> ConnectionHandler for Conn<F> {
         self.run(io);
     }
 
+    fn on_wake(&mut self, io: &mut dyn IoContext) {
+        self.run(io);
+    }
+
     fn on_timeout(&mut self, io: &mut dyn IoContext) {
-        let head = match (self.waiting, &self.partial) {
-            (Waiting::Head, _) => io.read_buf(),
-            (Waiting::Body, Some(partial)) => &partial.request.head,
+        let (status, is_head) = match (self.waiting, self.current.as_deref()) {
+            (Waiting::Head, _) => (StatusCode::REQUEST_TIMEOUT, is_head(io.read_buf())),
+            (Waiting::Body, Some(Current::Partial(partial))) => {
+                (StatusCode::REQUEST_TIMEOUT, partial.after.is_head)
+            }
+            (Waiting::Handler, Some(Current::Running(running))) => {
+                (StatusCode::SERVICE_UNAVAILABLE, running.after.is_head)
+            }
             // There is no request to answer, or no way to send an answer.
             _ => return io.stop(),
         };
+        self.cancel();
         let mut out = Vec::new();
-        refuse(
-            &mut out,
-            StatusCode::REQUEST_TIMEOUT,
-            &self.shared.date(),
-            head,
-        );
+        refuse(&mut out, status, &self.shared.date(), is_head);
         io.write(&out);
         io.shutdown();
         self.wait_for(Waiting::Reader, io);
@@ -469,6 +599,13 @@ impl<F: Fn(Request) -> Response> ConnectionHandler for Conn<F> {
 /// Unit tests: a fake connection, so that every split and every full socket can be played.
 #[cfg(test)]
 mod tests {
+    use std::future::{Ready, pending, ready};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    use tokio::sync::oneshot;
+
     use super::*;
 
     const WRITABLE: Readiness = Readiness::WRITABLE;
@@ -483,6 +620,17 @@ mod tests {
         stopped: bool,
         /// What was given to `set_timeout` since a test last took it.
         timeout: Option<Duration>,
+        wakes: Arc<Wakes>,
+    }
+
+    /// Counts how often a waker was woken.
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     impl IoContext for FakeIo {
@@ -509,6 +657,10 @@ mod tests {
             self.timeout = Some(after);
         }
 
+        fn waker(&self) -> Waker {
+            self.wakes.clone().into()
+        }
+
         fn shutdown(&mut self) {
             self.closing = true;
         }
@@ -527,6 +679,7 @@ mod tests {
             closing: false,
             stopped: false,
             timeout: None,
+            wakes: Arc::default(),
         }
     }
 
@@ -536,9 +689,15 @@ mod tests {
     const HEAD: Duration = Duration::from_secs(1);
     const BODY: Duration = Duration::from_secs(2);
     const IDLE: Duration = Duration::from_secs(3);
+    const HANDLER: Duration = Duration::from_secs(4);
 
-    /// Answers with the method, target and body of the request.
     fn echo_target() -> Box<dyn ConnectionHandler> {
+        echo_target_after(0)
+    }
+
+    /// Answers with the method, target and body of the request, after `polls` polls that wake it
+    /// again at once.
+    fn echo_target_after(polls: usize) -> Box<dyn ConnectionHandler> {
         let config = Config {
             max_head: HEAD_SIZE,
             max_headers: HEADERS,
@@ -546,8 +705,12 @@ mod tests {
             head_timeout: HEAD,
             body_timeout: BODY,
             idle_timeout: IDLE,
+            handler_timeout: HANDLER,
         };
-        let http = Http1::with_config(config, |req| {
+        let http = Http1::with_config(config, move |req: Request| async move {
+            for _ in 0..polls {
+                tokio::task::yield_now().await;
+            }
             let body = str::from_utf8(req.body()).unwrap();
             Response::text(format!("{} {}{body}", req.method(), req.target()))
         });
@@ -556,14 +719,23 @@ mod tests {
 
     /// Feeds `pieces` one by one. Returns the output without dates, and whether it closed.
     fn serve_pieces<'a>(pieces: impl IntoIterator<Item = &'a [u8]>) -> (String, bool) {
+        serve_with(echo_target(), pieces)
+    }
+
+    fn serve_with<'a>(
+        mut handler: Box<dyn ConnectionHandler>,
+        pieces: impl IntoIterator<Item = &'a [u8]>,
+    ) -> (String, bool) {
         let mut io = fake_io(usize::MAX);
-        let mut handler = echo_target();
         for piece in pieces {
             if io.closing {
                 break; // a backend does not call `on_data` any more
             }
             io.input.extend_from_slice(piece);
             handler.on_data(&mut io);
+        }
+        while !io.closing && io.wakes.0.swap(0, Ordering::Relaxed) > 0 {
+            handler.on_wake(&mut io);
         }
         let output = String::from_utf8(io.output).unwrap();
         let lines = output.split_inclusive("\r\n");
@@ -624,7 +796,7 @@ mod tests {
             let keep = kept.clone();
             let http = Http1::new(move |request| {
                 keep.set(Some(request));
-                Response::text("")
+                ready(Response::text(""))
             });
             let mut handler = http.handler();
             let mut io = fake_io(usize::MAX);
@@ -661,6 +833,8 @@ mod tests {
                 for j in i..input.len() {
                     let pieces = [&input[..i], &input[i..j], &input[j..]];
                     assert_eq!(serve_pieces(pieces), whole, "split at {i} and {j}");
+                    let waits = serve_with(echo_target_after(4), pieces);
+                    assert_eq!(waits, whole, "split at {i} and {j}, handlers that wait");
                 }
             }
             assert_eq!(serve_pieces(input.chunks(1)), whole, "byte by byte");
@@ -767,9 +941,11 @@ mod tests {
         ] {
             let mut io = fake_io(usize::MAX);
             io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
-            let respond = move |_: Request| Response {
-                status,
-                ..Response::text("x")
+            let respond = move |_: Request| {
+                ready(Response {
+                    status,
+                    ..Response::text("x")
+                })
             };
             Http1::new(respond).handler().on_data(&mut io);
             let output = String::from_utf8(io.output).unwrap();
@@ -883,7 +1059,7 @@ mod tests {
             let mut io = fake_io(usize::MAX);
             let padding = "x".repeat(length - start.len() - 4);
             io.input = format!("{start}{padding}\r\n\r\n").into();
-            Http1::with_config(config, |_| Response::text(""))
+            Http1::with_config(config, |_| ready(Response::text("")))
                 .handler()
                 .on_data(&mut io);
             assert_eq!(&io.output[9..12], status.as_bytes());
@@ -902,8 +1078,9 @@ mod tests {
                 ..config
             },
         ] {
-            let result =
-                std::panic::catch_unwind(|| drop(Http1::with_config(bad, |_| Response::text(""))));
+            let result = std::panic::catch_unwind(|| {
+                drop(Http1::with_config(bad, |_| ready(Response::text(""))))
+            });
             assert!(result.is_err(), "{bad:?}");
         }
     }
@@ -948,7 +1125,7 @@ mod tests {
     #[test]
     fn a_full_socket_holds_back_the_remaining_requests() {
         let mut io = fake_io(0); // full after every write
-        let http = Http1::new(|_| Response::text("z".repeat(100_000)));
+        let http = Http1::new(|_| ready(Response::text("z".repeat(100_000))));
         let mut handler = http.handler();
         io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(3);
         io.readiness |= Readiness::READ_CLOSED;
@@ -962,7 +1139,7 @@ mod tests {
             io.readiness |= WRITABLE;
             handler.on_writable(&mut io);
         }
-        assert!(io.closing && io.input.is_empty());
+        assert!(io.closing);
         assert_eq!(
             http.0.out.take().capacity(),
             0,
@@ -1052,8 +1229,147 @@ mod tests {
         }
     }
 
+    /// The first `/wait` waits for the sender, and panics if that is dropped; other targets are
+    /// the answer, at once.
+    fn gated() -> (oneshot::Sender<Response>, Box<dyn ConnectionHandler>) {
+        let (gate, waits) = oneshot::channel();
+        let waits = Cell::new(Some(waits));
+        let config = Config {
+            idle_timeout: IDLE,
+            handler_timeout: HANDLER,
+            ..Config::default()
+        };
+        let http = Http1::with_config(config, move |req: Request| {
+            let waits = (req.target() == "/wait").then(|| waits.take().unwrap());
+            async move {
+                match waits {
+                    Some(answer) => answer.await.expect("a panic for the test"),
+                    None => Response::text(req.target().to_owned()),
+                }
+            }
+        });
+        (gate, http.handler())
+    }
+
+    fn get(target: &str) -> String {
+        format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n")
+    }
+
+    /// The bodies of the answers so far, which must all be 200.
+    fn bodies(io: &FakeIo) -> Vec<&str> {
+        let output = str::from_utf8(&io.output).unwrap();
+        let answers = output.split("HTTP/1.1 200 OK\r\n").skip(1);
+        answers
+            .map(|a| a.split_once("\r\n\r\n").unwrap().1)
+            .collect()
+    }
+
+    #[test]
+    fn requests_behind_a_waiting_handler_are_answered_after_it() {
+        let (gate, mut handler) = gated();
+        let mut io = fake_io(usize::MAX);
+        io.input = [get("/1"), get("/wait"), get("/2")].concat().into();
+        handler.on_data(&mut io);
+        assert_eq!(bodies(&io), ["/1"], "sent without waiting for the next one");
+        assert_eq!(io.timeout.take(), Some(HANDLER));
+        // The end of stream changes nothing: the client may still read.
+        io.input.extend_from_slice(get("/3").as_bytes());
+        io.readiness |= Readiness::READ_CLOSED;
+        handler.on_data(&mut io);
+        // Nor does a waker from before.
+        handler.on_wake(&mut io);
+        assert_eq!((bodies(&io).len(), io.closing), (1, false));
+        assert_eq!(
+            io.timeout, None,
+            "the time of the handler does not start again"
+        );
+
+        assert_eq!(io.wakes.0.load(Ordering::Relaxed), 0);
+        assert!(gate.send(Response::text("waited")).is_ok());
+        assert_eq!(io.wakes.0.load(Ordering::Relaxed), 1);
+        handler.on_wake(&mut io);
+        assert_eq!(bodies(&io), ["/1", "waited", "/2", "/3"]);
+        assert!(io.closing);
+    }
+
+    #[test]
+    fn a_waiting_handler_goes_on_when_the_socket_has_room() {
+        let (gate, mut handler) = gated();
+        let mut io = fake_io(0); // full after every write
+        io.input = [get("/1"), get("/wait")].concat().into();
+        handler.on_data(&mut io);
+        assert_eq!(io.timeout.take(), Some(IDLE), "it is the client's turn");
+        assert!(gate.send(Response::text("waited")).is_ok());
+        handler.on_wake(&mut io);
+        assert_eq!(bodies(&io), ["/1"]);
+        io.readiness |= WRITABLE;
+        handler.on_writable(&mut io);
+        assert_eq!(bodies(&io), ["/1", "waited"]);
+    }
+
+    #[test]
+    fn a_handler_that_takes_too_long_gets_503() {
+        for (method, end) in [("GET", "Service Unavailable"), ("HEAD", "\r\n\r\n")] {
+            let (gate, mut handler) = gated();
+            let mut io = fake_io(usize::MAX);
+            io.input = get("/wait").replace("GET", method).into();
+            handler.on_data(&mut io);
+            assert!(!gate.is_closed());
+            handler.on_timeout(&mut io);
+            let output = str::from_utf8(&io.output).unwrap();
+            assert!(output.starts_with("HTTP/1.1 503 "), "{output}");
+            assert!(output.ends_with(end), "{output}");
+            assert!(output.contains("\r\nConnection: close\r\n"), "{output}");
+            assert!(io.closing && gate.is_closed());
+        }
+    }
+
+    #[test]
+    fn a_handler_is_dropped_with_its_connection() {
+        let (gate, mut handler) = gated();
+        let mut io = fake_io(usize::MAX);
+        io.input = get("/wait").into();
+        handler.on_data(&mut io);
+        assert!(!gate.is_closed());
+        drop(handler);
+        assert!(gate.is_closed() && io.output.is_empty());
+    }
+
+    #[test]
+    fn a_panic_after_waiting_is_a_500_and_the_last_answer() {
+        let (gate, mut handler) = gated();
+        let mut io = fake_io(usize::MAX);
+        io.input = [get("/wait"), get("/2")].concat().into();
+        handler.on_data(&mut io);
+        drop(gate);
+        handler.on_wake(&mut io);
+        let output = str::from_utf8(&io.output).unwrap();
+        assert!(output.starts_with("HTTP/1.1 500 "), "{output}");
+        assert!(output.ends_with("Internal Server Error"), "{output}");
+        assert!(io.closing);
+    }
+
+    #[test]
+    fn a_panic_while_a_handler_is_dropped_goes_no_further() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("a panic for the test");
+            }
+        }
+        let http = Http1::new(|_| async {
+            let _bomb = Bomb;
+            pending().await
+        });
+        let mut handler = http.handler();
+        let mut io = fake_io(usize::MAX);
+        io.input = get("/").into();
+        handler.on_data(&mut io);
+        drop(handler);
+    }
+
     #[test]
     fn an_idle_connection_stays_small() {
-        assert!(size_of::<Conn<fn(Request) -> Response>>() <= 24);
+        assert!(size_of::<Conn<fn(Request) -> Ready<Response>, Ready<Response>>>() <= 24);
     }
 }

@@ -4,8 +4,8 @@ use crate::Handle;
 ///
 /// Known limit: the generation counter is shared by all slots and wraps after 2^32 inserts.
 /// A stale handle can match again only if it outlives a full wrap and lands on a reused slot
-/// with the same generation. The server must prevent this by dropping a connection's in-flight
-/// work when it closes or times out (not implemented yet).
+/// with the same generation. So a handle must not carry a result: what the backend of tokio does
+/// with one, waking a connection, is harmless for the wrong one too.
 pub struct GenSlab<T> {
     /// Each slot stores (generation of its occupant, value).
     slots: slab::Slab<(u32, T)>,

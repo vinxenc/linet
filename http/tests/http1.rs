@@ -3,15 +3,17 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
-use linet_http::{Config, Http1, Response};
+use linet_http::{Config, Http1, Request, Response};
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
+use tokio::sync::Notify;
 
 /// A server whose answer is the target and body of the request, or 1 MB for `/large`.
-/// `/panic` panics.
+/// `/panic` panics, `/wait` waits until `/go` is asked for, `/sleep` and `/blocking` use tokio.
 fn start() -> SocketAddr {
     start_with(Config::default())
 }
@@ -21,11 +23,25 @@ fn start_with(config: Config) -> SocketAddr {
     let addr = listeners[0].local_addr().unwrap();
     thread::spawn(move || {
         run(listeners, move |listener| async move {
-            let http = Http1::with_config(config, |req| match req.target() {
-                "/large" => Response::text("x".repeat(1_000_000)),
-                "/panic" => panic!("asked for by the test"),
-                target => {
-                    Response::text(format!("{target}{}", str::from_utf8(req.body()).unwrap()))
+            let go = Rc::new(Notify::new());
+            let http = Http1::with_config(config, move |req: Request| {
+                let go = go.clone();
+                async move {
+                    match req.target() {
+                        "/large" => return Response::text("x".repeat(1_000_000)),
+                        "/panic" => panic!("asked for by the test"),
+                        "/wait" => go.notified().await,
+                        "/go" => go.notify_one(),
+                        "/sleep" => tokio::time::sleep(Duration::from_millis(20)).await,
+                        "/blocking" => {
+                            // Wakes the connection from another thread.
+                            let result = tokio::task::spawn_blocking(|| "blocked");
+                            return Response::text(result.await.unwrap());
+                        }
+                        _ => {}
+                    }
+                    let body = str::from_utf8(req.body()).unwrap();
+                    Response::text(format!("{}{body}", req.target()))
                 }
             });
             serve(listener, Watermarks::default(), || http.handler()).await
@@ -110,6 +126,61 @@ fn a_panic_ends_only_its_own_connection() {
     let mut new = connect(addr);
     write!(new, "GET /3 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
     assert_eq!(read_response(&mut new).1, "/3");
+}
+
+#[test]
+fn handlers_can_use_tokio() {
+    let mut client = connect(start());
+    for (target, body) in [("/sleep", "/sleep"), ("/blocking", "blocked")] {
+        write!(client, "GET {target} HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert_eq!(read_response(&mut client).1, body);
+    }
+}
+
+/// Both clients are on the same worker. The first one sends far more behind its request than the
+/// backend buffers for one connection, so reading has to stop and go on.
+#[test]
+fn a_waiting_handler_holds_up_only_its_own_connection() {
+    let addr = start();
+    let mut waiting = connect(addr);
+    let requests: String = (0..5000)
+        .map(|i| format!("GET /{i} HTTP/1.1\r\nHost: a\r\n\r\n"))
+        .collect();
+    let mut sender = waiting.try_clone().unwrap();
+    let sender = thread::spawn(move || {
+        write!(sender, "GET /wait HTTP/1.1\r\nHost: a\r\n\r\n{requests}").unwrap();
+    });
+    let mut other = connect(addr);
+    for target in ["/1", "/2", "/go"] {
+        write!(other, "GET {target} HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert_eq!(read_response(&mut other).1, target);
+    }
+    assert_eq!(read_response(&mut waiting).1, "/wait");
+    for i in 0..5000 {
+        assert_eq!(read_response(&mut waiting).1, format!("/{i}"));
+    }
+    sender.join().unwrap();
+}
+
+#[test]
+fn a_client_that_finished_sending_still_gets_the_answer() {
+    let mut client = connect(start());
+    write!(client, "GET /sleep HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_response(&mut client).1, "/sleep");
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_handler_that_never_ends_gets_503() {
+    let mut client = connect(start_with(Config {
+        handler_timeout: Duration::from_millis(50),
+        ..Config::default()
+    }));
+    write!(client, "GET /wait HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
 }
 
 /// Slowloris: bytes keep coming, but the head never ends.
