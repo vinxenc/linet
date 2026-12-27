@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style). M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
+**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), owned `Request` with headers, async handlers (inline poll, then a task), `App` with `Req`/`Res`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -555,7 +555,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Add the `io` crate.
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
-- [ ] Add a router to the `http` crate.
+- [x] Add `Router` to the `http` crate.
 - [ ] Add the `framework` crate (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
@@ -632,8 +632,9 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 
 **Checklist**
 
+- [x] Route table (`Router` in `http`): `:param`, `*wildcard` at the end, one tree per method, `HEAD` falls back to `GET`, a `/` at the end makes no difference. Unlike in Express, case matters and the order of registration does not: fixed text wins over `:param`, and routes with a wildcard come last. See `docs/adr/0005-matchit.md`.
 - [ ] `App<S>` with a per-worker factory; `app.get/post/put/patch/delete/all(path, middleware..., handler)`; `:param` and `*` wildcards; routers mounted with `use_path`.
-- [ ] `Req`: method, path, `param`, `query`, `header`, `header_all`, `body`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `state()`, `locals`.
+- [ ] `Req`: method, path (also from an absolute-form target such as `GET http://a/b`, which the router does not match), `param`, `query`, `header`, `header_all`, `body`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `state()`, `locals`.
 - [ ] `Res`: `status()`, `header()`, `json()`, `send()`, `end()`, streaming `write()` with backpressure (`on_writable`) and cork; `Sent` token; `Drop` without sending answers 500.
 - [ ] Middleware chain with ownership passing and the synchronous fast path; global and per-route middleware; `app.on_error`.
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
