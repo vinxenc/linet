@@ -17,8 +17,8 @@ const ALL: &str = "";
 /// ```
 ///
 /// In a path, `:name` stands for one segment or a part of it, and `*name` at the end for all
-/// that is left, which is at least one byte. A `/` at the end makes no difference. Upper and
-/// lower case do, unlike in Express.
+/// that is left, which is at least one byte. A `/` at the end makes no difference, except that
+/// `*name` includes it. Upper and lower case are different, unlike in Express.
 ///
 /// Also unlike in Express, the order of registration does not matter: fixed text wins over
 /// `:name`, and a route with `*name` is used only if none without it matches (so `/:a/:b` wins

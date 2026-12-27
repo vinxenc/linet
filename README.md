@@ -632,7 +632,7 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 
 **Checklist**
 
-- [x] Route table (`Router` in `http`): `:param`, `*wildcard` at the end, one tree per method, `HEAD` falls back to `GET`, a `/` at the end makes no difference. Unlike in Express, case matters and the order of registration does not: fixed text wins over `:param`, and routes with a wildcard come last. See `docs/adr/0005-matchit.md`.
+- [x] Route table (`Router` in `http`): `:param`, `*wildcard` at the end, one tree per method, `HEAD` falls back to `GET`, a `/` at the end makes no difference, except that a wildcard includes it. Unlike in Express, case matters and the order of registration does not: fixed text wins over `:param`, and routes with a wildcard come last. See `docs/adr/0005-matchit.md`.
 - [ ] `App<S>` with a per-worker factory; `app.get/post/put/patch/delete/all(path, middleware..., handler)`; `:param` and `*` wildcards; routers mounted with `use_path`.
 - [ ] `Req`: method, path (also from an absolute-form target such as `GET http://a/b`, which the router does not match), `param`, `query`, `header`, `header_all`, `body`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `state()`, `locals`.
 - [ ] `Res`: `status()`, `header()`, `json()`, `send()`, `end()`, streaming `write()` with backpressure (`on_writable`) and cork; `Sent` token; `Drop` without sending answers 500.
