@@ -2,7 +2,7 @@
 
 Date: 2026-12-26. Status: accepted.
 
-**Decision.** `linet-http` re-exports `StatusCode` of the `http` crate, which hyper, axum and most of
+**Decision.** `linet-core` re-exports `StatusCode` of the `http` crate, which hyper, axum and most of
 the ecosystem use, instead of a type of our own. Other types follow when they are needed, if they
 fit: `HeaderMap` copies every header, for example, and the core must not.
 

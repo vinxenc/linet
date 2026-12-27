@@ -114,6 +114,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 name = "linet-core"
 version = "0.1.0"
 dependencies = [
+ "http",
  "slab",
 ]
 
@@ -122,7 +123,7 @@ name = "linet-h1"
 version = "0.1.0"
 dependencies = [
  "httparse",
- "linet-http",
+ "linet-core",
  "proptest",
 ]
 
@@ -130,7 +131,12 @@ dependencies = [
 name = "linet-http"
 version = "0.1.0"
 dependencies = [
- "http",
+ "httpdate",
+ "linet-core",
+ "linet-h1",
+ "linet-io",
+ "linet-rt-tokio",
+ "tokio",
 ]
 
 [[package]]
@@ -147,18 +153,6 @@ dependencies = [
  "socket2",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "linet-server"
-version = "0.1.0"
-dependencies = [
- "httpdate",
- "linet-h1",
- "linet-http",
- "linet-io",
- "linet-rt-tokio",
- "tokio",
 ]
 
 [[package]]

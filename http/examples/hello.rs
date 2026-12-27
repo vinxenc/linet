@@ -1,7 +1,7 @@
 //! Plaintext server with one worker per core:
 //!
 //! ```sh
-//! cargo run --release -p linet-server --example hello
+//! cargo run --release -p linet-http --example hello
 //! curl -i http://127.0.0.1:8080/
 //! ```
 //!
@@ -10,9 +10,9 @@
 use std::time::Duration;
 use std::{env, io, thread};
 
+use linet_http::{Config, Http1, Response};
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
-use linet_server::{Config, Http1, Response};
 
 fn main() -> io::Result<()> {
     let workers = thread::available_parallelism()?;

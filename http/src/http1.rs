@@ -7,10 +7,10 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
+use linet_core::StatusCode;
 use linet_h1::{
     Body, CONTINUE, Chunked, ChunkedError, EMPTY_HEADER, Error, Head, ResponseHead, parse_head,
 };
-use linet_http::StatusCode;
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
 /// The highest `Config::max_headers`: room for this many is on the stack.

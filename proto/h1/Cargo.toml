@@ -10,7 +10,7 @@ workspace = true
 [dependencies]
 # Why: docs/adr/0001-httparse.md
 httparse = "1"
-linet-http = { path = "../../http" }
+linet-core = { path = "../../core" }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
