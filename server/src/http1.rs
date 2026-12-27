@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::Write;
 use std::mem;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
@@ -90,6 +91,14 @@ impl Response {
             },
         }
     }
+
+    /// An error with the text of its status as the body.
+    fn error(status: StatusCode) -> Self {
+        Self {
+            status,
+            ..Self::text(status.canonical_reason().unwrap_or_default())
+        }
+    }
 }
 
 /// HTTP/1.1 for all connections of one worker.
@@ -98,6 +107,9 @@ impl Response {
 /// they share the function that answers, the current date and an output buffer.
 ///
 /// `respond` is called once the whole body is there. `CONNECT` is refused with 501.
+///
+/// If `respond` panics, the client gets a 500 and its connection is closed; all others go on.
+/// Not with `panic = "abort"` in the profile of the binary: then the process ends.
 // ponytail: `respond` is synchronous and returns the whole body; the `Service` trait of
 // milestone M3 replaces it.
 pub struct Http1<F>(Rc<Shared<F>>);
@@ -340,26 +352,27 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
 
     /// Answers one request. False if the connection ends after it.
     fn respond(&self, head: &Head, body: &[u8], date: &DateText, out: &mut Vec<u8>) -> bool {
-        let keep_alive = head.keep_alive();
+        let &Head { method, target, .. } = head;
+        let request = Request {
+            method,
+            target,
+            body,
+        };
+        // Nothing of ours is changed inside. What `respond` itself shares between requests may
+        // be left half changed, as after a panic in a thread that others outlive.
+        let result = catch_unwind(AssertUnwindSafe(|| (self.shared.respond)(&request)));
+        // The panic hook has already reported it.
+        let keep_alive = result.is_ok() && head.keep_alive();
+        let response = match result {
+            // 1xx is not an answer: the client would go on waiting for one.
+            Ok(response) if !response.status.is_informational() => response,
+            _ => Response::error(StatusCode::INTERNAL_SERVER_ERROR),
+        };
         let connection = match head.http10 {
             _ if !keep_alive => Some("close"),
             true => Some("keep-alive"), // not its default, so say it
             false => None,
         };
-        let &Head { method, target, .. } = head;
-        let mut response = (self.shared.respond)(&Request {
-            method,
-            target,
-            body,
-        });
-        if response.status.is_informational() {
-            // Not an answer: the client would go on waiting for one.
-            let status = StatusCode::INTERNAL_SERVER_ERROR;
-            response = Response {
-                status,
-                ..Response::text(status.canonical_reason().unwrap_or_default())
-            };
-        }
         // A body in an answer to HEAD would be read as the start of the next answer.
         write_response(out, &response, date, connection, method != "HEAD");
         keep_alive
@@ -425,13 +438,9 @@ impl<F: Fn(&Request) -> Response> Conn<F> {
 /// Answers a request that cannot be served, as the last answer on its connection. `head` is
 /// how it starts: looks at the bytes, because a head that was refused has no method.
 fn refuse(out: &mut Vec<u8>, status: StatusCode, date: &DateText, head: &[u8]) {
-    let response = Response {
-        status,
-        ..Response::text(status.canonical_reason().unwrap_or_default())
-    };
     write_response(
         out,
-        &response,
+        &Response::error(status),
         date,
         Some("close"),
         !head.starts_with(b"HEAD "),

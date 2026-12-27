@@ -11,6 +11,7 @@ use linet_rt_tokio::{bind, run, serve};
 use linet_server::{Config, Http1, Response};
 
 /// A server whose answer is the target and body of the request, or 1 MB for `/large`.
+/// `/panic` panics.
 fn start() -> SocketAddr {
     start_with(Config::default())
 }
@@ -22,6 +23,7 @@ fn start_with(config: Config) -> SocketAddr {
         run(listeners, move |listener| async move {
             let http = Http1::with_config(config, |req| match req.target {
                 "/large" => Response::text("x".repeat(1_000_000)),
+                "/panic" => panic!("asked for by the test"),
                 target => Response::text(format!("{target}{}", str::from_utf8(req.body).unwrap())),
             });
             serve(listener, Watermarks::default(), || http.handler()).await
@@ -82,6 +84,30 @@ fn a_refused_request_gets_its_answer_before_the_close() {
     let mut answer = String::new();
     client.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+}
+
+/// Both clients are on the same worker.
+#[test]
+fn a_panic_ends_only_its_own_connection() {
+    let addr = start();
+    let mut other = connect(addr);
+    write!(other, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut other).1, "/1");
+
+    let mut client = connect(addr);
+    let requests = ["/panic", "/never"].map(|t| format!("GET {t} HTTP/1.1\r\nHost: a\r\n\r\n"));
+    client.write_all(requests.concat().as_bytes()).unwrap();
+    let (head, body) = read_response(&mut client);
+    assert!(head.starts_with("HTTP/1.1 500 "), "{head}");
+    assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+    assert_eq!(body, "Internal Server Error");
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+
+    write!(other, "GET /2 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut other).1, "/2");
+    let mut new = connect(addr);
+    write!(new, "GET /3 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut new).1, "/3");
 }
 
 /// Slowloris: bytes keep coming, but the head never ends.
