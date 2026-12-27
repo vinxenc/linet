@@ -55,6 +55,39 @@ The last row also changed how linet is built (the `hello` example). Built in the
 turns, `httparse` costs about 6% with 1 CPU without pipelining, and nothing with it. Not filling the
 header array first (`parse_with_uninit_headers`) would win back 2 to 3%.
 
+The same servers on macOS itself, without Docker (2026-12-27): older versions of linet were built again,
+so that this table compares them under the same conditions. Not comparable with the tables from
+Docker. One worker each, at 97 to 100% of its CPU; a load client of our own (3 threads, 66
+connections), because `wrk` was not installed; on battery. Requests/s, median of 5 runs of 1s in turns:
+
+| Server | No pipelining | Pipelining 16 |
+| --- | --- | --- |
+| linet 1548523, our own parser | 193523 | 2599928 |
+| linet 4deed23, `httparse` | 194783 | 2508649 (-4%) |
+| linet 6a59509, with M2 and the router | 196210 | 2267086 (-10%) |
+| linet, `Request` owns its bytes | 196103 | 2102085 (-7%) |
+| uWebSockets v20.81.0 | 195005 | 1835291 |
+| hyper 1.13.1 | 192129 | 1581028 |
+| actix-web 4.24.2 | 182342 | 1162069 |
+| ntex 4.13.4 | 193681 | 1702739 |
+
+uWebSockets was measured right after the others, in turns with three of them, which came out within 1%
+of the table. It ran one app instead of one per CPU, because `uws.cpp` counts the CPUs with a function
+of Linux.
+
+Without pipelining the system calls of macOS take almost all of the time, so the servers hardly differ.
+
+CPU time of the server per request, before and after `Request` owns its bytes (2026-12-27, 6a59509
+and the change on top of it). Not comparable with the other tables: the VM had only 2 CPUs, one for the
+server and one for `wrk` with one thread, so `wrk` was the limit in the first two rows. Median and
+range of 5 runs of 2s in turns, 64 connections:
+
+| Request | Before | After |
+| --- | --- | --- |
+| `Host` only | 1790 ns (1764 – 1821) | 1806 ns (1781 – 1817), +1%, within the spread |
+| `Host` only, pipelining 16 | 251 ns (246 – 255) | 264 ns (260 – 265), +5% |
+| 13 headers | 1868 ns (1839 – 1930) | 1891 ns (1879 – 1903), +1%, within the spread |
+
 - Date 2026-12-24, linet 4deed23
 - Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
 - actix-web 4.24.2

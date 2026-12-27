@@ -941,6 +941,7 @@ dependencies = [
 name = "linet-core"
 version = "0.1.0"
 dependencies = [
+ "http 1.6.0",
  "slab",
 ]
 
@@ -957,6 +958,7 @@ dependencies = [
  "mio",
  "socket2",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2029,6 +2031,7 @@ dependencies = [
  "futures-sink",
  "libc",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 
