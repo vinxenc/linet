@@ -18,4 +18,4 @@ matchit = "0.9"
 
 [dev-dependencies]
 linet-rt-tokio = { path = "../rt-tokio" }
-tokio = { version = "1.55", features = ["rt"] }
+tokio = { version = "1.55", features = ["rt", "sync", "time"] }

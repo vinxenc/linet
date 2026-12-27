@@ -23,7 +23,7 @@ fn main() -> io::Result<()> {
     let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
     println!("listening on http://127.0.0.1:8080 with {workers} workers");
     run(listeners, move |listener| async move {
-        let http = Http1::with_config(config, |_| Response::text("Hello, World!"));
+        let http = Http1::with_config(config, async |_| Response::text("Hello, World!"));
         serve(listener, Watermarks::default(), || http.handler()).await
     })
 }
