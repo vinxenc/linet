@@ -1,6 +1,7 @@
 //! Integration tests: a backend written outside the crate implements `IoContext`, and a
 //! `ConnectionHandler` drives it through `dyn IoContext` only, the way `http` does.
 
+use std::task::Waker;
 use std::time::Duration;
 
 use linet_io::{ConnectionHandler, IoContext, Readiness, Watermarks, WriteBuf};
@@ -73,6 +74,10 @@ impl IoContext for FakeConn {
     }
 
     fn set_timeout(&mut self, _after: Duration) {}
+
+    fn waker(&self) -> Waker {
+        Waker::noop().clone()
+    }
 
     fn shutdown(&mut self) {
         self.closing = true;

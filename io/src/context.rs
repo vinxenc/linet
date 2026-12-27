@@ -1,3 +1,4 @@
+use std::task::Waker;
 use std::time::Duration;
 
 use crate::Readiness;
@@ -32,6 +33,12 @@ pub trait IoContext {
     /// While output is queued, the time starts again whenever the peer takes some of it: a slow
     /// reader is fine, one that stopped is not.
     fn set_timeout(&mut self, after: Duration);
+
+    /// A waker for this connection: waking it, on any thread, makes the backend call `on_wake`.
+    /// It may outlive the connection and then does nothing.
+    ///
+    /// Makes a new one each time, so ask for it only when there is something to wait for.
+    fn waker(&self) -> Waker;
 
     /// Graceful close: stop reading, send everything already written, then close.
     ///

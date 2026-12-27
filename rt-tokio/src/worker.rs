@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, ErrorKind};
 use std::mem;
-use std::task::{Context, Poll as TaskPoll};
+use std::sync::Arc;
+use std::task::{Context, Poll as TaskPoll, Wake, Waker};
 use std::time::Duration;
 
 use linet_core::{GenSlab, Handle};
@@ -11,6 +12,7 @@ use mio::event::Event;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::time::{DelayQueue, delay_queue};
 
 use crate::Conn;
@@ -45,6 +47,8 @@ struct Slot {
     lingering: bool,
     /// The handler's timeout is over: tell it in the next `drive`, unless that starts a new one.
     overdue: bool,
+    /// A waker of this connection was woken: tell the handler in the next `drive`.
+    woken: bool,
     /// The connection's entry in `Worker::timers`.
     timer: Option<delay_queue::Key>,
 }
@@ -52,6 +56,18 @@ struct Slot {
 /// Budget per connection, generation included; the handler's own data comes on top. The socket
 /// of `mio` is larger in debug builds.
 const _: () = assert!(size_of::<(u32, Slot)>() <= if cfg!(debug_assertions) { 136 } else { 128 });
+
+/// Wakes one connection, from any thread. The handle may be stale: then nothing happens.
+struct ConnWaker {
+    handle: Handle,
+    woken: UnboundedSender<Handle>,
+}
+
+impl Wake for ConnWaker {
+    fn wake(self: Arc<Self>) {
+        let _ = self.woken.send(self.handle); // fails if the worker is gone
+    }
+}
 
 struct Worker<F> {
     listener: TcpListener,
@@ -65,6 +81,10 @@ struct Worker<F> {
     queue: VecDeque<Handle>,
     /// At most one entry per connection, and one for `LISTENER`.
     timers: DelayQueue<Handle>,
+    /// Connections whose waker was woken. A channel, because that can happen on any thread.
+    woken: UnboundedReceiver<Handle>,
+    /// To be cloned for each waker.
+    waker: UnboundedSender<Handle>,
     rbuf: Box<[u8]>,
     wm: Watermarks,
     new_handler: F,
@@ -92,11 +112,11 @@ where
     let mut events = Events::with_capacity(EVENTS_CAP);
     let mut more = false;
     loop {
-        // Sleeps until there are events or a timer is due. Events first: bytes that are already
-        // here count before a timeout does.
+        // Sleeps until there are events, a timer is due or a waker was woken. Events first: bytes
+        // that are already here count before a timeout does.
         let has_events = poll_fn(|cx| match poll.poll_read_ready(cx) {
             TaskPoll::Ready(guard) => TaskPoll::Ready(guard.map(|_| true)),
-            TaskPoll::Pending if more || worker.run_timers(cx) => TaskPoll::Ready(Ok(false)),
+            TaskPoll::Pending if more || worker.collect(cx) => TaskPoll::Ready(Ok(false)),
             TaskPoll::Pending => TaskPoll::Pending,
         })
         .await?;
@@ -111,8 +131,8 @@ where
             more = worker.turn(poll.get_mut(), &mut events)?;
         }
         if more {
-            // Timers must also run if there is never a pause.
-            poll_fn(|cx| TaskPoll::Ready(worker.run_timers(cx))).await;
+            // Timers and wakers also count if there is never a pause.
+            poll_fn(|cx| TaskPoll::Ready(worker.collect(cx))).await;
             tokio::task::yield_now().await;
         }
     }
@@ -142,6 +162,7 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         let poll = Poll::new()?;
         poll.registry()
             .register(&mut listener, LISTENER, Interest::READABLE)?;
+        let (waker, woken) = mpsc::unbounded_channel();
         let worker = Self {
             listener,
             can_accept: false,
@@ -150,6 +171,8 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             conns: GenSlab::new(),
             queue: VecDeque::new(),
             timers: DelayQueue::new(),
+            woken,
+            waker,
             rbuf: vec![0; READ_BUF].into(),
             wm,
             new_handler,
@@ -185,12 +208,26 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             }
         }
         // A full batch may have left events behind, and they are not reported to tokio again.
-        Ok(count == EVENTS_CAP || self.can_accept || !self.queue.is_empty())
+        // A handler that wakes itself all the time must not keep other tasks from running.
+        Ok(count == EVENTS_CAP
+            || self.can_accept
+            || !self.queue.is_empty()
+            || !self.woken.is_empty())
     }
 
-    /// Handles up to `EVENTS_CAP` timers that are due. True if that may have left work for the
-    /// next turn; if not, `cx` is woken for the next timer.
-    fn run_timers(&mut self, cx: &mut Context) -> bool {
+    /// Queues the connections whose waker was woken, and up to `EVENTS_CAP` whose timer is due.
+    /// True if that may have left work for the next turn; if not, `cx` is woken for the next one.
+    fn collect(&mut self, cx: &mut Context) -> bool {
+        // Ends in any case: tokio lets a task receive only so much before it has to yield.
+        while let TaskPoll::Ready(Some(handle)) = self.woken.poll_recv(cx) {
+            if let Some(slot) = self.conns.get_mut(handle) {
+                slot.woken = true;
+                if !slot.queued {
+                    slot.queued = true;
+                    self.queue.push_back(handle);
+                }
+            }
+        }
         for _ in 0..EVENTS_CAP {
             let TaskPoll::Ready(Some(due)) = self.timers.poll_expired(cx) else {
                 return self.can_accept || !self.queue.is_empty();
@@ -248,18 +285,19 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
 
     fn open(&mut self, sock: TcpStream) {
         let _ = sock.set_nodelay(true); // only a latency hint
-        let mut conn = Conn::new(sock);
-        let mut handler = (self.new_handler)();
-        handler.on_open(&mut conn.io(self.wm, &[]));
         let handle = self.conns.insert(Slot {
-            conn,
-            handler,
+            conn: Conn::new(sock),
+            handler: (self.new_handler)(),
             watching_write: false,
             queued: false,
             lingering: false,
             overdue: false,
+            woken: false,
             timer: None,
         });
+        if let Some(Slot { conn, handler, .. }) = self.conns.get_mut(handle) {
+            handler.on_open(&mut conn.io(self.wm, &[], &|| waker(&self.waker, handle)));
+        }
         self.watch_conn(handle, true);
         self.drive(handle); // for what `on_open` did
     }
@@ -308,20 +346,25 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         };
         slot.queued = false;
         let Slot { conn, handler, .. } = slot;
+        let waker = || waker(&self.waker, handle);
 
         if conn.flush(self.wm) {
-            handler.on_writable(&mut conn.io(self.wm, &[]));
+            handler.on_writable(&mut conn.io(self.wm, &[], &waker));
+        }
+        // Before reading: that may be on hold until the handler takes some input.
+        if mem::take(&mut slot.woken) && conn.is_open() {
+            handler.on_wake(&mut conn.io(self.wm, &[], &waker));
         }
         let mut reads = 0;
         while reads < READS_CAP
             && let Some(new) = conn.read(&mut self.rbuf)
         {
-            handler.on_data(&mut conn.io(self.wm, new));
+            handler.on_data(&mut conn.io(self.wm, new, &waker));
             reads += 1;
         }
         let mut timeout = conn.restarted_timeout();
         if mem::take(&mut slot.overdue) && timeout.is_none() {
-            handler.on_timeout(&mut conn.io(self.wm, &[]));
+            handler.on_timeout(&mut conn.io(self.wm, &[], &waker));
             timeout = conn.restarted_timeout();
         }
         while reads < READS_CAP && conn.discard(&mut self.rbuf) {
@@ -362,6 +405,11 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             slot.handler.on_close();
         }
     }
+}
+
+fn waker(woken: &UnboundedSender<Handle>, handle: Handle) -> Waker {
+    let woken = woken.clone();
+    Arc::new(ConnWaker { handle, woken }).into()
 }
 
 /// What an event means for `Conn`, apart from `set_hung_up`. Errors count as writable, so that
@@ -638,7 +686,7 @@ mod tests {
                     .timers
                     .reset(slot.timer.as_ref().unwrap(), Duration::ZERO);
                 sleep(Duration::from_millis(5)).await; // timers count in ms
-                worker.run_timers(&mut Context::from_waker(Waker::noop()));
+                worker.collect(&mut Context::from_waker(Waker::noop()));
                 assert_eq!(timed.0.get(), 0, "it still has work");
                 // Even then the time to linger is over, or it could go on forever.
                 assert_eq!(worker.conns.get_mut(handle).is_none(), lingering);
@@ -893,5 +941,105 @@ mod tests {
         })
         .await;
         assert_eq!(fired, 2);
+    }
+
+    /// `wait` leaves a waker for the test, `bye` too and then closes, `spin` wakes itself again and
+    /// again. Counts the calls of `on_wake` and answers the first one.
+    #[derive(Clone, Default)]
+    struct Woken {
+        waker: Rc<Cell<Option<Waker>>>,
+        calls: Rc<Cell<usize>>,
+        spin: bool,
+    }
+
+    impl Woken {
+        /// Sends `message` and waits for the waker that it leaves.
+        async fn waker_after(&self, c: &mut Client, message: &[u8]) -> Waker {
+            c.write_all(message).await.unwrap();
+            loop {
+                if let Some(waker) = self.waker.take() {
+                    return waker;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    impl ConnectionHandler for Woken {
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            self.waker.set(Some(io.waker()));
+            self.spin = io.read_buf() == b"spin";
+            if self.spin {
+                io.waker().wake();
+            }
+            if io.read_buf() == b"bye" {
+                io.waker().wake();
+                io.shutdown();
+            }
+            io.consume(usize::MAX);
+        }
+
+        fn on_wake(&mut self, io: &mut dyn IoContext) {
+            self.calls.set(self.calls.get() + 1);
+            if self.spin {
+                io.waker().wake();
+            } else {
+                io.write(b"woken");
+            }
+        }
+
+        fn on_timeout(&mut self, io: &mut dyn IoContext) {
+            io.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waker_works_on_any_thread_and_does_nothing_once_it_is_stale() {
+        let woken = Woken::default();
+        with_server(&woken, async |addr| {
+            let mut c = Client::connect(addr).await.unwrap();
+            let old = woken.waker_after(&mut c, b"wait").await;
+            thread::spawn({
+                let old = old.clone();
+                move || old.wake()
+            });
+            let mut got = [0; 5];
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!((&got, woken.calls.get()), (b"woken", 1));
+
+            // Closed by the handler, with a wake on its way.
+            woken.waker_after(&mut c, b"bye").await;
+            assert_eq!(c.read(&mut got).await.unwrap(), 0);
+            drop(c);
+            sleep(Duration::from_millis(20)).await;
+            // The next connection takes the same slot.
+            let mut c = Client::connect(addr).await.unwrap();
+            let new = woken.waker_after(&mut c, b"wait").await;
+            old.wake();
+            sleep(Duration::from_millis(20)).await;
+            assert_eq!(woken.calls.get(), 1);
+            new.wake();
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(woken.calls.get(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_wakes_itself_does_not_stop_the_others() {
+        let woken = Woken::default();
+        with_server(&woken, async |addr| {
+            let mut spinning = Client::connect(addr).await.unwrap();
+            spinning.write_all(b"spin").await.unwrap();
+            while woken.calls.get() < 1000 {
+                tokio::task::yield_now().await;
+            }
+            woken.waker.take(); // of the first connection
+            let mut other = Client::connect(addr).await.unwrap();
+            woken.waker_after(&mut other, b"wait").await.wake();
+            let mut got = [0; 5];
+            other.read_exact(&mut got).await.unwrap();
+        })
+        .await;
     }
 }
