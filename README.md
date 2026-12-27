@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), owned `Request` with headers, async handlers (inline poll, then a task), `App` with `Req`/`Res`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
+**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, async handlers (inline poll, then a task), `App` with `Req`/`Res`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -38,7 +38,8 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 **Toward the framework**
 
 - [ ] Replace `handle()` with `trait Service { fn call(&self, req: Request) -> ResponseFuture; }` and a per-worker factory.
-- [ ] Owned `Request` (one copy of the request bytes + spans; `req.param/query/header` read lazily).
+- [x] Owned `Request`: one copy of the request bytes, and the places of the method, target and headers in it.
+- [ ] `req.param/query` read lazily from the `Request`.
 - [ ] Express layer on `Service`; keep the inline fast path (sync middleware `fn(&mut Req) -> Flow`, no async mutex / spawn / yield in the API layer).
 - [ ] Later core mechanisms Express will need: streaming response bodies (SSE, `res.write`), configurable body limit and large bodies, configurable header count.
 - [ ] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs).
