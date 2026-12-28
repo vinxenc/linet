@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
-use linet_http::{Config, Http1, Request, Response};
+use linet_http::{App, Config, Http1, HttpError, Request, Response};
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
 use tokio::sync::Notify;
@@ -246,4 +246,40 @@ fn large_pipelined_answers_all_arrive() {
     }
     assert_eq!(read_response(&mut client).1, "/last");
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+/// Unlike a panic. Both the middleware and the handler wait on the way.
+#[test]
+fn an_error_of_an_app_does_not_end_the_connection() {
+    let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    thread::spawn(move || {
+        run(listeners, |listener| async move {
+            let mut app = App::new();
+            app.use_(async |req, res, next| {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                next.run(req, res.header("X-Middleware", "yes")).await
+            });
+            app.get("/:n", async |req, res| {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let n = req.param("n").unwrap().parse::<u32>();
+                let n = n.map_err(|e| HttpError::new(400, e))?;
+                Ok(res.send((n + 1).to_string()))
+            });
+            let http = Http1::new(app.into_handler());
+            serve(listener, Watermarks::default(), || http.handler()).await
+        })
+    });
+    let mut client = connect(addr);
+    for (target, status, expected) in [
+        ("/x", "400", "invalid digit found in string"),
+        ("/1", "200", "2"),
+    ] {
+        write!(client, "GET {target} HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        let (head, body) = read_response(&mut client);
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(head.contains("\r\nx-middleware: yes\r\n"), "{head}");
+        assert!(!head.contains("Connection: close"), "{head}");
+        assert_eq!(body, expected);
+    }
 }

@@ -2,16 +2,20 @@
 //! router, and the API in the style of Express.
 //!
 //! [`Http1`] is the HTTP/1.1 connection loop. It sees only `IoContext`, so it runs on any
-//! backend. [`Router`] knows nothing of it: it only gets a method and a path. [`App`] puts the two
+//! backend. [`RouteTable`] knows nothing of it: it only gets a method and a path. [`App`] puts the two
 //! together.
 
 mod app;
+mod error;
 mod http1;
 mod message;
-mod router;
+mod middleware;
+mod route_table;
 
-pub use app::{App, Req, Res, Sent};
+pub use app::{App, Req, Res, Responding, Router, Sent};
+pub use error::HttpError;
 pub use http1::{Config, Http1};
 pub use linet_core::StatusCode;
 pub use message::{Request, Response};
-pub use router::{Params, Router};
+pub use middleware::{Flow, Locals, Next};
+pub use route_table::{Params, RouteTable};

@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, errors with `?` and `app.on_error`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
+**Next: M3** (framework API, Express style), in this order: ~~route table~~ (`linet_http::RouteTable`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, ~~errors with `?` and `app.on_error`~~ (`linet_http::HttpError`), ~~middleware~~ (`app.use_`), ~~routers~~ (`linet_http::Router`, `app.use_path`). What is left is in the checklist of M3 in section 3. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -41,7 +41,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [x] Owned `Request`: one copy of the request bytes, and the places of the method, target and headers in it.
 - [x] `req.param/query` read lazily from the `Request`. `param` searches the route again, so a request that does not ask for it pays nothing.
 - [x] `App`, `Req` and `Res` in `linet-http`, not in a crate of their own. `App::into_handler` gives `Http1` its function.
-- [ ] Middleware; keep the inline fast path (sync middleware `fn(&mut Req) -> Flow`, no async mutex / spawn / yield in the API layer).
+- [x] Middleware, with an inline fast path (`app.use_sync`): no async mutex / spawn / yield in the API layer.
 - [ ] Later core mechanisms Express will need: streaming response bodies (SSE, `res.write`), configurable body limit and large bodies, configurable header count.
 - [ ] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs).
 
@@ -52,6 +52,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [ ] Keep the box of a handler that is still waiting (`Http1::resume`), instead of a new one after every poll. Not measured on its own.
 - [ ] Move a timer only when it fires too early, not at every request (`Worker::drive`): `DelayQueue::reset` takes 51 ns, but the deadline still needs `Instant::now` (16 ns) and space in the `Slot`.
 - [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Not measured.
+- [ ] Errors and middleware made each request to an `App` about 18 ns (9%) slower, also if it uses neither (209 → 227 ns). The cause is not found: leaving out `locals`, the kept headers and the `Rc` for `on_error` did not bring it back. Used, a sync middleware adds about 4 ns, one that sets a header about 130 ns (about 70 of them for the header itself), and an async one about 43 ns.
 - [ ] `itoa` for `Content-Length` (`ResponseHead::write_to`): saves 4 ns. It is in `Cargo.lock` already.
 
 ---
@@ -566,7 +567,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Add the `io` crate.
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
-- [x] Add `Router` to the `http` crate.
+- [x] Add the route table to the `http` crate.
 - [ ] Add the `framework` crate, once there are feature flags to choose from: `App` is in `http` (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
@@ -611,20 +612,26 @@ let server = express(|w: &mut WorkerCtx| async move {      // runs once per work
     let mut app = App::with_state(Db::connect(&url, w.db_conns()).await?);
     app.use_(json(1 << 20));                                  // like express.json()
 
-    app.get("/posts/:id", |req: Req, res: Res| async move {
+    app.get("/posts/:id", async |req, res| {
         let id = parse_id(req.param("id"))?;                   // percent-decoded
-        match req.state().post(id).await? {
+        Ok(match req.state().post(id).await? {
             Some(p) => res.json(&json!({ "post": p })),
             None => res.status(404).json(&json!({ "error": "post not found" })),
-        }
+        })
     });
-    app.post("/posts/:id/like", auth, like_post);             // per-route middleware
-    app.use_path("/admin", admin_router());                   // mount by prefix
+    app.use_path("/admin", admin());                          // like app.use("/admin", router)
     Ok(app)
 });
 server.workers(n).listen(3000);
 
-async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
+fn admin() -> Router<Db> {                                    // like express.Router()
+    let mut admin = Router::new();
+    admin.use_(auth);                                         // for the routes below
+    admin.get("/stats", stats);
+    admin
+}
+
+async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpError> {
     let user = verify_jwt(req.header("authorization"))?;      // error -> 401 via on_error
     req.locals.insert(user);                                  // like req.user = ...
     next.run(req, res).await
@@ -636,22 +643,25 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 - Middleware passes ownership (`Req`, `Res`, `Next` by value), so users never deal with `&mut` borrows across `.await` or higher-ranked lifetimes.
 - `res.json()` and `res.send()` consume `res` and return a `Sent` token: sending twice does not compile, and neither does a handler that never sends, because it must return the token.
 - Errors use `?` in handlers and middleware, plus one `app.on_error(...)` that maps errors to responses (Express’s `(err, req, res, next)`).
+- Middleware for some routes goes on a `Router`, as in Express: `router.use_(auth)` is for the routes added after it. There is no `app.post(path, auth, handler)`: that needs a trait of our own for the handlers, and then Rust cannot infer the types of `async |req, res|`. The names are `use_`, because `use` is a keyword, and `use_path(prefix, router)`, because Rust has no overloading.
 - State is `App<S>`, built once per worker; `req.state()` returns `&S` without a lookup. Per-request data goes in `req.locals`, a type map allocated only when used.
-- Fast path: synchronous middleware `fn(&mut Req) -> Flow` (continue or respond) for JWT, CORS and size limits, with no boxed future. Handlers that finish on their first poll are answered inline, without a task.
+- Fast path: synchronous middleware `fn(&mut Req, Res) -> Result<Flow, HttpError>` (`Flow::Continue(res)` or `Flow::Respond(sent)`) for JWT, CORS and size limits, with no boxed future. It gets the `Res` to add headers. Handlers that finish on their first poll are answered inline, without a task.
 - Express defaults built in: `:id` path syntax (translated to matchit), non-strict trailing slash, percent-decoded params, `json()` with a 100 KB default limit.
 - `Req` is copied once from the shared read buffer, as in the Feed prototype. Typed helpers (`req.json::<T>()`, `req.param_as::<T>(name)`, `req.query_as::<T>()`) answer 400 on failure.
 
 **Checklist**
 
-- [x] Route table (`Router` in `http`): `:param`, `*wildcard` at the end, one tree per method, `HEAD` falls back to `GET`, a `/` at the end makes no difference, except that a wildcard includes it. Unlike in Express, case matters and the order of registration does not: fixed text wins over `:param`, and routes with a wildcard come last. See `docs/adr/0005-matchit.md`.
+- [x] Route table (`RouteTable` in `http`): `:param`, `*wildcard` at the end, one tree per method, `HEAD` falls back to `GET`, a `/` at the end makes no difference, except that a wildcard includes it. Unlike in Express, case matters and the order of registration does not: fixed text wins over `:param`, and routes with a wildcard come last. See `docs/adr/0005-matchit.md`.
 - [x] `App<S>`, created once per worker in the closure given to `run`; `app.get/post/put/patch/delete/all(path, handler)`, and `app.on(method, path, handler)` for other methods.
-- [ ] Routers mounted with `use_path`.
+- [x] `Router`, like `express.Router()`: its own routes and middleware, mounted with `app.use_path(prefix, router)`, also inside another router. Unlike in Express, its middleware does not run for a path under the prefix that has no route.
 - [x] `Req`: `method`, `path` (also from an absolute-form target such as `GET http://a/b`), `param`, `query`, `header`, `body`, `state()`.
-- [ ] `Req`: `header_all`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `locals`.
+- [ ] `Req`: `header_all`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`.
+- [x] `Req`: `locals`, one value of each type.
 - [x] `Res`: `status()`, `json()`, `send()`, `end()`. They return `Sent`, which holds the answer, and a handler must return it: so one that does not send fails to compile, and no `Drop` has to answer 500.
 - [x] `Res`: `header()`. Unlike in Express, a second header with the same name does not replace the first, except for `Content-Type`. A name or value that is not valid panics, so the answer is 500; so does a header that only the server sets (`Content-Length`, `Transfer-Encoding`, `Connection`, `Date`).
 - [ ] `Res`: streaming `write()` with backpressure (`on_writable`) and cork.
-- [ ] Middleware chain with ownership passing and the synchronous fast path; global and per-route middleware; `app.on_error`.
+- [x] Errors: handlers and middleware return `Sent` or `Result<Sent, HttpError>`. `?` makes a 500 of any error, `HttpError::new(status, source)` another status. `app.on_error(|error, res| ...)` makes the answer, which keeps the headers that middleware had set, except for `Content-Type`. It gets no `Req`, because the handler has used it up. Without it, a 4xx shows its text to the client, a 5xx goes to stderr.
+- [x] Middleware chain with ownership passing (`Next::run`) and the synchronous fast path; for every request (`use_`, `use_sync`), also without a route, and for the routes of a `Router` that are added after it. Unlike in Express, one of the app also runs for routes that were added before it.
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
 - [ ] 204 and 304 semantics (no body; `HEAD` done in M1); configurable 404 for unknown paths.

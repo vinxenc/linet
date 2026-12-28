@@ -1,0 +1,120 @@
+use std::any::Any;
+use std::future::ready;
+use std::pin::Pin;
+use std::rc::Rc;
+
+use crate::{HttpError, Req, Res, Sent};
+
+pub(crate) type Answer = Pin<Box<dyn Future<Output = Result<Sent, HttpError>>>>;
+/// A handler, with or without middleware in front of it.
+pub(crate) type Endpoint<S> = Rc<dyn Fn(Req<S>, Res) -> Answer>;
+/// A middleware: puts itself in front of an endpoint.
+pub(crate) type Layer<S> = Box<dyn Fn(Endpoint<S>) -> Endpoint<S>>;
+
+/// What comes after a middleware: the next one, or the handler.
+pub struct Next<S = ()>(Endpoint<S>);
+
+impl<S> Next<S> {
+    /// Goes on, and gives back the answer or the error of what comes after. Both can be looked at
+    /// or replaced; return an error to leave it to [`App::on_error`](crate::App::on_error).
+    ///
+    /// The answer to an error that this middleware makes itself, also in place of another one, has
+    /// only the headers that `res` had when it came here. So add a middleware whose headers
+    /// must be on every answer, as for CORS, before those that replace errors.
+    pub fn run(self, req: Req<S>, res: Res) -> impl Future<Output = Result<Sent, HttpError>> {
+        (self.0)(req, res)
+    }
+}
+
+/// How a middleware of [`App::use_sync`](crate::App::use_sync) ends.
+pub enum Flow {
+    /// Go on, with this `Res`: it may have new headers.
+    Continue(Res),
+    /// This is the answer.
+    Respond(Sent),
+}
+
+/// Puts `layers` in front of `endpoint`. The first one runs first.
+pub(crate) fn stack<S>(layers: &[Layer<S>], endpoint: Endpoint<S>) -> Endpoint<S> {
+    let layers = layers.iter().rev();
+    layers.fold(endpoint, |next, layer| layer(next))
+}
+
+pub(crate) fn endpoint<S, H, Fut>(handler: H) -> Endpoint<S>
+where
+    H: Fn(Req<S>, Res) -> Fut + 'static,
+    Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+{
+    Rc::new(move |req, res| attempt(res, |res| handler(req, res)))
+}
+
+pub(crate) fn layer<S, M, Fut>(middleware: M) -> Layer<S>
+where
+    S: 'static,
+    M: Fn(Req<S>, Res, Next<S>) -> Fut + 'static,
+    Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+{
+    let middleware = Rc::new(middleware);
+    Box::new(move |next| {
+        let middleware = middleware.clone();
+        Rc::new(move |req, res| attempt(res, |res| middleware(req, res, Next(next.clone()))))
+    })
+}
+
+pub(crate) fn sync_layer<S, M>(middleware: M) -> Layer<S>
+where
+    S: 'static,
+    M: Fn(&mut Req<S>, Res) -> Result<Flow, HttpError> + 'static,
+{
+    let middleware = Rc::new(middleware);
+    Box::new(move |next| {
+        let middleware = middleware.clone();
+        Rc::new(move |mut req, res| {
+            let headers = res.headers.clone();
+            match middleware(&mut req, res) {
+                // No future of its own: this is what makes it faster than `layer`.
+                Ok(Flow::Continue(res)) => next(req, res),
+                Ok(Flow::Respond(sent)) => Box::pin(ready(Ok(sent))),
+                Err(error) => Box::pin(ready(Err(error.keep(headers)))),
+            }
+        })
+    })
+}
+
+/// Runs a step that uses up `res`. If it fails, the error keeps the headers that `res` had, as
+/// those for CORS must also be in the answer to an error.
+fn attempt<Fut>(res: Res, step: impl FnOnce(Res) -> Fut) -> Answer
+where
+    Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+{
+    let headers = res.headers.clone(); // no allocation if there are none
+    let result = step(res);
+    // ponytail: `Http1` puts this box into one of its own, so a request takes two
+    // allocations. It could take a boxed future as it is, if that ever matters.
+    Box::pin(async { result.await.into().map_err(|error| error.keep(headers)) })
+}
+
+/// Values that a middleware leaves for what comes after it, one of each type.
+// Not `http::Extensions`: its values must be `Send + Sync + Clone`, so no `Rc` of the worker.
+#[derive(Default)]
+#[expect(
+    clippy::box_collection,
+    reason = "a Vec has the size of three pointers, and every request moves this"
+)]
+pub struct Locals(Option<Box<Vec<Box<dyn Any>>>>);
+
+impl Locals {
+    /// Replaces an earlier value of the same type.
+    pub fn insert<T: 'static>(&mut self, value: T) {
+        let values = self.0.get_or_insert_default();
+        values.retain(|old| !old.is::<T>());
+        values.push(Box::new(value));
+    }
+
+    pub fn get<T: 'static>(&self) -> Option<&T> {
+        self.0
+            .as_ref()?
+            .iter()
+            .find_map(|value| value.downcast_ref())
+    }
+}
