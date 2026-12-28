@@ -44,6 +44,14 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [ ] Later core mechanisms Express will need: streaming response bodies (SSE, `res.write`), configurable body limit and large bodies, configurable header count.
 - [ ] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs).
 
+**Optimizations to consider** (review of 2026-12-28; microbenchmarks on an Apple M2 without sockets, where one request takes about 170 ns). None is worth its code yet: measure with a real load first.
+
+- [ ] Benchmark a handler that waits. `hello` is done at the first poll, so nothing measures the path of `on_wake`. Do this before the next two.
+- [ ] One waker per connection instead of one per request that waits (`Http1::start`): saves up to 22 ns, but the connection has to keep it.
+- [ ] Keep the box of a handler that is still waiting (`Http1::resume`), instead of a new one after every poll. Not measured on its own.
+- [ ] Move a timer only when it fires too early, not at every request (`Worker::drive`): `DelayQueue::reset` takes 51 ns, but the deadline still needs `Instant::now` (16 ns) and space in the `Slot`.
+- [ ] `itoa` for `Content-Length` (`ResponseHead::write_to`): saves 4 ns. It is in `Cargo.lock` already.
+
 ---
 
 ## 2. At a glance
