@@ -8,6 +8,7 @@ use linet_core::StatusCode;
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 
+use crate::message::Headers;
 use crate::router::ALL;
 use crate::{Request, Response, Router};
 
@@ -112,7 +113,7 @@ impl<S: 'static> App<S> {
             match found.map(|(handler, _)| handler) {
                 Some(handler) => {
                     let app = app.clone();
-                    handler(Req { request, app }, Res(StatusCode::OK))
+                    handler(Req { request, app }, Res::new())
                 }
                 None => Box::pin(ready(Response::error(StatusCode::NOT_FOUND))),
             }
@@ -155,7 +156,12 @@ impl<S> Deref for Req<S> {
 /// The answer to a request, until it is sent. The status is 200 unless [`status`](Self::status)
 /// changes it.
 #[must_use]
-pub struct Res(StatusCode);
+pub struct Res {
+    // Not a whole `Response`: this is moved into the future of the handler, and one of that size
+    // made each request 20% slower.
+    status: StatusCode,
+    headers: Headers,
+}
 
 /// Proof that a handler has sent its answer. Only the methods of [`Res`] that send make one, and
 /// they use up the `Res`: a handler that sends nothing, or twice, does not compile.
@@ -163,16 +169,42 @@ pub struct Res(StatusCode);
 pub struct Sent(Response);
 
 impl Res {
+    fn new() -> Self {
+        Self {
+            status: StatusCode::OK,
+            headers: Headers::default(),
+        }
+    }
+
     /// # Panics
     /// If `code` is not between 100 and 999.
-    pub fn status(self, code: u16) -> Self {
-        Self(StatusCode::from_u16(code).expect("a status has three digits"))
+    pub fn status(mut self, code: u16) -> Self {
+        self.status = StatusCode::from_u16(code).expect("a status has three digits");
+        self
+    }
+
+    /// Adds a header. Unlike in Express, a second one with the same name does not replace the
+    /// first: both are sent, as `Set-Cookie` needs it. A `Content-Type` replaces the one that
+    /// [`send`](Self::send) or [`json`](Self::json) would set.
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// app.get("/old", async |_, res| res.status(301).header("Location", "/new").end());
+    /// ```
+    ///
+    /// # Panics
+    /// If the name or the value is not valid, or if only the server sets this header: see
+    /// [`Response::header`]. Check or encode a value that comes from a client.
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.add(name, value);
+        self
     }
 
     /// Sends plain text. Unlike in Express, not HTML: text from a client could then run scripts.
     pub fn send(self, text: impl Into<Cow<'static, str>>) -> Sent {
         Sent(Response {
-            status: self.0,
+            status: self.status,
+            headers: self.headers,
             ..Response::text(text)
         })
     }
@@ -184,9 +216,10 @@ impl Res {
     pub fn json(self, value: &impl Serialize) -> Sent {
         let body = serde_json::to_vec(value).expect("the value cannot be JSON");
         Sent(Response {
-            status: self.0,
+            status: self.status,
             content_type: "application/json; charset=utf-8",
             body: body.into(),
+            headers: self.headers,
         })
     }
 
@@ -207,8 +240,8 @@ mod tests {
 
     use super::*;
 
-    /// The status, content type and body that `app` answers with. No handler here waits.
-    fn answer(app: &impl Fn(Request) -> Answer, method: &str, target: &str) -> (u16, String) {
+    /// What `app` answers with. No handler here waits.
+    fn respond(app: &impl Fn(Request) -> Answer, method: &str, target: &str) -> Response {
         let bytes = format!("{method} {target} HTTP/1.1\r\nHost: a\r\nX-A: b\r\n\r\n");
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
@@ -217,6 +250,12 @@ mod tests {
         let Poll::Ready(response) = answer.as_mut().poll(&mut context) else {
             panic!("{method} {target} waits");
         };
+        response
+    }
+
+    /// The status, content type and body that `app` answers with.
+    fn answer(app: &impl Fn(Request) -> Answer, method: &str, target: &str) -> (u16, String) {
+        let response = respond(app, method, target);
         let body = str::from_utf8(&response.body).unwrap();
         let kind = response.content_type.split(';').next().unwrap();
         (response.status.as_u16(), format!("{kind}: {body}"))
@@ -312,5 +351,43 @@ mod tests {
             answer(&app, "GET", "/end"),
             (204, "text/plain: ".to_owned())
         );
+    }
+
+    #[test]
+    fn headers() {
+        let mut app = App::new();
+        app.get("/", async |_, res| {
+            let res = res.header("Set-Cookie", "a=1").header("Location", "/b");
+            res.status(302).header("set-cookie", "c=2").end()
+        });
+        app.get("/none", async |_, res| res.send(""));
+        app.get("/html", async |_, res| {
+            let res = res.header("Content-Type", "text/css");
+            res.header("content-type", "text/html").send("<p>")
+        });
+        app.get("/problem", async |_, res| {
+            let res = res.header("Content-Type", "application/problem+json");
+            res.json(&json!({}))
+        });
+        let app = app.into_handler();
+        for (target, status, expected) in [
+            (
+                "/",
+                302,
+                &["set-cookie: a=1", "location: /b", "set-cookie: c=2"][..],
+            ),
+            ("/none", 200, &[]),
+            // Replaced, not added.
+            ("/html", 200, &["content-type: text/html"]),
+            ("/problem", 200, &["content-type: application/problem+json"]),
+        ] {
+            let response = respond(&app, "GET", target);
+            let headers = response.headers.as_slice().iter();
+            let headers: Vec<_> = headers
+                .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+                .collect();
+            assert_eq!(headers, expected, "{target}");
+            assert_eq!(response.status, status, "{target}");
+        }
     }
 }

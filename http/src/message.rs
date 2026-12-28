@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::range::Range;
 
-use linet_core::StatusCode;
+use linet_core::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, DATE, TRANSFER_ENCODING};
+use linet_core::{HeaderName, HeaderValue, StatusCode};
 use linet_h1::Head;
 
 /// A complete request. It owns its bytes, so a handler can keep it for as long as it needs.
@@ -97,12 +98,14 @@ impl Request {
 }
 
 /// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
-/// when it is sent.
+/// when it is sent. Start from [`text`](Self::text) and change what is different.
 pub struct Response {
     /// The body is left out for 204 and 304. 1xx is no answer and becomes 500.
     pub status: StatusCode,
+    /// Sent unless a `Content-Type` is added with [`header`](Self::header).
     pub content_type: &'static str,
     pub body: Cow<'static, [u8]>,
+    pub(crate) headers: Headers,
 }
 
 impl Response {
@@ -115,7 +118,22 @@ impl Response {
                 Cow::Borrowed(text) => text.as_bytes().into(),
                 Cow::Owned(text) => text.into_bytes().into(),
             },
+            headers: Headers::default(),
         }
+    }
+
+    /// Adds a header. A second one with the same name does not replace the first: both are sent,
+    /// as `Set-Cookie` needs it. Only `Content-Type` is replaced, also the one of
+    /// [`content_type`](Self::content_type).
+    ///
+    /// # Panics
+    /// If `name` is not a valid name, or `value` has other characters than visible ASCII, spaces
+    /// and tabs. So a line break from a client cannot start a header of its own.
+    ///
+    /// Also for `Connection`, `Content-Length`, `Date` and `Transfer-Encoding`, which only the
+    /// server sets: a wrong one would let the client take a part of a body for the next answer.
+    pub fn header(&mut self, name: &str, value: &str) {
+        self.headers.add(name, value);
     }
 
     /// An error with the text of its status as the body.
@@ -124,6 +142,38 @@ impl Response {
             status,
             ..Self::text(status.canonical_reason().unwrap_or_default())
         }
+    }
+}
+
+/// The headers that a handler has added. Every one went through the checks of `add`.
+///
+/// Only a pointer, because answers are moved through several futures: with a `Vec` in its place,
+/// each request to an `App` took 12 ns (5%) longer, also without any header.
+#[derive(Default)]
+#[expect(
+    clippy::box_collection,
+    reason = "a Vec has the size of three pointers"
+)]
+pub(crate) struct Headers(Option<Box<Vec<(HeaderName, HeaderValue)>>>);
+
+impl Headers {
+    /// See [`Response::header`].
+    pub(crate) fn add(&mut self, name: &str, value: &str) {
+        let name = HeaderName::from_bytes(name.as_bytes()).expect("the header name is not valid");
+        let value = HeaderValue::from_str(value).expect("the header value is not valid");
+        assert!(
+            ![CONNECTION, CONTENT_LENGTH, DATE, TRANSFER_ENCODING].contains(&name),
+            "only the server sets {name}"
+        );
+        let headers = self.0.get_or_insert_default();
+        if name == CONTENT_TYPE {
+            headers.retain(|(name, _)| name != CONTENT_TYPE);
+        }
+        headers.push((name, value));
+    }
+
+    pub(crate) fn as_slice(&self) -> &[(HeaderName, HeaderValue)] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
     }
 }
 
@@ -197,6 +247,29 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(request.query(name).as_deref(), value, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn headers_that_would_break_the_answer_are_refused() {
+        for (name, value) in [
+            ("X-A", "b\r\nX-C: d"),
+            ("X-A", "b\nX-C: d"),
+            ("X-A", "\0"),
+            ("X-A", "é"),
+            ("X-A: b\r\nX-C", "d"),
+            ("X A", "b"),
+            ("", "b"),
+            ("Connection", "close"),
+            ("content-length", "1"),
+            ("DATE", "now"),
+            ("Transfer-Encoding", "chunked"),
+        ] {
+            let add = || Response::text("").header(name, value);
+            assert!(
+                std::panic::catch_unwind(add).is_err(),
+                "{name:?}: {value:?}"
+            );
         }
     }
 }

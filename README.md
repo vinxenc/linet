@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), `res.header()`, errors with `?` and `app.on_error`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
+**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, errors with `?` and `app.on_error`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -649,7 +649,8 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 - [x] `Req`: `method`, `path` (also from an absolute-form target such as `GET http://a/b`), `param`, `query`, `header`, `body`, `state()`.
 - [ ] `Req`: `header_all`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `locals`.
 - [x] `Res`: `status()`, `json()`, `send()`, `end()`. They return `Sent`, which holds the answer, and a handler must return it: so one that does not send fails to compile, and no `Drop` has to answer 500.
-- [ ] `Res`: `header()`, streaming `write()` with backpressure (`on_writable`) and cork.
+- [x] `Res`: `header()`. Unlike in Express, a second header with the same name does not replace the first, except for `Content-Type`. A name or value that is not valid panics, so the answer is 500; so does a header that only the server sets (`Content-Length`, `Transfer-Encoding`, `Connection`, `Date`).
+- [ ] `Res`: streaming `write()` with backpressure (`on_writable`) and cork.
 - [ ] Middleware chain with ownership passing and the synchronous fast path; global and per-route middleware; `app.on_error`.
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
