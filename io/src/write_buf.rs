@@ -26,6 +26,8 @@ impl Default for Watermarks {
 #[derive(Debug, Default)]
 pub struct WriteBuf {
     buf: Vec<u8>,
+    /// Bytes at the start of `buf` that the socket already took. A `u32` costs no space here.
+    sent: u32,
     paused: bool,
 }
 
@@ -33,14 +35,14 @@ impl WriteBuf {
     /// Queues bytes after the ones already waiting; pauses reading above `wm.high`.
     pub fn push(&mut self, bytes: &[u8], wm: Watermarks) {
         self.buf.extend_from_slice(bytes);
-        if self.buf.len() > wm.high {
+        if self.pending().len() > wm.high {
             self.paused = true;
         }
     }
 
     /// The bytes still waiting to be written, oldest first.
     pub fn pending(&self) -> &[u8] {
-        &self.buf
+        &self.buf[self.sent as usize..]
     }
 
     /// True if nothing is waiting.
@@ -61,11 +63,17 @@ impl WriteBuf {
     ///
     /// `n` larger than what is queued empties the buffer instead of panicking.
     pub fn consume(&mut self, n: usize, wm: Watermarks) {
-        let n = n.min(self.buf.len());
-        // ponytail: drain shifts the remaining bytes (at most ~64 KiB per partial write);
-        // switch to a read offset if profiling shows the copy.
-        self.buf.drain(..n);
-        if self.buf.len() <= wm.low.min(wm.high) {
+        let sent = self.sent as usize + n.min(self.pending().len());
+        // One answer can be many MiB, so do not move the rest after every write. Once half is
+        // sent, the rest is not longer than that: in total, no more is moved than is sent.
+        self.sent = match u32::try_from(sent) {
+            Ok(sent_u32) if sent < self.buf.len() / 2 => sent_u32,
+            _ => {
+                self.buf.drain(..sent);
+                0
+            }
+        };
+        if self.pending().len() <= wm.low.min(wm.high) {
             self.paused = false;
         }
         if self.buf.is_empty() {
@@ -128,9 +136,38 @@ mod tests {
     #[test]
     fn consume_more_than_queued_does_not_panic() {
         let mut w = WriteBuf::default();
-        w.push(b"abc", WM);
-        w.consume(10, WM);
+        w.push(b"abcdef", WM);
+        w.consume(1, WM);
+        w.consume(usize::MAX, WM);
         assert!(w.is_empty());
+        assert_eq!(w.buf.capacity(), 0);
+    }
+
+    #[test]
+    fn the_rest_moves_only_once_half_is_sent() {
+        let mut w = WriteBuf::default();
+        w.push(b"0123456789", WM);
+        w.consume(4, WM);
+        assert_eq!(
+            (w.pending(), w.buf.len()),
+            (&b"456789"[..], 10),
+            "not moved"
+        );
+        w.push(b"ab", WM); // goes behind the rest
+        assert_eq!(w.pending(), b"456789ab");
+        w.consume(2, WM); // 6 of 12
+        assert_eq!((w.pending(), w.buf.len()), (&b"6789ab"[..], 6), "moved");
+    }
+
+    #[test]
+    fn sent_bytes_do_not_count_as_queued() {
+        let mut w = WriteBuf::default();
+        w.push(&[0; 60], WM);
+        w.consume(20, WM);
+        w.push(&[0; 24], WM); // 64 left, 84 in the buffer
+        assert!(!w.read_paused());
+        w.push(&[0; 1], WM);
+        assert!(w.read_paused());
     }
 
     #[test]
