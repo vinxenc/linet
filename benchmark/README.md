@@ -32,14 +32,19 @@ ntex (tokio backend) and uWebSockets, with and without HTTP pipelining.
 - A laptop VM: macOS may move the CPUs between fast and slow cores. Compare servers within one
   table, not with numbers from other machines.
 
-### Results: 2026-12-24
+### Results: 2026-12-28 with 1 CPU, 2026-12-24 with 2 CPUs
+
+Docker had only 4 CPUs on 2026-12-28, too few for a server with 2 and `wrk`. So the tables with 2 CPUs are
+older: linet had no bodies, timeouts or async handlers yet.
 
 What the tables show:
 
-- **Without pipelining** linet is first: with 1 CPU 5% ahead of uWebSockets and 24% ahead of hyper.
-  With 2 CPUs it is 3% ahead of uWebSockets, which is within the spread of the runs.
-- **With pipelining** linet is first too, but `wrk` was at its maximum with 1 CPU, and linet used
-  only 173% of its 200% with 2 CPUs: its numbers are lower bounds.
+- **1 CPU, without pipelining:** linet is first, 21% ahead of hyper. It is 3% ahead of uWebSockets, which is
+  within the spread of the runs.
+- **1 CPU, with pipelining:** linet is first, 30% ahead of uWebSockets and 88% ahead of hyper. `wrk` was
+  close to its maximum.
+- **2 CPUs:** linet is first in both, but only 3% ahead of uWebSockets without pipelining. With pipelining it
+  used only 173% of its 200%, so its number is a lower bound.
 - With 2 CPUs every server had runs far slower than its others. The cause is not known.
 
 linet over time, requests/s. Between the runs the other servers moved by less than 3% with 1 CPU,
@@ -50,11 +55,28 @@ and by up to 7% with 2 CPUs:
 | First version of M1 | 595372 | 6406686 | 971764 | 7660251 |
 | No second read per request, input not copied | 772052 (+30%) | 6491208 (+1%) | 1084479 (+12%) | 7773093 (+1%) |
 | `httparse` instead of our own parser | 705771 (-9%) | 6542409 (+1%) | 1088279 (0%) | 7704354 (-1%) |
+| Bodies, timeouts, async handlers, owned `Request`, `App` (8c93d31) | 593645 (-16%) | 3365058 (-49%) | – | – |
+| Four optimizations (fd21c11) | 691323 (+16%) | 5220171 (+55%) | – | – |
 
-The last row also changed how linet is built (the `hello` example). Built in the same way and run in
+The row of `httparse` also changed how linet is built (the `hello` example). Built in the same way and run in
 turns, `httparse` costs about 6% with 1 CPU without pipelining, and nothing with it. Not filling the
 header array first (`parse_with_uninit_headers`) would win back 2 to 3%; linet does that since
-2026-12-28, not measured here yet.
+2026-12-28.
+
+The four optimizations one by one (2026-12-28). CPU time of the server per request, median and range of 5
+runs of 1s in turns, 1 CPU, 64 connections, `wrk` with 2 threads on the other 3 CPUs:
+
+| linet | No pipelining | Pipelining 16 |
+| --- | --- | --- |
+| c128bc9, 2026-12-24, without bodies and timeouts | 1374 ns (1364 – 1404) | 154 ns (152 – 161) |
+| 14ddfd6, before the optimizations | 1668 ns (1660 – 1729) | 298 ns (294 – 307) |
+| 1. Look up the bytes of `Host` in a table | 1576 ns (1566 – 1590) | 224 ns (222 – 224) |
+| 2. Let a timer fire early instead of moving it | 1531 ns (1505 – 1543) | 263 ns (260 – 264) |
+| 3. `Content-Length` without `write!` | 1456 ns (1448 – 1471) | 201 ns (199 – 205) |
+| 4. One allocation for the head and the places of its headers | 1450 ns (1447 – 1469) | 193 ns (191 – 197) |
+
+Row 2 is slower with pipelining only because of `write!`, which row 3 removes: in some builds it takes 37 ns
+more, whatever the change was. The same made the first optimization look better than it is.
 
 The same servers on macOS itself, without Docker (2026-12-27): older versions of linet were built again,
 so that this table compares them under the same conditions. Not comparable with the tables from
@@ -89,34 +111,34 @@ range of 5 runs of 2s in turns, 64 connections:
 | `Host` only, pipelining 16 | 251 ns (246 – 255) | 264 ns (260 – 265), +5% |
 | 13 headers | 1868 ns (1839 – 1930) | 1891 ns (1879 – 1903), +1%, within the spread |
 
-- Date 2026-12-24, linet 4deed23
+- 1 CPU: date 2026-12-28, linet fd21c11, Docker host with 4 CPUs and 8004 MiB
+- 2 CPUs: date 2026-12-24, linet 4deed23, Docker host with 8 CPUs and 5992 MiB
 - Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
 - actix-web 4.24.2
 - hyper 1.13.1
 - ntex 4.13.4
 - uWebSockets v20.81.0
-- Docker host: 8 CPUs, 5992 MiB in total
 - 64 connections, median of 5 runs of 2s after 1s of warm-up, order rotated
 
 #### 1 CPU, 2 GiB RAM, pipelining 1 (wrk: 2 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 705771 | 699828 – 728954 | 84 / 339 | 99% | 181% | 2 MiB | 0 |
-| hyper | 571449 | 566409 – 578846 | 107 / 517 | 99% | 161% | 3 MiB | 0 |
-| actix | 459431 | 456474 – 461895 | 134 / 1090 | 99% | 138% | 4 MiB | 0 |
-| ntex | 475810 | 455805 – 483457 | 128 / 216 | 100% | 126% | 6 MiB | 0 |
-| uws | 673287 | 659682 – 676367 | 78 / 171 | 100% | 175% | 3 MiB | 0 |
+| linet | 691323 | 658328 – 697278 | 89 / 115 | 99% | 180% | 2 MiB | 0 |
+| hyper | 572471 | 571018 – 574312 | 107 / 138 | 100% | 163% | 3 MiB | 0 |
+| actix | 464418 | 460612 – 469939 | 133 / 181 | 100% | 140% | 4 MiB | 0 |
+| ntex | 471426 | 466517 – 475195 | 128 / 447 | 100% | 129% | 6 MiB | 0 |
+| uws | 668641 | 658880 – 672653 | 78 / 172 | 100% | 175% | 3 MiB | 0 |
 
 #### 1 CPU, 2 GiB RAM, pipelining 16 (wrk: 2 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 6542409 | 6310691 – 6602758 | – | 99% | 199% | 2 MiB | 0 |
-| hyper | 2801294 | 2439100 – 2819761 | – | 99% | 122% | 3 MiB | 0 |
-| actix | 1844175 | 1817328 – 1866599 | – | 99% | 81% | 5 MiB | 0 |
-| ntex | 2435724 | 2360147 – 2484953 | – | 100% | 86% | 6 MiB | 0 |
-| uws | 4068209 | 3998426 – 4125729 | – | 99% | 173% | 3 MiB | 0 |
+| linet | 5220171 | 5133400 – 5249276 | – | 99% | 188% | 2 MiB | 0 |
+| hyper | 2770232 | 2744052 – 2782215 | – | 100% | 124% | 3 MiB | 0 |
+| actix | 1860027 | 1798065 – 1911851 | – | 100% | 82% | 5 MiB | 0 |
+| ntex | 2485621 | 2470983 – 2487095 | – | 100% | 85% | 6 MiB | 0 |
+| uws | 4030421 | 4019287 – 4058189 | – | 100% | 175% | 3 MiB | 0 |
 
 #### 2 CPUs, 4 GiB RAM, pipelining 1 (wrk: 4 threads)
 
