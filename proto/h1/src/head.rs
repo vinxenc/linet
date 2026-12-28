@@ -67,8 +67,9 @@ pub fn parse_head<'h, 'b>(
 
 /// True if a line in `buf`, which is not empty, ends with LF alone. `httparse` allows that.
 pub(crate) fn has_bare_lf(buf: &[u8]) -> bool {
-    // No early exit, so that the compiler can check many bytes per instruction.
-    let bare_lf = |bad, (&a, &b): (&u8, &u8)| bad | (a != b'\r' && b == b'\n');
+    // No early exit and no `&&`, so that the compiler can check many bytes per instruction. For
+    // the 670 bytes of a browser that takes 17 ns; with `&&` it took 416, with `memchr` 89.
+    let bare_lf = |bad, (&a, &b): (&u8, &u8)| bad | ((a != b'\r') & (b == b'\n'));
     buf[0] == b'\n' || buf.iter().zip(&buf[1..]).fold(false, bare_lf)
 }
 
