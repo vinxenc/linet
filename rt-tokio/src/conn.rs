@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use linet_io::{IoContext, MAX_INPUT, Readiness, Watermarks, WriteBuf};
 
+/// The longest timeout, in ms: 24 days. The event loop compares times in 32 bits that start at 0
+/// again, so one half of them has to be the past.
+pub(crate) const MAX_TIMEOUT: u32 = i32::MAX as u32;
+
 /// What `Conn` needs from a socket.
 pub trait Socket: Read + Write {
     /// Tells the peer that no more bytes will come, after those already written.
@@ -297,8 +301,7 @@ impl<S: Socket> IoContext for ConnIo<'_, S> {
     }
 
     fn set_timeout(&mut self, after: Duration) {
-        // At most 49 days, which is also far below what the timers can take.
-        self.conn.timeout = u32::try_from(after.as_millis()).map_or(u32::MAX, |ms| ms.max(1));
+        self.conn.timeout = after.as_millis().clamp(1, MAX_TIMEOUT.into()) as u32;
         self.conn.restart_timeout = true;
     }
 

@@ -50,7 +50,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [ ] Benchmark a handler that waits. `hello` is done at the first poll, so nothing measures the path of `on_wake`. Do this before the next two.
 - [ ] One waker per connection instead of one per request that waits (`Http1::start`): saves up to 22 ns, but the connection has to keep it.
 - [ ] Keep the box of a handler that is still waiting (`Http1::resume`), instead of a new one after every poll. Not measured on its own.
-- [ ] Move a timer only when it fires too early, not at every request (`Worker::drive`): `DelayQueue::reset` takes 51 ns, but the deadline still needs `Instant::now` (16 ns) and space in the `Slot`.
+- [x] Move a timer only when it fires too early, not at every request (`Timer` in the worker): saved 94 ns without pipelining. The deadline fits into the entry of the timer, so a connection needs no more space.
 - [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Not measured.
 - [ ] Errors and middleware made each request to an `App` about 18 ns (9%) slower, also if it uses neither (209 → 227 ns). The cause is not found: leaving out `locals`, the kept headers and the `Rc` for `on_error` did not bring it back. Used, a sync middleware adds about 4 ns, one that sets a header about 130 ns (about 70 of them for the header itself), and an async one about 43 ns.
 - [ ] `itoa` for `Content-Length` (`ResponseHead::write_to`): saves 4 ns. It is in `Cargo.lock` already.
