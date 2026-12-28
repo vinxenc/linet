@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::io::Write;
-use std::mem;
+use std::mem::{self, MaybeUninit};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -9,9 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
 use linet_core::StatusCode;
-use linet_h1::{
-    Body, CONTINUE, Chunked, ChunkedError, EMPTY_HEADER, Error, ResponseHead, parse_head,
-};
+use linet_h1::{Body, CONTINUE, Chunked, ChunkedError, Error, ResponseHead, parse_head};
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
 use crate::{Request, Response};
@@ -287,7 +285,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             max_body,
             ..
         } = self.shared.config;
-        let mut room = [EMPTY_HEADER; MAX_HEADERS];
+        let mut room = [const { MaybeUninit::uninit() }; MAX_HEADERS];
         let mut pos = 0;
         while out.len() < BATCH {
             if let Some(mut current) = self.current.take() {

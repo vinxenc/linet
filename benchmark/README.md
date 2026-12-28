@@ -53,7 +53,8 @@ and by up to 7% with 2 CPUs:
 
 The last row also changed how linet is built (the `hello` example). Built in the same way and run in
 turns, `httparse` costs about 6% with 1 CPU without pipelining, and nothing with it. Not filling the
-header array first (`parse_with_uninit_headers`) would win back 2 to 3%.
+header array first (`parse_with_uninit_headers`) would win back 2 to 3%; linet does that since
+2026-12-28, not measured here yet.
 
 The same servers on macOS itself, without Docker (2026-12-27): older versions of linet were built again,
 so that this table compares them under the same conditions. Not comparable with the tables from
