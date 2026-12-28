@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, ~~async handlers~~, `App` with `Req`/`Res`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example hello`.
+**Next: M3** (framework API, Express style), in this order: ~~router~~ (`linet_http::Router`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), `res.header()`, errors with `?` and `app.on_error`, middleware. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -39,8 +39,9 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 - [x] Async handlers: `Http1` takes any `Fn(Request) -> impl Future<Output = Response>`. The closure given to `run` is the per-worker factory. No `Service` trait: nothing needs one yet.
 - [x] Owned `Request`: one copy of the request bytes, and the places of the method, target and headers in it.
-- [ ] `req.param/query` read lazily from the `Request`.
-- [ ] Express layer on `Service`; keep the inline fast path (sync middleware `fn(&mut Req) -> Flow`, no async mutex / spawn / yield in the API layer).
+- [x] `req.param/query` read lazily from the `Request`. `param` searches the route again, so a request that does not ask for it pays nothing.
+- [x] `App`, `Req` and `Res` in `linet-http`, not in a crate of their own. `App::into_handler` gives `Http1` its function.
+- [ ] Middleware; keep the inline fast path (sync middleware `fn(&mut Req) -> Flow`, no async mutex / spawn / yield in the API layer).
 - [ ] Later core mechanisms Express will need: streaming response bodies (SSE, `res.write`), configurable body limit and large bodies, configurable header count.
 - [ ] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs).
 
@@ -50,6 +51,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [ ] One waker per connection instead of one per request that waits (`Http1::start`): saves up to 22 ns, but the connection has to keep it.
 - [ ] Keep the box of a handler that is still waiting (`Http1::resume`), instead of a new one after every poll. Not measured on its own.
 - [ ] Move a timer only when it fires too early, not at every request (`Worker::drive`): `DelayQueue::reset` takes 51 ns, but the deadline still needs `Instant::now` (16 ns) and space in the `Slot`.
+- [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Not measured.
 - [ ] `itoa` for `Content-Length` (`ResponseHead::write_to`): saves 4 ns. It is in `Cargo.lock` already.
 
 ---
@@ -65,7 +67,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 | Connection state | `Slab` + `generation` | O(1) lookup; generation rejects late answers for a reused slot |
 | Handlers | Poll the handler future inline. If it is `Pending`, the connection keeps it and the worker polls it again when its waker is woken | No task per request; a connection that closes drops its handler |
 | Backpressure | Stop reading above 64 KiB queued output; `WRITABLE` only while output is queued | Keeping `EPOLLOUT` on cost 5–12% in M0 |
-| API style | Express-style (`app.get(path, handler)`, `(req, res, next)` middleware) on top of a `Service` trait | Clear for Node developers; core stays API-agnostic |
+| API style | Express-style (`app.get(path, handler)`, `(req, res, next)` middleware) on top of `Http1`, which takes any function from `Request` to `Response` | Clear for Node developers; core stays API-agnostic |
 | DI (NestJS / NestRS-style) | Out of scope: existing projects already cover it | Keeps the project focused on the core and the Express API |
 | io_uring | Optional backend later (as in ntex), off by default | Security / seccomp risk |
 
@@ -268,7 +270,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 │   ├── rt-tokio/         # <name>-rt-tokio: tokio backend, workers, SO_REUSEPORT listeners
 │   ├── rt-uring/         # <name>-rt-uring: io_uring backend, Linux only        [M6]
 │   ├── tls/              # <name>-tls: rustls unbuffered, SNI, ALPN              [M4]
-│   ├── http/             # <name>-http: connection loop, protocol dispatch, timeouts, shutdown; Request, Response, router
+│   ├── http/             # <name>-http: connection loop, protocol dispatch, timeouts, shutdown; Request, Response, router, App
 │   ├── proto/
 │   │   ├── h1/           # <name>-h1: sans-IO HTTP/1.1 parser, serializer, chunked codec
 │   │   ├── ws/           # <name>-ws: frame codec, handshake, permessage-deflate  [later]
@@ -276,7 +278,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 │   │   └── h2/           # <name>-h2: frames, HPACK, flow control              [later]
 │   ├── pubsub/           # <name>-pubsub: topics, per-worker registry, cross-worker fan-out [later]
 │   ├── grpc/             # <name>-grpc: gRPC over h2, prost codegen             [later]
-│   └── framework/        # <name>: public API (App, handlers), re-exports, feature flags
+│   └── framework/        # <name>: re-exports, feature flags [later; App is in http]
 ├── examples/             # hello, json, upload, sqlx; later ws-chat, sse-feed, grpc-greeter
 ├── tests/                # integration tests, smuggling suite; later Autobahn, h2spec
 ├── fuzz/                 # cargo-fuzz targets, one set per protocol crate
@@ -565,7 +567,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
 - [x] Add `Router` to the `http` crate.
-- [ ] Add the `framework` crate (other crates wait for their milestone).
+- [ ] Add the `framework` crate, once there are feature flags to choose from: `App` is in `http` (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
@@ -632,7 +634,7 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 **Design rules**
 
 - Middleware passes ownership (`Req`, `Res`, `Next` by value), so users never deal with `&mut` borrows across `.await` or higher-ranked lifetimes.
-- `res.json()` and `res.send()` consume `res` and return a `Sent` token: sending twice does not compile, and a `Res` dropped without sending answers 500.
+- `res.json()` and `res.send()` consume `res` and return a `Sent` token: sending twice does not compile, and neither does a handler that never sends, because it must return the token.
 - Errors use `?` in handlers and middleware, plus one `app.on_error(...)` that maps errors to responses (Express’s `(err, req, res, next)`).
 - State is `App<S>`, built once per worker; `req.state()` returns `&S` without a lookup. Per-request data goes in `req.locals`, a type map allocated only when used.
 - Fast path: synchronous middleware `fn(&mut Req) -> Flow` (continue or respond) for JWT, CORS and size limits, with no boxed future. Handlers that finish on their first poll are answered inline, without a task.
@@ -642,9 +644,12 @@ async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
 **Checklist**
 
 - [x] Route table (`Router` in `http`): `:param`, `*wildcard` at the end, one tree per method, `HEAD` falls back to `GET`, a `/` at the end makes no difference, except that a wildcard includes it. Unlike in Express, case matters and the order of registration does not: fixed text wins over `:param`, and routes with a wildcard come last. See `docs/adr/0005-matchit.md`.
-- [ ] `App<S>` with a per-worker factory; `app.get/post/put/patch/delete/all(path, middleware..., handler)`; `:param` and `*` wildcards; routers mounted with `use_path`.
-- [ ] `Req`: method, path (also from an absolute-form target such as `GET http://a/b`, which the router does not match), `param`, `query`, `header`, `header_all`, `body`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `state()`, `locals`.
-- [ ] `Res`: `status()`, `header()`, `json()`, `send()`, `end()`, streaming `write()` with backpressure (`on_writable`) and cork; `Sent` token; `Drop` without sending answers 500.
+- [x] `App<S>`, created once per worker in the closure given to `run`; `app.get/post/put/patch/delete/all(path, handler)`, and `app.on(method, path, handler)` for other methods.
+- [ ] Routers mounted with `use_path`.
+- [x] `Req`: `method`, `path` (also from an absolute-form target such as `GET http://a/b`), `param`, `query`, `header`, `body`, `state()`.
+- [ ] `Req`: `header_all`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`, `locals`.
+- [x] `Res`: `status()`, `json()`, `send()`, `end()`. They return `Sent`, which holds the answer, and a handler must return it: so one that does not send fails to compile, and no `Drop` has to answer 500.
+- [ ] `Res`: `header()`, streaming `write()` with backpressure (`on_writable`) and cork.
 - [ ] Middleware chain with ownership passing and the synchronous fast path; global and per-route middleware; `app.on_error`.
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
