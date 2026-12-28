@@ -1,4 +1,4 @@
-use std::mem;
+use std::mem::{self, MaybeUninit};
 
 use httparse::{Error, Header, Request, Status};
 
@@ -30,8 +30,8 @@ pub struct Head<'h, 'b> {
 
 /// Parses the request line and all headers at the start of `buf`.
 ///
-/// `headers` is the room for the result, usually an array on the stack; a request with more
-/// headers than that is refused. `Ok(None)` means valid so far but incomplete: call again with
+/// `headers` is the room for the result, usually an array on the stack, which need not be filled
+/// first; a request with more headers than that is refused. `Ok(None)` means valid so far but incomplete: call again with
 /// the same bytes and more after them. There is no length limit here; the caller must cap how
 /// much it buffers.
 ///
@@ -40,10 +40,10 @@ pub struct Head<'h, 'b> {
 /// `Content-Length` and `Transfer-Encoding` must leave no doubt (see [`Body`]).
 pub fn parse_head<'h, 'b>(
     buf: &'b [u8],
-    headers: &'h mut [Header<'b>],
+    headers: &'h mut [MaybeUninit<Header<'b>>],
 ) -> Result<Option<Head<'h, 'b>>, Error> {
-    let mut request = Request::new(headers);
-    let Status::Complete(len) = request.parse(buf)? else {
+    let mut request = Request::new(&mut []);
+    let Status::Complete(len) = request.parse_with_uninit_headers(buf, headers)? else {
         return Ok(None);
     };
     if has_bare_lf(&buf[..len]) {
@@ -158,14 +158,12 @@ impl<'b> Head<'_, 'b> {
 /// Unit tests: what we refuse although `httparse` may not, and what the headers mean.
 #[cfg(test)]
 mod tests {
-    use httparse::EMPTY_HEADER;
-
     use super::*;
 
     /// Runs `check` on a parsed request made of `line` and `headers`.
     fn with_head<T>(line: &str, headers: &str, check: impl Fn(&Head) -> T) -> T {
         let buf = format!("{line}\r\n{headers}\r\n");
-        let mut room = [EMPTY_HEADER; 8];
+        let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(buf.as_bytes(), &mut room).unwrap().unwrap();
         assert_eq!(head.len, buf.len());
         check(&head)
@@ -196,7 +194,8 @@ mod tests {
             b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
             b"GET /\xc4\x91 HTTP/1.1\r\nHost: a\r\n\r\n",
         ] {
-            let result = parse_head(buf, &mut [EMPTY_HEADER; 8]).map(|head| head.is_some());
+            let result = parse_head(buf, &mut [const { MaybeUninit::uninit() }; 8])
+                .map(|head| head.is_some());
             assert!(result.is_err(), "{:?}", buf.escape_ascii().to_string());
         }
     }
@@ -247,7 +246,7 @@ mod tests {
     /// The body announced by `headers`, or `None` if the request is refused.
     fn body(version: &str, headers: &str) -> Option<Body> {
         let buf = format!("POST / HTTP/{version}\r\n{headers}\r\n");
-        let mut room = [EMPTY_HEADER; 8];
+        let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(buf.as_bytes(), &mut room).ok()?;
         Some(head.expect("complete").body)
     }

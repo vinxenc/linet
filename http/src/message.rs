@@ -96,7 +96,9 @@ impl Response {
 
 #[cfg(test)]
 mod tests {
-    use linet_h1::{EMPTY_HEADER, parse_head};
+    use std::mem::MaybeUninit;
+
+    use linet_h1::parse_head;
 
     use super::*;
 
@@ -104,7 +106,7 @@ mod tests {
     fn a_request_has_what_was_parsed() {
         let bytes = b"POST /a?b=c:d HTTP/1.1\r\nHost: a:80\r\nEmpty:\r\nX-Name:\t first: 1 \r\n\
             x-name: second\r\nBytes: \xff\r\nBYTES: text\r\n\r\n";
-        let mut room = [EMPTY_HEADER; 8];
+        let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes, &mut room).unwrap().unwrap();
         let request = Request::new(&head, bytes, b"body");
         assert_eq!((request.method(), request.target()), ("POST", "/a?b=c:d"));

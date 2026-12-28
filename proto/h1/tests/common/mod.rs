@@ -1,11 +1,13 @@
 //! The properties every input must satisfy. Shared by the proptest and the fuzz target.
 #![allow(dead_code, reason = "each fuzz target uses only one of them")]
 
-use linet_h1::{Body, Chunked, EMPTY_HEADER, parse_head};
+use std::mem::MaybeUninit;
+
+use linet_h1::{Body, Chunked, parse_head};
 
 /// Panics if `parse_head` breaks a promise on `data`.
 pub fn check_head(data: &[u8]) {
-    let mut room = [EMPTY_HEADER; 32];
+    let mut room = [const { MaybeUninit::uninit() }; 32];
     let whole = parse_head(data, &mut room);
     if let Ok(Some(head)) = &whole {
         let text = &data[..head.len];
@@ -27,7 +29,7 @@ pub fn check_head(data: &[u8]) {
     }
     // Fed piece by piece, the outcome is the one of the whole input, and it never changes.
     for n in 0..data.len() {
-        let mut room = [EMPTY_HEADER; 32];
+        let mut room = [const { MaybeUninit::uninit() }; 32];
         match parse_head(&data[..n], &mut room) {
             Ok(None) => {
                 if let Ok(Some(head)) = &whole {

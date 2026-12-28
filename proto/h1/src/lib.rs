@@ -8,5 +8,5 @@ mod response;
 
 pub use chunked::{Chunked, ChunkedError};
 pub use head::{Body, Head, parse_head};
-pub use httparse::{EMPTY_HEADER, Error, Header};
+pub use httparse::{Error, Header};
 pub use response::{CONTINUE, ResponseHead};
