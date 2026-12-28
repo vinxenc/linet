@@ -7,13 +7,13 @@ pub(crate) const ALL: &str = "";
 /// route leads to, usually a handler.
 ///
 /// ```
-/// let mut router = linet_http::Router::default();
-/// router.add("GET", "/posts/:id", "one post");
-/// router.all("/files/*path", "a file");
+/// let mut routes = linet_http::RouteTable::default();
+/// routes.add("GET", "/posts/:id", "one post");
+/// routes.all("/files/*path", "a file");
 ///
-/// let (value, params) = router.find("GET", "/posts/7?full=1").unwrap();
+/// let (value, params) = routes.find("GET", "/posts/7?full=1").unwrap();
 /// assert_eq!((*value, params.get("id")), ("one post", Some("7")));
-/// assert!(router.find("POST", "/posts/7").is_none());
+/// assert!(routes.find("POST", "/posts/7").is_none());
 /// ```
 ///
 /// In a path, `:name` stands for one segment or a part of it, and `*name` at the end for all
@@ -24,7 +24,7 @@ pub(crate) const ALL: &str = "";
 /// `:name`, and a route with `*name` is used only if none without it matches (so `/:a/:b` wins
 /// over `/static/*path`). Before all that, a route for the method of the request wins over one
 /// for all methods.
-pub struct Router<T> {
+pub struct RouteTable<T> {
     /// By method. Not one tree for all methods: then `POST /posts/new` would hide
     /// `GET /posts/:id` from a `GET /posts/new`.
     trees: Vec<(String, Trees<T>)>,
@@ -38,13 +38,13 @@ struct Trees<T> {
     wildcard: matchit::Router<T>,
 }
 
-impl<T> Default for Router<T> {
+impl<T> Default for RouteTable<T> {
     fn default() -> Self {
         Self { trees: Vec::new() }
     }
 }
 
-impl<T> Router<T> {
+impl<T> RouteTable<T> {
     /// Registers `value` for one method, which is case-sensitive.
     ///
     /// # Panics
@@ -122,6 +122,11 @@ fn translate(path: &str) -> String {
         let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
         let (name, after) = name.split_at(end.unwrap_or(name.len()));
         let star = if sign == "*" { sign } else { "" };
+        // `matchit` takes it, but only the first value could be read.
+        assert!(
+            !route.contains(&format!("{{{name}}}")),
+            "route {path}: two parts are called {name}"
+        );
         route += &format!("{text}{{{star}{name}}}");
         rest = after;
     }
@@ -135,8 +140,8 @@ mod tests {
     use super::*;
 
     /// Every route leads to its own path.
-    fn router(routes: &[(&str, &'static str)]) -> Router<&'static str> {
-        let mut router = Router::default();
+    fn router(routes: &[(&str, &'static str)]) -> RouteTable<&'static str> {
+        let mut router = RouteTable::default();
         for &(method, path) in routes {
             router.add(method, path, path);
         }
@@ -144,7 +149,7 @@ mod tests {
     }
 
     /// The path of the route that was found, then `name=value` for each parameter.
-    fn find(router: &Router<&str>, method: &str, target: &str) -> Option<String> {
+    fn find(router: &RouteTable<&str>, method: &str, target: &str) -> Option<String> {
         let (route, params) = router.find(method, target)?;
         let params = params
             .iter()
@@ -232,12 +237,12 @@ mod tests {
         for target in ["", "*", "?", "a:443", "http://a/", "posts"] {
             assert_eq!(find(&router, "GET", target), None, "{target}");
         }
-        assert_eq!(find(&Router::default(), "GET", "/"), None);
+        assert_eq!(find(&RouteTable::default(), "GET", "/"), None);
     }
 
     #[test]
     fn methods() {
-        let mut router = Router::default();
+        let mut router = RouteTable::default();
         router.all("/a", "all");
         router.all("/b", "all");
         router.add("GET", "/a", "get");
@@ -282,6 +287,8 @@ mod tests {
             &["/:/a"],
             &["/*a/b"],
             &["/:a-:b"],
+            &["/:a/:a"],
+            &["/:a/b/*a"],
             &["/{a}"],
             &["/a{/:b}"],
             &["/a?"],
@@ -289,7 +296,7 @@ mod tests {
             &["/caf\u{e9}"],
         ] {
             let result = catch_unwind(|| {
-                let mut router = Router::default();
+                let mut router = RouteTable::default();
                 for path in routes {
                     router.add("GET", path, ());
                 }

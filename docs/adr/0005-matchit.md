@@ -5,7 +5,7 @@ Date: 2026-12-27. Status: accepted.
 **Context.** The router must find the route of a request among many, and the values of its
 parameters, without copying the path.
 
-**Decision.** `linet_http::Router` stores the routes in `matchit`, a radix tree that axum uses as well.
+**Decision.** `linet_http::RouteTable` stores the routes in `matchit`, a radix tree that axum uses as well.
 Our code only translates the path syntax of Express (`:id`, `*path`) and picks the tree: one per
 method, and in it one for routes with a wildcard, which is searched last.
 

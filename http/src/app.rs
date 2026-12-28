@@ -1,19 +1,19 @@
 use std::borrow::Cow;
 use std::future::ready;
+use std::mem;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, ready};
 
 use linet_core::StatusCode;
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 
 use crate::message::Headers;
-use crate::router::ALL;
-use crate::{Request, Response, Router};
-
-type Answer = Pin<Box<dyn Future<Output = Response>>>;
-type Handler<S> = Box<dyn Fn(Req<S>, Res) -> Answer>;
+use crate::middleware::{Answer, Endpoint, Layer, endpoint, layer, stack, sync_layer};
+use crate::route_table::ALL;
+use crate::{Flow, HttpError, Locals, Next, Request, Response, RouteTable};
 
 /// An application in the style of Express: handlers by method and path, and the state they
 /// share. Create one per worker, so that the state needs no lock.
@@ -31,10 +31,16 @@ type Handler<S> = Box<dyn Fn(Req<S>, Res) -> Answer>;
 /// let http = Http1::new(app.into_handler());
 /// ```
 ///
-/// [`Router`] describes the paths, and which route wins. A request without a route gets a 404.
+/// [`RouteTable`] describes the paths, and which route wins. A request without a route gets a 404.
+/// A [`Router`] groups routes.
+///
+/// A handler returns the [`Sent`] of its answer, or a `Result` with it: see [`HttpError`].
 pub struct App<S = ()> {
     state: S,
-    routes: Router<Handler<S>>,
+    routes: RouteTable<Endpoint<S>>,
+    /// In front of all routes.
+    layers: Vec<Layer<S>>,
+    on_error: Box<dyn Fn(HttpError, Res) -> Sent>,
 }
 
 impl App {
@@ -51,16 +57,33 @@ impl Default for App {
 
 /// The methods that only pass their name to `on`.
 macro_rules! routes {
-    ($($(#[$doc:meta])* $name:ident $method:expr,)*) => {$(
+    () => {
+        routes! {
+            /// [`on`](Self::on) for `GET`, and for `HEAD` if that has no route of its own.
+            get "GET",
+            /// [`on`](Self::on) for `POST`.
+            post "POST",
+            /// [`on`](Self::on) for `PUT`.
+            put "PUT",
+            /// [`on`](Self::on) for `PATCH`.
+            patch "PATCH",
+            /// [`on`](Self::on) for `DELETE`.
+            delete "DELETE",
+            /// [`on`](Self::on) for all methods. A route for the method of the request wins over
+            /// it.
+            all ALL,
+        }
+    };
+    ($($(#[$doc:meta])* $name:ident $method:expr,)+) => {$(
         $(#[$doc])*
         pub fn $name<H, Fut>(&mut self, path: &str, handler: H)
         where
             H: Fn(Req<S>, Res) -> Fut + 'static,
-            Fut: Future<Output = Sent> + 'static,
+            Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
         {
             self.on($method, path, handler);
         }
-    )*};
+    )+};
 }
 
 impl<S: 'static> App<S> {
@@ -68,24 +91,96 @@ impl<S: 'static> App<S> {
     pub fn with_state(state: S) -> Self {
         Self {
             state,
-            routes: Router::default(),
+            routes: RouteTable::default(),
+            layers: Vec::new(),
+            on_error: Box::new(HttpError::answer),
         }
     }
 
-    routes! {
-        /// [`on`](Self::on) for `GET`, and for `HEAD` if that has no route of its own.
-        get "GET",
-        /// [`on`](Self::on) for `POST`.
-        post "POST",
-        /// [`on`](Self::on) for `PUT`.
-        put "PUT",
-        /// [`on`](Self::on) for `PATCH`.
-        patch "PATCH",
-        /// [`on`](Self::on) for `DELETE`.
-        delete "DELETE",
-        /// [`on`](Self::on) for all methods. A route for the method of the request wins over it.
-        all ALL,
+    /// Adds a middleware for every request, also for one without a route. They run in the order
+    /// in which they were added. Unlike in Express, a route that was added before is no exception:
+    /// for only some routes, use a [`Router`].
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// app.use_(async |req, res, next| {
+    ///     let line = format!("{} {}", req.method(), req.path());
+    ///     let result = next.run(req, res).await;
+    ///     let status = result.as_ref().map_or_else(|e| e.status(), |sent| sent.status());
+    ///     println!("{line}: {status}");
+    ///     result
+    /// });
+    /// ```
+    pub fn use_<M, Fut>(&mut self, middleware: M)
+    where
+        M: Fn(Req<S>, Res, Next<S>) -> Fut + 'static,
+        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+    {
+        self.layers.push(layer(middleware));
     }
+
+    /// Like [`use_`](Self::use_), for a middleware that neither waits nor looks at the answer. It
+    /// is faster, because it needs no future.
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// use linet_http::Flow;
+    ///
+    /// app.use_sync(|req, res| {
+    ///     let res = res.header("Access-Control-Allow-Origin", "*");
+    ///     if req.method() == "OPTIONS" {
+    ///         return Ok(Flow::Respond(res.status(204).end()));
+    ///     }
+    ///     Ok(Flow::Continue(res))
+    /// });
+    /// ```
+    pub fn use_sync<M>(&mut self, middleware: M)
+    where
+        M: Fn(&mut Req<S>, Res) -> Result<Flow, HttpError> + 'static,
+    {
+        self.layers.push(sync_layer(middleware));
+    }
+
+    /// Mounts `router`: its paths are for what comes after `prefix`, which may have parameters.
+    /// Like `app.use(prefix, router)` of Express; Rust cannot have two forms of `use_`.
+    ///
+    /// # Panics
+    /// If a path is not valid with the prefix, or conflicts with an earlier one for its method.
+    pub fn use_path(&mut self, prefix: &str, router: Router<S>) {
+        for (method, path, endpoint) in router.routes {
+            self.routes.add(&method, &join(prefix, &path), endpoint);
+        }
+    }
+
+    /// Sets what answers when a handler or a middleware returns an error, in place of the one
+    /// before. A middleware sees the error first, and may answer itself.
+    ///
+    /// The `Res` has the headers that middleware had added before the step that failed, except for
+    /// `Content-Type`. Unlike in Express, there is no request: the handler has used it up. A
+    /// middleware can look at it, and at the error after that.
+    ///
+    /// Without this, a status below 500 is sent with the text of the error. For all others the
+    /// client only gets the name of the status, and the error goes to stderr.
+    ///
+    /// A panic does not come here: see [`Http1`](crate::Http1).
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// use serde_json::json;
+    ///
+    /// app.on_error(|error, res| {
+    ///     if error.source().is::<std::num::ParseIntError>() {
+    ///         return res.status(400).json(&json!({ "error": "not a number" }));
+    ///     }
+    ///     eprintln!("{error:?}");
+    ///     res.status(error.status()).json(&json!({ "error": "sorry" }))
+    /// });
+    /// ```
+    pub fn on_error(&mut self, answer: impl Fn(HttpError, Res) -> Sent + 'static) {
+        self.on_error = Box::new(answer);
+    }
+
+    routes! {}
 
     /// Registers a handler for one method, which is case-sensitive.
     ///
@@ -94,42 +189,182 @@ impl<S: 'static> App<S> {
     pub fn on<H, Fut>(&mut self, method: &str, path: &str, handler: H)
     where
         H: Fn(Req<S>, Res) -> Fut + 'static,
-        Fut: Future<Output = Sent> + 'static,
+        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
     {
-        let handler = move |req, res| -> Answer {
-            let sent = handler(req, res);
-            // ponytail: `Http1` puts this box into one of its own, so a request takes two
-            // allocations. It could take a boxed future as it is, if that ever matters.
-            Box::pin(async { sent.await.0 })
-        };
-        self.routes.add(method, path, Box::new(handler));
+        self.routes.add(method, path, endpoint(handler));
     }
 
     /// The function that [`Http1`](crate::Http1) calls for each request.
-    pub fn into_handler(self) -> impl Fn(Request) -> Answer {
+    pub fn into_handler(mut self) -> impl Fn(Request) -> Responding<S> {
+        let first = stack(&mem::take(&mut self.layers), Rc::new(route));
         let app = Rc::new(self);
         move |request| {
-            let found = app.routes.find(request.method(), request.path());
-            match found.map(|(handler, _)| handler) {
-                Some(handler) => {
-                    let app = app.clone();
-                    handler(Req { request, app }, Res::new())
-                }
-                None => Box::pin(ready(Response::error(StatusCode::NOT_FOUND))),
+            let req = Req {
+                request,
+                app: app.clone(),
+                locals: Locals::default(),
+            };
+            Responding {
+                answer: first(req, Res::new(Headers::default())),
+                app: app.clone(),
             }
         }
     }
 }
 
-/// A [`Request`] that has a route in an [`App`].
+/// Calls the handler for a request, with the middleware of its own.
+fn route<S>(req: Req<S>, res: Res) -> Answer {
+    let found = req.app.routes.find(req.method(), req.path());
+    match found.map(|(endpoint, _)| endpoint.clone()) {
+        Some(endpoint) => endpoint(req, res),
+        None => Box::pin(ready(Ok(res.status(404).send("Not Found")))),
+    }
+}
+
+/// The future of [`App::into_handler`]: takes an error to `on_error`. By hand, because an `async`
+/// block has no name, so it would need one more box.
+pub struct Responding<S> {
+    answer: Answer,
+    app: Rc<App<S>>,
+}
+
+impl<S> Future for Responding<S> {
+    type Output = Response;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<Response> {
+        let result = ready!(self.answer.as_mut().poll(context));
+        let sent = result.unwrap_or_else(|mut error| {
+            let res = error.take_res();
+            (self.app.on_error)(error, res)
+        });
+        Poll::Ready(sent.0)
+    }
+}
+
+/// Routes with their own middleware, like `express.Router()`. They do nothing until the router is
+/// mounted with [`App::use_path`].
+///
+/// ```
+/// use linet_http::{App, HttpError, Next, Req, Res, Router, Sent};
+///
+/// struct User(String);
+///
+/// async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
+///     let name = req.header("x-user").ok_or(HttpError::new(401, "who are you?"))?;
+///     let user = User(name.to_owned());
+///     req.locals.insert(user);
+///     next.run(req, res).await
+/// }
+///
+/// /// Can be in a module of its own.
+/// fn posts() -> Router {
+///     let mut posts = Router::new();
+///     posts.get("/", async |_, res| res.send("all posts"));
+///     posts.use_(auth); // only for the routes below
+///     posts.post("/", async |req, res| {
+///         let User(name) = req.locals.get().expect("auth has set it");
+///         res.status(201).send(format!("a post by {name}"))
+///     });
+///     posts
+/// }
+///
+/// let mut app = App::new();
+/// app.use_path("/posts", posts());
+/// ```
+///
+/// If its handlers use the state of the app, name its type: `Router::<State>::new()`.
+pub struct Router<S = ()> {
+    /// Method, path, and the handler with its middleware.
+    routes: Vec<(String, String, Endpoint<S>)>,
+    layers: Vec<Layer<S>>,
+}
+
+impl<S> Default for Router<S> {
+    fn default() -> Self {
+        Self {
+            routes: Vec::new(),
+            layers: Vec::new(),
+        }
+    }
+}
+
+impl<S: 'static> Router<S> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a middleware for all routes that are added to this router from now on, as in Express.
+    /// It runs after those of the app. Unlike in Express, not for a request without a route.
+    pub fn use_<M, Fut>(&mut self, middleware: M)
+    where
+        M: Fn(Req<S>, Res, Next<S>) -> Fut + 'static,
+        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+    {
+        self.layers.push(layer(middleware));
+    }
+
+    /// [`use_`](Self::use_) for a middleware as in [`App::use_sync`].
+    pub fn use_sync<M>(&mut self, middleware: M)
+    where
+        M: Fn(&mut Req<S>, Res) -> Result<Flow, HttpError> + 'static,
+    {
+        self.layers.push(sync_layer(middleware));
+    }
+
+    /// [`App::use_path`] for a router inside this one. The middleware that this one has so far
+    /// runs first.
+    ///
+    /// # Panics
+    /// If `prefix` does not start with `/`.
+    pub fn use_path(&mut self, prefix: &str, router: Self) {
+        for (method, path, endpoint) in router.routes {
+            self.add(&method, join(prefix, &path), endpoint);
+        }
+    }
+
+    routes! {}
+
+    /// Registers a handler for one method, which is case-sensitive. The path `/` stands for the
+    /// prefix alone.
+    ///
+    /// # Panics
+    /// If the path does not start with `/`. What else can be wrong with it shows when the router
+    /// is mounted in an app.
+    pub fn on<H, Fut>(&mut self, method: &str, path: &str, handler: H)
+    where
+        H: Fn(Req<S>, Res) -> Fut + 'static,
+        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+    {
+        self.add(method, join("", path), endpoint(handler));
+    }
+
+    fn add(&mut self, method: &str, path: String, endpoint: Endpoint<S>) {
+        let endpoint = stack(&self.layers, endpoint);
+        self.routes.push((method.to_owned(), path, endpoint));
+    }
+}
+
+/// The path of a route behind `prefix`.
+fn join(prefix: &str, path: &str) -> String {
+    // Else `/posts` and `:id` would become `/posts:id`.
+    assert!(path.starts_with('/'), "route {path}: must start with /");
+    let joined = prefix.strip_suffix('/').unwrap_or(prefix).to_owned() + path;
+    assert!(joined.starts_with('/'), "route {joined}: must start with /");
+    joined
+}
+
+/// A [`Request`] to an [`App`].
 pub struct Req<S = ()> {
     request: Request,
     app: Rc<App<S>>,
+    /// What middleware has left for this request, for example the user.
+    pub locals: Locals,
 }
 
 impl<S> Req<S> {
     /// The part of the path that `:name` or `*name` of the route stands for, percent-decoded.
-    /// `None` if the route has no such name, or if the result is not UTF-8.
+    /// `None` if the route has no such name, or if the result is not UTF-8. A middleware sees the
+    /// same as the handler.
     ///
     /// A decoded value may contain any character, also `/` and `..`: check it before using it
     /// in a file path.
@@ -160,7 +395,7 @@ pub struct Res {
     // Not a whole `Response`: this is moved into the future of the handler, and one of that size
     // made each request 20% slower.
     status: StatusCode,
-    headers: Headers,
+    pub(crate) headers: Headers,
 }
 
 /// Proof that a handler has sent its answer. Only the methods of [`Res`] that send make one, and
@@ -168,11 +403,24 @@ pub struct Res {
 #[must_use = "a handler must return it"]
 pub struct Sent(Response);
 
+impl Sent {
+    pub fn status(&self) -> u16 {
+        self.0.status.as_u16()
+    }
+}
+
+/// So that a handler that cannot fail returns just its `Sent`.
+impl From<Sent> for Result<Sent, HttpError> {
+    fn from(sent: Sent) -> Self {
+        Ok(sent)
+    }
+}
+
 impl Res {
-    fn new() -> Self {
+    pub(crate) fn new(headers: Headers) -> Self {
         Self {
             status: StatusCode::OK,
-            headers: Headers::default(),
+            headers,
         }
     }
 
@@ -233,7 +481,8 @@ impl Res {
 mod tests {
     use std::cell::Cell;
     use std::mem::MaybeUninit;
-    use std::task::{Context, Poll, Waker};
+    use std::pin::pin;
+    use std::task::Waker;
 
     use linet_h1::parse_head;
     use serde_json::json;
@@ -241,11 +490,11 @@ mod tests {
     use super::*;
 
     /// What `app` answers with. No handler here waits.
-    fn respond(app: &impl Fn(Request) -> Answer, method: &str, target: &str) -> Response {
+    fn respond<S>(app: &impl Fn(Request) -> Responding<S>, method: &str, target: &str) -> Response {
         let bytes = format!("{method} {target} HTTP/1.1\r\nHost: a\r\nX-A: b\r\n\r\n");
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-        let mut answer = app(Request::new(&head, bytes.as_bytes(), b"body"));
+        let mut answer = pin!(app(Request::new(&head, bytes.as_bytes(), b"body")));
         let mut context = Context::from_waker(Waker::noop());
         let Poll::Ready(response) = answer.as_mut().poll(&mut context) else {
             panic!("{method} {target} waits");
@@ -254,7 +503,11 @@ mod tests {
     }
 
     /// The status, content type and body that `app` answers with.
-    fn answer(app: &impl Fn(Request) -> Answer, method: &str, target: &str) -> (u16, String) {
+    fn answer<S>(
+        app: &impl Fn(Request) -> Responding<S>,
+        method: &str,
+        target: &str,
+    ) -> (u16, String) {
         let response = respond(app, method, target);
         let body = str::from_utf8(&response.body).unwrap();
         let kind = response.content_type.split(';').next().unwrap();
@@ -388,6 +641,285 @@ mod tests {
                 .collect();
             assert_eq!(headers, expected, "{target}");
             assert_eq!(response.status, status, "{target}");
+        }
+    }
+
+    /// Adds `name` to what `x-trace` has, so that the answer shows which steps ran, in order.
+    fn trace<S>(name: &'static str) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpError> {
+        move |_, res| Ok(Flow::Continue(res.header("x-trace", name)))
+    }
+
+    /// The values of `x-trace`.
+    fn traced(response: &Response) -> Vec<&str> {
+        let headers = response.headers.as_slice().iter();
+        let headers = headers.filter(|(name, _)| name == "x-trace");
+        headers.map(|(_, value)| value.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn errors() {
+        fn fails() -> Result<Sent, HttpError> {
+            Err(std::io::Error::other("a secret"))?
+        }
+        fn failing() -> App {
+            let mut app = App::new();
+            app.get("/parse/:n", async |req, res| {
+                let n: u32 = req.param("n").unwrap().parse()?;
+                Ok(res.send(n.to_string()))
+            });
+            app.get("/io", async |_, _| fails());
+            app.get("/own", async |_, _| {
+                Err(HttpError::new(404, "no such post"))
+            });
+            app.get("/own/503", async |_, _| {
+                Err(HttpError::new(503, "a secret"))
+            });
+            app
+        }
+        let expected = [
+            ("/parse/7", 200, "7", "7"),
+            ("/parse/x", 500, "Internal Server Error", "number"),
+            ("/io", 500, "Internal Server Error", "500 a secret"),
+            ("/own", 404, "no such post", "404 no such post"),
+            ("/own/503", 503, "Service Unavailable", "503 a secret"),
+            // Not an error.
+            ("/none", 404, "Not Found", "Not Found"),
+        ];
+        let default = failing().into_handler();
+        for (target, status, body, _) in expected {
+            let expected = (status, format!("text/plain: {body}"));
+            assert_eq!(answer(&default, "GET", target), expected, "{target}");
+        }
+
+        let mut app = failing();
+        app.on_error(|error, res| {
+            if error.source().is::<std::num::ParseIntError>() {
+                return res.status(400).send("number");
+            }
+            let text = format!("{} {error}", error.status());
+            res.status(error.status()).send(text)
+        });
+        let own = app.into_handler();
+        for (target, _, _, body) in expected {
+            let (_, answer) = answer(&own, "GET", target);
+            assert_eq!(answer, format!("text/plain: {body}"), "{target}");
+        }
+        assert_eq!(answer(&own, "GET", "/parse/x").0, 400);
+    }
+
+    #[test]
+    fn an_answer_to_an_error_keeps_the_headers_of_middleware() {
+        let mut app = App::new();
+        app.use_sync(trace("sync"));
+        app.use_(async |req, res, next| next.run(req, res.header("x-trace", "async")).await);
+        app.get("/handler", async |_, res| {
+            let _lost = res.header("x-trace", "handler");
+            Err(HttpError::new(400, ""))
+        });
+        let mut router = Router::new();
+        router.use_sync(|_, _| Err(HttpError::new(400, "")));
+        router.get("/sync", async |_, res| res.end());
+        app.use_path("/", router);
+        let mut router = Router::new();
+        router.use_(async |_, _, _| Err(HttpError::new(400, "")));
+        router.get("/async", async |_, res| res.end());
+        app.use_path("/", router);
+        let app = app.into_handler();
+        for target in ["/handler", "/sync", "/async"] {
+            let response = respond(&app, "GET", target);
+            assert_eq!(response.status, 400, "{target}");
+            assert_eq!(traced(&response), ["sync", "async"], "{target}");
+        }
+    }
+
+    /// The text of an error may come from the client: as HTML it could run scripts.
+    #[test]
+    fn an_answer_to_an_error_has_a_content_type_of_its_own() {
+        let mut app = App::new();
+        app.use_sync(|_, res| {
+            let res = res.header("Content-Type", "text/html");
+            Ok(Flow::Continue(res.header("x-trace", "kept")))
+        });
+        app.get("/", async |_, _| Err(HttpError::new(400, "<script>")));
+        let response = respond(&app.into_handler(), "GET", "/");
+        assert_eq!(response.content_type, "text/plain; charset=utf-8");
+        let headers = response.headers.as_slice().iter();
+        let names: Vec<_> = headers.map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["x-trace"]);
+    }
+
+    #[test]
+    fn middleware_runs_in_order_and_before_its_routes_only() {
+        let mut app = App::new();
+        app.get("/early", async |_, res| res.end());
+        app.use_sync(trace("1"));
+        app.use_(async |req, res, next| next.run(req, res.header("x-trace", "2")).await);
+        app.get("/plain", async |_, res| res.end());
+        let mut router = Router::new();
+        router.use_sync(trace("3"));
+        router.get("/one", async |_, res| res.end());
+        router.use_(async |req, res, next| next.run(req, res.header("x-trace", "4")).await);
+        router.get("/two/:id", async |_, res| res.end());
+        router.post("/two/:id", async |_, res| res.end());
+        app.use_path("/", router);
+        let app = app.into_handler();
+        for (method, target, status, expected) in [
+            ("GET", "/early", 200, &["1", "2"][..]),
+            ("GET", "/plain", 200, &["1", "2"]),
+            ("GET", "/one", 200, &["1", "2", "3"]),
+            ("GET", "/two/7", 200, &["1", "2", "3", "4"]),
+            ("POST", "/two/7", 200, &["1", "2", "3", "4"]),
+            ("GET", "/none", 404, &["1", "2"]),
+            ("OPTIONS", "*", 404, &["1", "2"]),
+        ] {
+            let response = respond(&app, method, target);
+            assert_eq!(response.status, status, "{method} {target}");
+            assert_eq!(traced(&response), expected, "{method} {target}");
+        }
+    }
+
+    #[test]
+    fn routers_have_a_prefix_and_their_own_middleware() {
+        async fn param(req: Req<&'static str>, res: Res) -> Sent {
+            let params = ["org", "id", "path"].map(|name| req.param(name));
+            let params: Vec<_> = params.into_iter().flatten().collect();
+            res.send(format!("{} {}", req.state(), params.join(" ")))
+        }
+
+        let mut comments = Router::new();
+        comments.use_sync(trace("comments"));
+        comments.get("/", async |_, res| res.send("comments"));
+
+        let mut posts = Router::new();
+        posts.get("/", async |_, res| res.send("list"));
+        posts.get("/:id", param);
+        posts.use_sync(trace("auth"));
+        posts.post("/", async |_, res| res.send("create"));
+        posts.use_path("/:id/comments", comments);
+        posts.use_sync(trace("owner"));
+        posts.delete("/:id", param);
+
+        let mut org = Router::new();
+        org.get("/files/*path", param);
+
+        let mut app = App::with_state("state");
+        app.use_sync(trace("app"));
+        app.use_path("/posts", posts);
+        app.use_path("/orgs/:org/", org); // a `/` too much
+        app.get("/after", async |_, res| res.send("after"));
+        let app = app.into_handler();
+        for (method, target, status, body, expected) in [
+            ("GET", "/posts", 200, "list", &["app"][..]),
+            ("GET", "/posts/", 200, "list", &["app"]),
+            ("GET", "/posts/7", 200, "state 7", &["app"]),
+            ("POST", "/posts", 200, "create", &["app", "auth"]),
+            (
+                "GET",
+                "/posts/7/comments",
+                200,
+                "comments",
+                &["app", "auth", "comments"],
+            ),
+            (
+                "DELETE",
+                "/posts/7",
+                200,
+                "state 7",
+                &["app", "auth", "owner"],
+            ),
+            ("PUT", "/posts/7", 404, "Not Found", &["app"]),
+            ("GET", "/orgs/a/files/b/c", 200, "state a b/c", &["app"]),
+            ("GET", "/after", 200, "after", &["app"]),
+            ("GET", "/7", 404, "Not Found", &["app"]),
+        ] {
+            let response = respond(&app, method, target);
+            assert_eq!(response.status, status, "{method} {target}");
+            assert_eq!(response.body, body.as_bytes(), "{method} {target}");
+            assert_eq!(traced(&response), expected, "{method} {target}");
+        }
+    }
+
+    #[test]
+    fn a_bad_path_in_a_router_panics_at_once() {
+        for (outer, inner, path) in [
+            ("/a", "/posts", ":id"),
+            ("/a", "/posts", ""),
+            ("/a", "posts", "/:id"),
+            ("a", "/posts", "/:id"),
+            ("/a", "/b/*c", "/d"),
+            ("/a", "/orgs/:id", "/posts/:id"),
+        ] {
+            let add = || {
+                let (mut app, mut a, mut b) = (App::new(), Router::new(), Router::new());
+                b.get(path, async |_, res| res.end());
+                a.use_path(inner, b);
+                app.use_path(outer, a);
+            };
+            let result = std::panic::catch_unwind(add);
+            assert!(result.is_err(), "{outer} {inner} {path}");
+        }
+    }
+
+    #[test]
+    fn middleware_can_answer_itself_or_change_what_comes_back() {
+        let mut app = App::new();
+        app.use_(async |req, res, next| {
+            let id = req.param("id").map(|id| id.into_owned());
+            match next.run(req, res).await {
+                Err(error) if error.status() == 409 => Err(HttpError::new(400, "changed")),
+                Ok(sent) if sent.status() == 201 => {
+                    Ok(Res::new(Headers::default()).send(id.unwrap()))
+                }
+                result => result,
+            }
+        });
+        app.get("/created/:id", async |_, res| res.status(201).end());
+        app.get("/conflict", async |_, _| {
+            Err(HttpError::new(409, "conflict"))
+        });
+        let mut router = Router::new();
+        router.use_sync(|_, res| Ok(Flow::Respond(res.send("sync"))));
+        router.get("/sync", async |_, res| res.send("must not run"));
+        app.use_path("/", router);
+        let mut router = Router::new();
+        router.use_(async |_, res, _| res.send("async"));
+        router.get("/async", async |_, res| res.send("must not run"));
+        app.use_path("/", router);
+        let app = app.into_handler();
+        for (target, status, body) in [
+            ("/created/7", 200, "7"),
+            ("/conflict", 400, "changed"),
+            ("/sync", 200, "sync"),
+            ("/async", 200, "async"),
+        ] {
+            let expected = (status, format!("text/plain: {body}"));
+            assert_eq!(answer(&app, "GET", target), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn locals_hold_one_value_of_each_type() {
+        let mut app = App::new();
+        app.use_sync(|req, res| {
+            assert_eq!(req.locals.get::<u32>(), None);
+            req.locals.insert(1_u32);
+            req.locals.insert("text");
+            Ok(Flow::Continue(res))
+        });
+        app.use_(async |mut req, res, next| {
+            let old = *req.locals.get::<u32>().unwrap();
+            req.locals.insert(old + 1);
+            next.run(req, res).await
+        });
+        app.get("/", async |req, res| {
+            let (number, text) = (req.locals.get::<u32>(), req.locals.get::<&str>());
+            res.send(format!("{number:?} {text:?} {:?}", req.locals.get::<u8>()))
+        });
+        let expected = r#"text/plain: Some(2) Some("text") None"#;
+        // Twice: nothing is left from the request before.
+        let app = app.into_handler();
+        for _ in 0..2 {
+            assert_eq!(answer(&app, "GET", "/").1, expected);
         }
     }
 }

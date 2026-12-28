@@ -149,7 +149,7 @@ impl Response {
 ///
 /// Only a pointer, because answers are moved through several futures: with a `Vec` in its place,
 /// each request to an `App` took 12 ns (5%) longer, also without any header.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 #[expect(
     clippy::box_collection,
     reason = "a Vec has the size of three pointers"
@@ -170,6 +170,14 @@ impl Headers {
             headers.retain(|(name, _)| name != CONTENT_TYPE);
         }
         headers.push((name, value));
+    }
+
+    /// Without `Content-Type`, which belongs to a body that is not sent.
+    pub(crate) fn without_content_type(mut self) -> Self {
+        if let Some(headers) = &mut self.0 {
+            headers.retain(|(name, _)| name != CONTENT_TYPE);
+        }
+        self
     }
 
     pub(crate) fn as_slice(&self) -> &[(HeaderName, HeaderValue)] {
