@@ -1,35 +1,51 @@
 use std::borrow::Cow;
-use std::range::Range;
 
 use linet_core::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, DATE, TRANSFER_ENCODING};
 use linet_core::{HeaderName, HeaderValue, StatusCode};
 use linet_h1::Head;
+use linet_io::MAX_INPUT;
+
+/// Start and end of a part of a head.
+type Place = [u16; 2];
+
+/// A head ends with an empty line, so the parts of the longest one end before `MAX_INPUT`.
+const _: () = assert!(MAX_INPUT <= 1 << u16::BITS);
 
 /// A complete request. It owns its bytes, so a handler can keep it for as long as it needs.
 pub struct Request {
-    /// The bytes of the head as they came. The ranges are places in it.
-    pub(crate) head: Vec<u8>,
-    method: Range<usize>,
-    target: Range<usize>,
-    /// Name and value of each header. Found once: to search `head` again for every header that
-    /// is read takes as long as parsing it.
-    headers: Vec<(Range<usize>, Range<usize>)>,
+    /// The bytes of the head as they came. From `headers_at` on, the places of the name and the
+    /// value of each header, 2 bytes per number. In one `Vec`, because a second one took 9 ns.
+    ///
+    /// The headers are found once: to search the head again for every one that is read takes as
+    /// long as parsing it.
+    head: Vec<u8>,
+    headers_at: u32,
+    method: Place,
+    target: Place,
     pub(crate) body: Vec<u8>,
 }
 
 impl Request {
     /// Copies `bytes`, which `head` was parsed from.
     pub(crate) fn new(head: &Head, bytes: &[u8], body: &[u8]) -> Self {
-        // An empty value may be a slice of something else: then any empty range will do.
-        let range = |part| bytes.subslice_range(part).unwrap_or_default();
-        let headers = head.headers.iter();
+        let place = |part| -> Place {
+            // An empty value may be a slice of something else: then any empty range will do.
+            let range = bytes.subslice_range(part).unwrap_or_default();
+            [range.start, range.end].map(|at| at.try_into().expect("shorter than MAX_INPUT"))
+        };
+        let mut own =
+            Vec::with_capacity(bytes.len() + head.headers.len() * size_of::<[Place; 2]>());
+        own.extend_from_slice(bytes);
+        for h in head.headers {
+            for number in [place(h.name.as_bytes()), place(h.value)].as_flattened() {
+                own.extend_from_slice(&number.to_le_bytes());
+            }
+        }
         Self {
-            method: range(head.method.as_bytes()),
-            target: range(head.target.as_bytes()),
-            headers: headers
-                .map(|h| (range(h.name.as_bytes()), range(h.value)))
-                .collect(),
-            head: bytes.to_vec(),
+            head: own,
+            headers_at: bytes.len() as u32,
+            method: place(head.method.as_bytes()),
+            target: place(head.target.as_bytes()),
             body: body.to_vec(),
         }
     }
@@ -78,17 +94,31 @@ impl Request {
     }
 
     /// For the parts that `httparse` gives as `str`.
-    fn text(&self, range: Range<usize>) -> &str {
-        str::from_utf8(&self.head[range]).expect("it was a str before")
+    fn text(&self, place: Place) -> &str {
+        str::from_utf8(self.part(place)).expect("it was a str before")
+    }
+
+    fn part(&self, [start, end]: Place) -> &[u8] {
+        &self.head[start.into()..end.into()]
+    }
+
+    /// The name and value of each header, in the order they were sent.
+    fn headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let (places, _) = self.head[self.headers_at as usize..].as_chunks::<8>();
+        places.iter().map(|&[a, b, c, d, e, f, g, h]| {
+            let [name, value] = [[[a, b], [c, d]], [[e, f], [g, h]]]
+                .map(|place| self.part(place.map(u16::from_le_bytes)));
+            (name, value)
+        })
     }
 
     /// The value of the first header called `name`, in any case. `None` also if that value is
     /// not UTF-8.
     pub fn header(&self, name: &str) -> Option<&str> {
-        let mut headers = self.headers.iter();
-        let (_, value) =
-            headers.find(|(n, _)| self.head[*n].eq_ignore_ascii_case(name.as_bytes()))?;
-        str::from_utf8(&self.head[*value]).ok()
+        let (_, value) = self
+            .headers()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))?;
+        str::from_utf8(value).ok()
     }
 
     /// Empty if the request has none.
@@ -212,6 +242,20 @@ mod tests {
         ] {
             assert_eq!(request.header(name), value, "{name:?}");
         }
+    }
+
+    #[test]
+    fn the_last_header_of_the_longest_head() {
+        let start = "GET / HTTP/1.1\r\nHost: a\r\nLong: ";
+        let end = "\r\nLast: value\r\n\r\n";
+        let long = "x".repeat(MAX_INPUT - start.len() - end.len());
+        let bytes = format!("{start}{long}{end}").into_bytes();
+        let mut room = [const { MaybeUninit::uninit() }; 8];
+        let head = parse_head(&bytes, &mut room).unwrap().unwrap();
+        assert_eq!(head.len, MAX_INPUT);
+        let request = Request::new(&head, &bytes, b"");
+        assert_eq!(request.header("long"), Some(&*long));
+        assert_eq!(request.header("last"), Some("value"));
     }
 
     fn get(target: &str) -> Request {
