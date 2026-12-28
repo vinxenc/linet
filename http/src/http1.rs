@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use httpdate::HttpDate;
 use linet_core::StatusCode;
+use linet_core::header::CONTENT_TYPE;
 use linet_h1::{Body, CONTINUE, Chunked, ChunkedError, Error, ResponseHead, parse_head};
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
@@ -542,12 +543,15 @@ fn write_response(
 ) {
     // The client does not expect a body after these, and would read it as the next answer.
     let bodyless = [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&response.status);
+    let headers = response.headers.as_slice();
+    let has_type = headers.iter().any(|(name, _)| name == CONTENT_TYPE);
     let head = ResponseHead {
         status: response.status,
         date,
-        content_type: response.content_type,
+        content_type: (!has_type).then_some(response.content_type),
         content_length: (!bodyless).then_some(response.body.len()),
         connection,
+        headers,
     };
     head.write_to(out);
     if with_body && !bodyless {
@@ -958,6 +962,41 @@ mod tests {
             assert_eq!(got, length, "{output}");
             assert_eq!(body.len().to_string(), length.unwrap_or("0"), "{output}");
         }
+    }
+
+    #[test]
+    fn headers_of_a_handler() {
+        let mut app = crate::App::new();
+        app.get("/", async |_, res| {
+            let res = res.header("Content-Type", "text/html");
+            res.header("X-A", "1").header("X-A", "2").send("<p>")
+        });
+        app.get("/empty", async |_, res| {
+            res.status(204).header("X-A", "3").end()
+        });
+        app.get("/bad", async |_, res| {
+            res.header("X-A", "4\r\nX-B: 5").send("not sent")
+        });
+        let http = Http1::new(app.into_handler());
+        let get = |method, path| {
+            let mut io = fake_io(usize::MAX);
+            io.input = format!("{method} {path} HTTP/1.1\r\nHost: a\r\n\r\n").into_bytes();
+            http.handler().on_data(&mut io);
+            let output = String::from_utf8(io.output).unwrap();
+            // The time is the only part that changes.
+            let lines = output.split("\r\n").filter(|l| !l.starts_with("Date: "));
+            lines.collect::<Vec<_>>().join("|")
+        };
+        let head = "HTTP/1.1 200 OK|Content-Length: 3|content-type: text/html|x-a: 1|x-a: 2||";
+        assert_eq!(get("GET", "/"), format!("{head}<p>"));
+        assert_eq!(get("HEAD", "/"), head);
+        let empty = get("GET", "/empty");
+        assert!(empty.starts_with("HTTP/1.1 204 No Content|"), "{empty}");
+        assert!(empty.ends_with("|x-a: 3||"), "{empty}");
+        // The panic becomes a 500 that has nothing of the bad header.
+        let bad = get("GET", "/bad");
+        assert!(bad.starts_with("HTTP/1.1 500 "), "{bad}");
+        assert!(!bad.to_lowercase().contains("x-"), "{bad}");
     }
 
     #[test]
