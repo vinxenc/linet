@@ -39,10 +39,9 @@ older: linet had no bodies, timeouts or async handlers yet.
 
 What the tables show:
 
-- **1 CPU, without pipelining:** linet is first, 21% ahead of hyper. It is 3% ahead of uWebSockets, which is
+- **1 CPU, without pipelining:** linet is first, 19% ahead of hyper. It is 2% ahead of uWebSockets, which is
   within the spread of the runs.
-- **1 CPU, with pipelining:** linet is first, 30% ahead of uWebSockets and 88% ahead of hyper. `wrk` was
-  close to its maximum.
+- **1 CPU, with pipelining:** linet is first, 21% ahead of uWebSockets and 77% ahead of hyper.
 - **2 CPUs:** linet is first in both, but only 3% ahead of uWebSockets without pipelining. With pipelining it
   used only 173% of its 200%, so its number is a lower bound.
 - With 2 CPUs every server had runs far slower than its others. The cause is not known.
@@ -56,14 +55,14 @@ and by up to 7% with 2 CPUs:
 | No second read per request, input not copied | 772052 (+30%) | 6491208 (+1%) | 1084479 (+12%) | 7773093 (+1%) |
 | `httparse` instead of our own parser | 705771 (-9%) | 6542409 (+1%) | 1088279 (0%) | 7704354 (-1%) |
 | Bodies, timeouts, async handlers, owned `Request`, `App` (8c93d31) | 593645 (-16%) | 3365058 (-49%) | – | – |
-| Four optimizations (fd21c11) | 691323 (+16%) | 5220171 (+55%) | – | – |
+| Three optimizations (40abfe0) | 679659 (+14%) | 4905924 (+46%) | – | – |
 
 The row of `httparse` also changed how linet is built (the `hello` example). Built in the same way and run in
 turns, `httparse` costs about 6% with 1 CPU without pipelining, and nothing with it. Not filling the
 header array first (`parse_with_uninit_headers`) would win back 2 to 3%; linet does that since
 2026-12-28.
 
-The four optimizations one by one (2026-12-28). CPU time of the server per request, median and range of 5
+The optimizations one by one (2026-12-28). CPU time of the server per request, median and range of 5
 runs of 1s in turns, 1 CPU, 64 connections, `wrk` with 2 threads on the other 3 CPUs:
 
 | linet | No pipelining | Pipelining 16 |
@@ -73,7 +72,7 @@ runs of 1s in turns, 1 CPU, 64 connections, `wrk` with 2 threads on the other 3 
 | 1. Look up the bytes of `Host` in a table | 1576 ns (1566 – 1590) | 224 ns (222 – 224) |
 | 2. Let a timer fire early instead of moving it | 1531 ns (1505 – 1543) | 263 ns (260 – 264) |
 | 3. `Content-Length` without `write!` | 1456 ns (1448 – 1471) | 201 ns (199 – 205) |
-| 4. One allocation for the head and the places of its headers | 1450 ns (1447 – 1469) | 193 ns (191 – 197) |
+| Tried, not kept: one allocation for the head and the places of its headers | 1450 ns (1447 – 1469) | 193 ns (191 – 197) |
 
 Row 2 is slower with pipelining only because of `write!`, which row 3 removes: in some builds it takes 37 ns
 more, whatever the change was. The same made the first optimization look better than it is.
@@ -111,7 +110,7 @@ range of 5 runs of 2s in turns, 64 connections:
 | `Host` only, pipelining 16 | 251 ns (246 – 255) | 264 ns (260 – 265), +5% |
 | 13 headers | 1868 ns (1839 – 1930) | 1891 ns (1879 – 1903), +1%, within the spread |
 
-- 1 CPU: date 2026-12-28, linet fd21c11, Docker host with 4 CPUs and 8004 MiB
+- 1 CPU: date 2026-12-28, linet 40abfe0, Docker host with 4 CPUs and 8004 MiB
 - 2 CPUs: date 2026-12-24, linet 4deed23, Docker host with 8 CPUs and 5992 MiB
 - Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
 - actix-web 4.24.2
@@ -124,21 +123,21 @@ range of 5 runs of 2s in turns, 64 connections:
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 691323 | 658328 – 697278 | 89 / 115 | 99% | 180% | 2 MiB | 0 |
-| hyper | 572471 | 571018 – 574312 | 107 / 138 | 100% | 163% | 3 MiB | 0 |
-| actix | 464418 | 460612 – 469939 | 133 / 181 | 100% | 140% | 4 MiB | 0 |
-| ntex | 471426 | 466517 – 475195 | 128 / 447 | 100% | 129% | 6 MiB | 0 |
-| uws | 668641 | 658880 – 672653 | 78 / 172 | 100% | 175% | 3 MiB | 0 |
+| linet | 679659 | 662361 – 688556 | 90 / 119 | 100% | 178% | 2 MiB | 0 |
+| hyper | 572416 | 557468 – 577799 | 108 / 180 | 100% | 161% | 3 MiB | 0 |
+| actix | 458879 | 435411 – 462262 | 134 / 176 | 100% | 140% | 4 MiB | 0 |
+| ntex | 472717 | 437570 – 480343 | 127 / 627 | 100% | 127% | 6 MiB | 0 |
+| uws | 664154 | 642644 – 670687 | 80 / 176 | 99% | 174% | 3 MiB | 0 |
 
 #### 1 CPU, 2 GiB RAM, pipelining 16 (wrk: 2 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 5220171 | 5133400 – 5249276 | – | 99% | 188% | 2 MiB | 0 |
-| hyper | 2770232 | 2744052 – 2782215 | – | 100% | 124% | 3 MiB | 0 |
-| actix | 1860027 | 1798065 – 1911851 | – | 100% | 82% | 5 MiB | 0 |
-| ntex | 2485621 | 2470983 – 2487095 | – | 100% | 85% | 6 MiB | 0 |
-| uws | 4030421 | 4019287 – 4058189 | – | 100% | 175% | 3 MiB | 0 |
+| linet | 4905924 | 4842222 – 4946424 | – | 100% | 184% | 2 MiB | 0 |
+| hyper | 2765662 | 2619960 – 2811361 | – | 99% | 123% | 3 MiB | 0 |
+| actix | 1857399 | 1812996 – 1949836 | – | 100% | 81% | 5 MiB | 0 |
+| ntex | 2446674 | 2340589 – 2511139 | – | 99% | 87% | 6 MiB | 0 |
+| uws | 4046236 | 3989094 – 4058557 | – | 100% | 175% | 3 MiB | 0 |
 
 #### 2 CPUs, 4 GiB RAM, pipelining 1 (wrk: 4 threads)
 
