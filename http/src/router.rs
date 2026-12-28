@@ -1,7 +1,7 @@
 pub use matchit::Params;
 
 /// The method of routes for all methods. No request has it: a method is never empty.
-const ALL: &str = "";
+pub(crate) const ALL: &str = "";
 
 /// Finds what is registered for a method and path, with the path syntax of Express. `T` is what a
 /// route leads to, usually a handler.
