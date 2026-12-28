@@ -62,7 +62,7 @@ enum Timer {
         /// In `Worker::timers`. Due at `deadline` or before; then it starts again. To move it
         /// whenever the timeout starts again, so for every request, took 94 ns.
         entry: delay_queue::Key,
-        /// In the time of `Worker::now`.
+        /// In ms after `Worker::start`: see `millis_since`.
         deadline: u32,
     },
 }
