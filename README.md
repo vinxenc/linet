@@ -53,7 +53,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [x] Move a timer only when it fires too early, not at every request (`Timer` in the worker): saved 94 ns without pipelining. The deadline fits into the entry of the timer, so a connection needs no more space.
 - [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Not measured.
 - [ ] Errors and middleware made each request to an `App` about 18 ns (9%) slower, also if it uses neither (209 → 227 ns). The cause is not found: leaving out `locals`, the kept headers and the `Rc` for `on_error` did not bring it back. Used, a sync middleware adds about 4 ns, one that sets a header about 130 ns (about 70 of them for the header itself), and an async one about 43 ns.
-- [ ] `itoa` for `Content-Length` (`ResponseHead::write_to`): saves 4 ns. It is in `Cargo.lock` already.
+- [x] `Content-Length` without `write!` (`ResponseHead::write_to`): `format_into` of `std` saves 20 ns. In some builds `write!` took 37 ns more, spent on a single load in `default_write_fmt`, and any change of the code around it could switch that on or off. That made `Res::header` look slow, which had added only 12 instructions per request. So avoid `write!` for every request.
 
 ---
 
