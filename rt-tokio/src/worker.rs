@@ -14,9 +14,11 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::time::Instant;
 use tokio_util::time::{DelayQueue, delay_queue};
 
 use crate::Conn;
+use crate::conn::MAX_TIMEOUT;
 
 /// Never a connection: that would need 2^32 of them open at once.
 const LISTENER: Token = Token(usize::MAX);
@@ -50,8 +52,19 @@ struct Slot {
     overdue: bool,
     /// A waker of this connection was woken: tell the handler in the next `drive`.
     woken: bool,
-    /// The connection's entry in `Worker::timers`.
-    timer: Option<delay_queue::Key>,
+    timer: Timer,
+}
+
+/// The timeout of a connection, or the time it has to linger.
+enum Timer {
+    Off,
+    On {
+        /// In `Worker::timers`. Due at `deadline` or before; then it starts again. To move it
+        /// whenever the timeout starts again, so for every request, took 94 ns.
+        entry: delay_queue::Key,
+        /// In ms after `Worker::start`: see `millis_since`.
+        deadline: u32,
+    },
 }
 
 /// Budget per connection, generation included; the handler's own data comes on top. The socket
@@ -90,6 +103,7 @@ struct Worker<F> {
     woken: UnboundedReceiver<Arc<ConnWaker>>,
     /// To be cloned for each waker.
     waker: UnboundedSender<Arc<ConnWaker>>,
+    start: Instant,
     rbuf: Box<[u8]>,
     wm: Watermarks,
     new_handler: F,
@@ -178,6 +192,7 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             timers: DelayQueue::new(),
             woken,
             waker,
+            start: Instant::now(),
             rbuf: vec![0; READ_BUF].into(),
             wm,
             new_handler,
@@ -250,7 +265,17 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             let Some(slot) = self.conns.get_mut(handle) else {
                 continue;
             };
-            slot.timer = None;
+            if let Timer::On { deadline, .. } = slot.timer {
+                let left = until(deadline, millis_since(self.start));
+                if left > 0 {
+                    let entry = self
+                        .timers
+                        .insert(handle, Duration::from_millis(left.into()));
+                    slot.timer = Timer::On { entry, deadline };
+                    continue;
+                }
+            }
+            slot.timer = Timer::Off;
             if slot.lingering {
                 self.close(handle);
                 continue;
@@ -302,7 +327,7 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             lingering: false,
             overdue: false,
             woken: false,
-            timer: None,
+            timer: Timer::Off,
         });
         if let Some(Slot { conn, handler, .. }) = self.conns.get_mut(handle) {
             handler.on_open(&mut conn.io(self.wm, &[], &|| waker(&self.waker, handle)));
@@ -390,9 +415,22 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             timeout = Some(LINGER);
         }
         if let Some(after) = timeout {
-            match &slot.timer {
-                Some(timer) => self.timers.reset(timer, after),
-                None => slot.timer = Some(self.timers.insert(handle, after)),
+            let now = millis_since(self.start);
+            let deadline = now.wrapping_add(after.as_millis() as u32);
+            match &mut slot.timer {
+                Timer::On {
+                    entry,
+                    deadline: old,
+                } => {
+                    if until(deadline, now) < until(*old, now) {
+                        self.timers.reset(entry, after);
+                    }
+                    *old = deadline;
+                }
+                Timer::Off => {
+                    let entry = self.timers.insert(handle, after);
+                    slot.timer = Timer::On { entry, deadline };
+                }
             }
         }
         if reads == READS_CAP {
@@ -408,12 +446,23 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     /// Forgets a connection. Dropping its socket closes it, which also ends its registration.
     fn close(&mut self, handle: Handle) {
         if let Some(mut slot) = self.conns.remove(handle) {
-            if let Some(timer) = &slot.timer {
-                self.timers.remove(timer);
+            if let Timer::On { entry, .. } = &slot.timer {
+                self.timers.remove(entry);
             }
             slot.handler.on_close();
         }
     }
+}
+
+/// Starts at 0 again after 49 days, so only `until` may compare two of them.
+fn millis_since(start: Instant) -> u32 {
+    start.elapsed().as_millis() as u32
+}
+
+/// How long it is from `now` to `deadline`, 0 if that is over. Right for up to `MAX_TIMEOUT`.
+fn until(deadline: u32, now: u32) -> u32 {
+    let left = deadline.wrapping_sub(now);
+    if left > MAX_TIMEOUT { 0 } else { left }
 }
 
 fn waker(woken: &UnboundedSender<Arc<ConnWaker>>, handle: Handle) -> Waker {
@@ -696,9 +745,11 @@ mod tests {
                 worker.wake(handle, Readiness::READABLE, false);
                 let slot = worker.conns.get_mut(handle).unwrap();
                 slot.lingering = lingering;
-                worker
-                    .timers
-                    .reset(slot.timer.as_ref().unwrap(), Duration::ZERO);
+                let Timer::On { entry, deadline } = &mut slot.timer else {
+                    panic!("`on_open` has set a timeout");
+                };
+                worker.timers.reset(entry, Duration::ZERO);
+                *deadline = millis_since(worker.start);
                 sleep(Duration::from_millis(5)).await; // timers count in ms
                 worker.collect(&mut Context::from_waker(Waker::noop()));
                 assert_eq!(timed.0.get(), 0, "it still has work");
@@ -711,6 +762,20 @@ mod tests {
                     "{bytes:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn deadlines_work_when_the_clock_starts_again() {
+        for (deadline, now, left) in [
+            (5, 5, 0),
+            (6, 5, 1),
+            (5, 6, 0),
+            (3, u32::MAX, 4),
+            (u32::MAX, 3, 0),
+            (4 + MAX_TIMEOUT, 4, MAX_TIMEOUT),
+        ] {
+            assert_eq!(until(deadline, now), left, "{deadline} {now}");
         }
     }
 
@@ -841,7 +906,8 @@ mod tests {
         assert_eq!(echo.closed.get(), 1);
     }
 
-    /// Gives each connection `TIMEOUT` from its start, and again after bytes that are not `x`.
+    /// Gives each connection `TIMEOUT` from its start, and again after bytes that are not `x`;
+    /// after `soon` only a part of it.
     /// At the timeout it says so and closes.
     #[derive(Clone, Default)]
     struct Timed(Rc<Cell<usize>>);
@@ -856,6 +922,7 @@ mod tests {
         fn on_data(&mut self, io: &mut dyn IoContext) {
             match io.read_buf() {
                 b"x" => {}
+                b"soon" => io.set_timeout(TIMEOUT / 10),
                 b"large" => io.write(&vec![b'l'; LARGE]),
                 _ => io.set_timeout(TIMEOUT),
             }
@@ -924,6 +991,21 @@ mod tests {
             assert_eq!(&got, b"timeout");
             assert!(last.elapsed() < TIMEOUT * 2 / 3, "a byte moved it");
             assert_eq!(read_all(&mut moved).await, b"timeout");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_shorter_timeout_counts_at_once() {
+        with_timeouts(async |addr| {
+            let start = Instant::now();
+            let mut client = Client::connect(addr).await.unwrap();
+            client.write_all(b"soon").await.unwrap();
+            assert_eq!(read_all(&mut client).await, b"timeout");
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "the first one was still in force"
+            );
         })
         .await;
     }

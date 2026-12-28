@@ -10,27 +10,28 @@ set -euo pipefail
 
 RUNS=${RUNS:-5} SECS=${SECS:-2} LIMITS=${LIMITS:-1:2 2:4} # CPUs:GiB
 CONNS=64
+LOADS="1 16 browser"
 . "$(dirname "$0")/common.sh"
 
-# In the wrk container, where process 1 is the server. Prints one line per pipelining depth:
-# server, depth, requests/s, p50 and p99 in µs, failed, server CPU %, wrk CPU %, peak RSS in MiB.
+# In the wrk container, where process 1 is the server. Prints one line per load of pipeline.lua:
+# server, load, requests/s, p50 and p99 in µs, failed, server CPU %, wrk CPU %, peak RSS in MiB.
 load() {
-    local server=$1 threads=$2 depth before start
+    local server=$1 threads=$2 load before start
     wait_ready "$server"
     TIMEFORMAT='wrk-time %R %U %S'
-    for depth in 1 16; do
+    for load in $LOADS; do
         local wrk=(wrk -t"$threads" -c$CONNS --latency -s /src/benchmark/pipeline.lua)
-        "${wrk[@]}" -d1s http://127.0.0.1:8080/ -- $depth >/dev/null # warm up
+        "${wrk[@]}" -d1s http://127.0.0.1:8080/ -- $load >/dev/null # warm up
         before=$(awk '{ print $14 + $15 }' /proc/1/stat) start=$(date +%s%N)
-        { time "${wrk[@]}" -d"${SECS}s" http://127.0.0.1:8080/ -- $depth; } >/tmp/out 2>&1
-        awk -v server="$server" -v depth=$depth -v ns=$(($(date +%s%N) - start)) \
+        { time "${wrk[@]}" -d"${SECS}s" http://127.0.0.1:8080/ -- $load; } >/tmp/out 2>&1
+        awk -v server="$server" -v load=$load -v ns=$(($(date +%s%N) - start)) \
             -v ticks=$(($(awk '{ print $14 + $15 }' /proc/1/stat) - before)) \
             -v rss="$(awk '/VmHWM/ { print $2 }' /proc/1/status)" '
             function us(t) { return t ~ /us$/ ? t + 0 : t ~ /ms$/ ? t * 1000 : t * 1000000 }
             $1 == "50%" { p50 = us($2) } $1 == "99%" { p99 = us($2) }
             /Socket errors|Non-2xx/ { failed = 1 } /Requests\/sec/ { rps = $2 }
             $1 == "wrk-time" { wrk = ($3 + $4) / $2 * 100 }
-            END { print server, depth, rps, p50, p99, failed + 0, ticks * 1e9 / ns, wrk, rss / 1024 }
+            END { print server, load, rps, p50, p99, failed + 0, ticks * 1e9 / ns, wrk, rss / 1024 }
         ' /tmp/out
     done
 }
@@ -71,18 +72,20 @@ for limit in $LIMITS; do
         done
     done
 
-    for depth in 1 16; do
+    for load in $LOADS; do
         echo
-        echo "**$cpus CPU, $gib GiB RAM, pipelining $depth** (wrk: $((2 * cpus)) threads)"
+        what="pipelining $load"
+        [ $load != browser ] || what="13 headers"
+        echo "**$cpus CPU, $gib GiB RAM, $what** (wrk: $((2 * cpus)) threads)"
         echo
         echo "| Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |"
         echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
         for server in "${SERVERS[@]}"; do
-            column() { awk -v s="$server" -v d=$depth -v c="$1" '$1 == s && $2 == d { print $c }' "$results" | sort -n; }
+            column() { awk -v s="$server" -v l=$load -v c="$1" '$1 == s && $2 == l { print $c }' "$results" | sort -n; }
             median() { column "$1" | awk '{ v[NR] = $1 } END { printf "%.0f", v[int((NR + 1) / 2)] }'; }
             # The percentiles of wrk are wrong with pipelining: it drops samples.
             latency=–
-            [ $depth != 1 ] || latency="$(median 4) / $(median 5)"
+            [ $load = 16 ] || latency="$(median 4) / $(median 5)"
             printf '| %s | %.0f | %.0f – %.0f | %s | %s%% | %s%% | %s MiB | %s |\n' "$server" \
                 "$(median 3)" "$(column 3 | head -1)" "$(column 3 | tail -1)" "$latency" \
                 "$(median 7)" "$(median 8)" "$(median 9)" "$(column 6 | awk '{ n += $1 } END { print n }')"

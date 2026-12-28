@@ -50,10 +50,11 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [ ] Benchmark a handler that waits. `hello` is done at the first poll, so nothing measures the path of `on_wake`. Do this before the next two.
 - [ ] One waker per connection instead of one per request that waits (`Http1::start`): saves up to 22 ns, but the connection has to keep it.
 - [ ] Keep the box of a handler that is still waiting (`Http1::resume`), instead of a new one after every poll. Not measured on its own.
-- [ ] Move a timer only when it fires too early, not at every request (`Worker::drive`): `DelayQueue::reset` takes 51 ns, but the deadline still needs `Instant::now` (16 ns) and space in the `Slot`.
-- [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Not measured.
+- [x] Move a timer only when it fires too early, not at every request (`Timer` in the worker): saved 94 ns without pipelining. The deadline fits into the entry of the timer, so a connection needs no more space.
+- [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Estimate, not measured: 15 ns, which is about 5% with pipelining and 1% without. Try it on a copy first.
 - [ ] Errors and middleware made each request to an `App` about 18 ns (9%) slower, also if it uses neither (209 → 227 ns). The cause is not found: leaving out `locals`, the kept headers and the `Rc` for `on_error` did not bring it back. Used, a sync middleware adds about 4 ns, one that sets a header about 130 ns (about 70 of them for the header itself), and an async one about 43 ns.
-- [ ] `itoa` for `Content-Length` (`ResponseHead::write_to`): saves 4 ns. It is in `Cargo.lock` already.
+- [x] `Content-Length` without `write!` (`ResponseHead::write_to`): `format_into` of `std` saves 20 ns. In some builds `write!` took 37 ns more, spent on a single load in `default_write_fmt`, and any change of the code around it could switch that on or off. That made `Res::header` look slow, which had added only 12 instructions per request. So avoid `write!` for every request.
+- [x] `&` instead of `&&` in the search for a bare LF (`has_bare_lf`), so that the compiler can vectorize it: a request with the 13 headers of a browser takes 24% less CPU time. The benchmark did not show the problem, because it sent only `Host`; now it has such a load too.
 
 ---
 

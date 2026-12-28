@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::fmt::NumBuffer;
 
 use linet_core::{HeaderName, HeaderValue, StatusCode};
 
@@ -47,7 +47,10 @@ impl ResponseHead<'_> {
             out.extend_from_slice(content_type.as_bytes());
         }
         if let Some(length) = self.content_length {
-            write!(out, "\r\nContent-Length: {length}").expect("writing to a Vec cannot fail");
+            out.extend_from_slice(b"\r\nContent-Length: ");
+            // Not `write!`: it took 20 ns, and in some builds 37 more, depending on the code around
+            // it.
+            out.extend_from_slice(length.format_into(&mut NumBuffer::new()).as_bytes());
         }
         if let Some(connection) = self.connection {
             out.extend_from_slice(b"\r\nConnection: ");
