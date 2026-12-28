@@ -674,6 +674,9 @@ mod tests {
             app.get("/own/503", async |_, _| {
                 Err(HttpError::new(503, "a secret"))
             });
+            app.get("/own/600", async |_, _| {
+                Err(HttpError::new(600, "a secret"))
+            });
             app
         }
         let expected = [
@@ -682,6 +685,8 @@ mod tests {
             ("/io", 500, "Internal Server Error", "500 a secret"),
             ("/own", 404, "no such post", "404 no such post"),
             ("/own/503", 503, "Service Unavailable", "503 a secret"),
+            // Not a status that exists, so it has no name.
+            ("/own/600", 600, "", "600 a secret"),
             // Not an error.
             ("/none", 404, "Not Found", "Not Found"),
         ];

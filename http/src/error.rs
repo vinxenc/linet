@@ -73,7 +73,7 @@ impl HttpError {
     /// The answer without an `on_error`.
     pub(crate) fn answer(self, res: Res) -> Sent {
         let status = self.0.status;
-        let text = if status.is_server_error() {
+        let text = if status.as_u16() >= 500 {
             // Not for the client: it may tell about the inside of the application. Like a panic,
             // it must not get lost. `Debug` keeps a line break in a text from faking a line.
             eprintln!("{status}: {:?}", self.0.source);

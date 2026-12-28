@@ -612,7 +612,7 @@ let server = express(|w: &mut WorkerCtx| async move {      // runs once per work
     let mut app = App::with_state(Db::connect(&url, w.db_conns()).await?);
     app.use_(json(1 << 20));                                  // like express.json()
 
-    app.get("/posts/:id", |req: Req, res: Res| async move {
+    app.get("/posts/:id", async |req, res| {
         let id = parse_id(req.param("id"))?;                   // percent-decoded
         Ok(match req.state().post(id).await? {
             Some(p) => res.json(&json!({ "post": p })),
@@ -624,14 +624,14 @@ let server = express(|w: &mut WorkerCtx| async move {      // runs once per work
 });
 server.workers(n).listen(3000);
 
-fn admin() -> Router {                                        // like express.Router()
+fn admin() -> Router<Db> {                                    // like express.Router()
     let mut admin = Router::new();
     admin.use_(auth);                                         // for the routes below
     admin.get("/stats", stats);
     admin
 }
 
-async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
+async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpError> {
     let user = verify_jwt(req.header("authorization"))?;      // error -> 401 via on_error
     req.locals.insert(user);                                  // like req.user = ...
     next.run(req, res).await

@@ -17,6 +17,10 @@ pub struct Next<S = ()>(Endpoint<S>);
 impl<S> Next<S> {
     /// Goes on, and gives back the answer or the error of what comes after. Both can be looked at
     /// or replaced; return an error to leave it to [`App::on_error`](crate::App::on_error).
+    ///
+    /// The answer to an error that this middleware makes itself, also in place of another one, has
+    /// only the headers that `res` had when it came here. So add a middleware whose headers
+    /// must be on every answer, as for CORS, before those that replace errors.
     pub fn run(self, req: Req<S>, res: Res) -> impl Future<Output = Result<Sent, HttpError>> {
         (self.0)(req, res)
     }
