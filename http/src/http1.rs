@@ -545,7 +545,10 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             }
             // Without the last chunk, so that the client does not take this for the whole body.
             Some(Ok(Err(error))) => {
-                eprintln!("a streamed body is incomplete: {:?}", error.source());
+                // The error is of the application too. Dropped on its own: a panic during another
+                // one would end the process.
+                caught(|| eprintln!("a streamed body is incomplete: {:?}", error.source()));
+                caught(|| drop(error));
                 Some(Stop::Close)
             }
             None => Some(Stop::Close),
@@ -1600,6 +1603,31 @@ mod tests {
             http.handler().on_data(&mut io);
             assert!(sent(&mut io).starts_with(&format!("HTTP/1.1 {line}")));
         }
+    }
+
+    #[test]
+    fn a_panic_of_the_error_of_a_stream_goes_no_further() {
+        struct Bad(#[expect(dead_code, reason = "panics when it is dropped")] Bomb);
+
+        impl std::fmt::Debug for Bad {
+            fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result {
+                panic!("a panic for the test");
+            }
+        }
+
+        impl std::fmt::Display for Bad {
+            fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result {
+                Ok(())
+            }
+        }
+
+        impl std::error::Error for Bad {}
+
+        let http = Http1::new(|_| ready(Response::stream(async |_| Err(Bad(Bomb).into()))));
+        let mut io = fake_io(usize::MAX);
+        io.input = get("/").into();
+        http.handler().on_data(&mut io);
+        assert_eq!((sent(&mut io).as_str(), io.closing), (STREAM_HEAD, true));
     }
 
     /// Answers `/stream` with a body that sends what comes through the gate, each part twice, until
