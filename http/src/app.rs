@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::message::{FORM, Headers};
 use crate::middleware::{Answer, Endpoint, Layer, endpoint, layer, stack, sync_layer};
 use crate::route_table::ALL;
-use crate::{Flow, HttpError, Locals, Next, Request, Response, RouteTable};
+use crate::{Body, BodyWriter, Flow, HttpError, Locals, Next, Request, Response, RouteTable};
 
 /// An application in the style of Express: handlers by method and path, and the state they
 /// share. Create one per worker, so that the state needs no lock.
@@ -563,8 +563,39 @@ impl Res {
         Sent(Response {
             status: self.status,
             content_type: "application/json; charset=utf-8",
-            body: body.into(),
+            body: Body::Full(body.into()),
             headers: self.headers,
+        })
+    }
+
+    /// Sends a body that `write` makes while it is sent, for one that is large or not known yet.
+    /// Set its `Content-Type` with [`header`](Self::header).
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// app.get("/numbers", async |_, res| {
+    ///     let res = res.header("Content-Type", "text/csv");
+    ///     res.stream(async |body| {
+    ///         for n in 0..1_000_000 {
+    ///             body.write(format!("{n}\n")).await; // waits for a slow client
+    ///         }
+    ///         Ok(())
+    ///     })
+    /// });
+    /// ```
+    ///
+    /// What it uses of the handler must be moved into it: `async move |body| ...`.
+    ///
+    /// The handler is done at once, and so are the middleware: `write` runs after them. An error in
+    /// it does not go to [`App::on_error`], as the head is on its way: see [`Response::stream`].
+    pub fn stream<F>(self, write: F) -> Sent
+    where
+        F: AsyncFnOnce(&mut BodyWriter) -> Result<(), HttpError> + 'static,
+    {
+        Sent(Response {
+            status: self.status,
+            headers: self.headers,
+            ..Response::stream(write)
         })
     }
 
@@ -616,7 +647,7 @@ mod tests {
         target: &str,
     ) -> (u16, String) {
         let response = respond(app, method, target);
-        let body = str::from_utf8(&response.body).unwrap();
+        let body = str::from_utf8(response.body.bytes()).unwrap();
         let kind = response.content_type.split(';').next().unwrap();
         (response.status.as_u16(), format!("{kind}: {body}"))
     }
@@ -781,7 +812,7 @@ mod tests {
             ),
         ] {
             let response = respond_to(&app, "POST", "/", header, body);
-            let text = str::from_utf8(&response.body).unwrap();
+            let text = str::from_utf8(response.body.bytes()).unwrap();
             let case = format!("{header} {}: {text}", body.escape_ascii());
             assert_eq!(response.status, status, "{case}");
             assert!(text.starts_with(expected), "{case}");
@@ -927,7 +958,7 @@ mod tests {
             ("POST", "/form/name", "X-A: b", "name=a", 200, "None"),
         ] {
             let response = respond_to(&app, method, target, header, body.as_bytes());
-            let text = str::from_utf8(&response.body).unwrap();
+            let text = str::from_utf8(response.body.bytes()).unwrap();
             let case = format!("{method} {target} {header} {body}: {text}");
             assert_eq!(response.status, status, "{case}");
             assert!(text.starts_with(expected), "{case}");
@@ -1183,7 +1214,7 @@ mod tests {
         ] {
             let response = respond(&app, method, target);
             assert_eq!(response.status, status, "{method} {target}");
-            assert_eq!(response.body, body.as_bytes(), "{method} {target}");
+            assert_eq!(response.body.bytes(), body.as_bytes(), "{method} {target}");
             assert_eq!(traced(&response), expected, "{method} {target}");
         }
     }

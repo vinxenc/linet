@@ -17,6 +17,7 @@ linet-io = { git = "https://github.com/vinxenc/linet" }
 linet-rt-tokio = { git = "https://github.com/vinxenc/linet" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["time"] } # for the example with a timer
 ```
 
 ```rust,no_run
@@ -124,13 +125,44 @@ fn routes(app: &mut App) {
 ## Answering
 
 `res.status(code)` and `res.header(name, value)` prepare the answer; `res.send(text)`,
-`res.json(&value)` and `res.end()` send it. These use up `res` and return a `Sent`, which the handler
-must return: one that sends nothing, or twice, does not compile.
+`res.json(&value)`, `res.stream(...)` and `res.end()` send it. These use up `res` and return a `Sent`,
+which the handler must return: one that sends nothing, or twice, does not compile.
 
 - `send` is plain text, not HTML. For HTML, set the `Content-Type` with `header`.
 - A second header with the same name does not replace the first, except for `Content-Type`.
 - `Content-Length`, `Transfer-Encoding`, `Connection` and `Date` are set by the server only. Setting one,
   or a name or value that is not valid, panics.
+
+### Streaming
+
+`res.stream` sends a body that is large, or not known yet, while it is written:
+
+```rust
+use std::time::Duration;
+
+use linet_http::App;
+
+fn routes(app: &mut App) {
+    app.get("/count/:to", async |req, res| {
+        let to: u32 = req.param("to").unwrap_or_default().parse()?;
+        let res = res.header("Content-Type", "text/plain");
+        Ok(res.stream(async move |body| {
+            for n in 1..=to {
+                body.write(format!("{n}\n")).await; // waits while the client is slow
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        }))
+    });
+}
+```
+
+- The handler and the middleware are done before the body is written. An error in the body comes too
+  late for `on_error`: it goes to stderr, and the connection is closed without the end of the body, so
+  the client sees that something is missing (except over HTTP/1.0, which has no way to tell).
+- `handler_timeout` does not count for the body. But the connection is closed if nothing is written
+  for `idle_timeout` (75 s), so send something now and then, as for server-sent events.
+- Writes in a row go out together. For `HEAD`, 204 and 304 the body does not run.
 
 ## Errors
 
@@ -229,7 +261,7 @@ fn routes(app: &mut App) {
 | `head_timeout` | 10 s | 408 |
 | `body_timeout` | 30 s | 408 |
 | `handler_timeout` | 60 s | 503, and the handler is dropped where it waits |
-| `idle_timeout` | 75 s | The connection is closed |
+| `idle_timeout` | 75 s | The connection is closed, also in the middle of a stream |
 
 ```rust
 use linet_http::{App, Config, Http1};
@@ -252,6 +284,7 @@ SIGTERM and Ctrl-C.
 - Middleware of a router does not run for a path without a route.
 - There is no `app.get(path, auth, handler)`: put the route on a `Router` with that middleware.
 - `on_error` gets no request.
+- There is no `res.write()`: a body in parts is written inside `res.stream(...)`.
 
 ## Roadmap
 
@@ -260,7 +293,7 @@ SIGTERM and Ctrl-C.
 - [x] **M2** Request bodies, limits, timeouts
 - [ ] **M3** Framework API
   - [x] Routes, `Router`, typed requests, errors, middleware, graceful stop
-  - [ ] Streaming response bodies
+  - [x] Streaming response bodies
   - [ ] `Upgrade` hook, for WebSocket later
   - [ ] Plugins in a crate of their own: CORS and logger
   - [ ] Validation, and an example with JWT

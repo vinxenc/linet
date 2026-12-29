@@ -5,6 +5,8 @@ use linet_core::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, DATE, TRANSFE
 use linet_core::{HeaderName, HeaderValue, StatusCode};
 use linet_h1::Head;
 
+use crate::{Body, BodyStream, BodyWriter, HttpError};
+
 /// The type of the body that an HTML form sends, unless it has files.
 pub(crate) const FORM: &str = "application/x-www-form-urlencoded";
 
@@ -133,14 +135,14 @@ impl Request {
     }
 }
 
-/// An answer whose body is in memory. `Date`, `Content-Length` and `Connection` are added
-/// when it is sent. Start from [`text`](Self::text) and change what is different.
+/// An answer. `Date`, `Connection` and the header about the length of the body are added when it is
+/// sent. Start from [`text`](Self::text) or [`stream`](Self::stream) and change what is different.
 pub struct Response {
     /// The body is left out for 204 and 304. 1xx is no answer and becomes 500.
     pub status: StatusCode,
     /// Sent unless a `Content-Type` is added with [`header`](Self::header).
     pub content_type: &'static str,
-    pub body: Cow<'static, [u8]>,
+    pub body: Body,
     pub(crate) headers: Headers,
 }
 
@@ -150,10 +152,33 @@ impl Response {
         Self {
             status: StatusCode::OK,
             content_type: "text/plain; charset=utf-8",
-            body: match body.into() {
+            body: Body::Full(match body.into() {
                 Cow::Borrowed(text) => text.as_bytes().into(),
                 Cow::Owned(text) => text.into_bytes().into(),
-            },
+            }),
+            headers: Headers::default(),
+        }
+    }
+
+    /// Status 200 with a body that `write` makes while it is sent, for one that is large or not
+    /// known yet. The `Content-Type` is `application/octet-stream`.
+    ///
+    /// `write` starts after the head is made, and runs like a handler: on the worker's thread, and
+    /// dropped where it waits if the connection breaks. It does not run for a `HEAD` request, or
+    /// with a status that has no body. `Config::handler_timeout` does not count for it, but the
+    /// connection is closed if nothing is written for `Config::idle_timeout`.
+    ///
+    /// If it returns an error or panics, it is too late for another answer. So the error goes to
+    /// stderr and the connection is closed without the end of the body, which tells the client that
+    /// something is missing. Not an HTTP/1.0 client: for that one, every body ends that way.
+    pub fn stream<F>(write: F) -> Self
+    where
+        F: AsyncFnOnce(&mut BodyWriter) -> Result<(), HttpError> + 'static,
+    {
+        Self {
+            status: StatusCode::OK,
+            content_type: "application/octet-stream",
+            body: Body::Stream(BodyStream::new(write)),
             headers: Headers::default(),
         }
     }

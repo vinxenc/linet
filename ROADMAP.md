@@ -22,7 +22,7 @@ Status: 2026-12-29. The plan was exported from the Claude Doc
 
 **Next: the rest of M3** (framework API, Express style), in this order. The details are in the checklist of M3 in section 3.
 
-1. Streaming response bodies: `res.stream(...)` with backpressure.
+1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
 2. `Upgrade` hook: `http` hands the connection to another `ConnectionHandler`.
 3. The `plugins` crate: `cors` and `logger`. Then a JWT guard as an example, and validation.
 4. Acceptance: the Feed API on this API.
@@ -47,7 +47,8 @@ M0 to M2 are done, except for the open items in their checklists. Try it: `cargo
 - [x] `req.param/query` read lazily from the `Request`. `param` searches the route again, so a request that does not ask for it pays nothing.
 - [x] `App`, `Req` and `Res` in `linet-http`, not in a crate of their own. `App::into_handler` gives `Http1` its function.
 - [x] Middleware, with an inline fast path (`app.use_sync`): no async mutex / spawn / yield in the API layer.
-- [ ] Later core mechanisms Express will need: streaming response bodies (SSE, `res.write`), configurable body limit and large bodies, configurable header count.
+- [x] Later core mechanisms Express will need: streaming response bodies (`res.stream`), configurable body limit and header count (`Config`).
+- [ ] Request bodies that are read while they arrive: now one is collected in memory, up to `Config::max_body`.
 - [ ] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs).
 
 **Optimizations to consider** (review of 2026-12-28; microbenchmarks on an Apple M2 without sockets, where one request takes about 170 ns). None is worth its code yet: measure with a real load first.
@@ -58,6 +59,7 @@ M0 to M2 are done, except for the open items in their checklists. Try it: `cargo
 - [x] Move a timer only when it fires too early, not at every request (`Timer` in the worker): saved 94 ns without pipelining. The deadline fits into the entry of the timer, so a connection needs no more space.
 - [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Estimate, not measured: 15 ns, which is about 5% with pipelining and 1% without. Try it on a copy first.
 - [ ] Errors and middleware made each request to an `App` about 18 ns (9%) slower, also if it uses neither (209 → 227 ns). The cause is not found: leaving out `locals`, the kept headers and the `Rc` for `on_error` did not bring it back. Used, a sync middleware adds about 4 ns, one that sets a header about 130 ns (about 70 of them for the header itself), and an async one about 43 ns.
+- [ ] Streaming bodies (2026-12-29) made a request to an `App` that does not stream about 10 ns (5%) slower without pipelining (193 → 203 ns), and 3 ns (2%) with it; `Http1` alone 1 and 3 ns. The size of `Response` is the same. Not the cause: inlining of the code for streams, or `catch_unwind` around the drop of a body.
 - [x] `Content-Length` without `write!` (`ResponseHead::write_to`): `format_into` of `std` saves 20 ns. In some builds `write!` took 37 ns more, spent on a single load in `default_write_fmt`, and any change of the code around it could switch that on or off. That made `Res::header` look slow, which had added only 12 instructions per request. So avoid `write!` for every request.
 - [x] `&` instead of `&&` in the search for a bare LF (`has_bare_lf`), so that the compiler can vectorize it: a request with the 13 headers of a browser takes 24% less CPU time. The benchmark did not show the problem, because it sent only `Host`; now it has such a load too.
 
@@ -547,13 +549,12 @@ On a shared VM, small differences measured by time are noise; instruction counts
 - The Feed spec answers `{"body":5}` with “body is required”; a typed `body: String` answers “malformed JSON body”. Use `Option<serde_json::Value>` plus a custom check where that matters, so `feed-express` keeps `body_json()` for now.
 - Global middleware does not run for unmatched paths (Express runs it).
 - Query arrays and nested objects (`a[]=1`, `a[b]=1`) are not supported; `serde_urlencoded` is flat (`serde_qs` would add them).
-- `Res` cannot set arbitrary headers or stream yet.
 
 **Next steps**
 
 - [ ] Find the \~300 extra instructions per request from the core split (`callgrind_annotate`).
 - [ ] A dedicated deserializer for `params_as` that reads the parameter spans directly, instead of building a form string.
-- [ ] `Res` headers and streaming (`write`, `on_writable`, cork).
+- [x] `Res` headers and streaming.
 - [ ] Decide the order of `json()` and auth against the Node reference.
 
 ### Milestone checklist
@@ -660,7 +661,11 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] `Req`: `locals`, one value of each type.
 - [x] `Res`: `status()`, `json()`, `send()`, `end()`. They return `Sent`, which holds the answer, and a handler must return it: so one that does not send fails to compile, and no `Drop` has to answer 500.
 - [x] `Res`: `header()`. Unlike in Express, a second header with the same name does not replace the first, except for `Content-Type`. A name or value that is not valid panics, so the answer is 500; so does a header that only the server sets (`Content-Length`, `Transfer-Encoding`, `Connection`, `Date`).
-- [ ] `Res`: streaming body with backpressure (`on_writable`) and cork.
+- [x] `Res`: streaming body, `res.stream(async |body| { body.write(..).await; Ok(()) })`, chunked. The handler returns its `Sent` at once and the body is written after it, so middleware and `on_error` work as before; with a `res.write()` as in Express, the head would be gone while middleware can still change the answer. The body gets its writer by reference, so it cannot leave it behind in a task that nobody stops.
+  - Backpressure: the body is not polled while output is queued, and `write` waits if 16 KiB are left from earlier calls. Cork: what is written between two waits is one chunk.
+  - An error or a panic closes the connection without the last chunk. HTTP/1.0 has no chunks: there the body ends with the connection.
+  - `handler_timeout` ends with the `Sent`. A stream that writes nothing for `idle_timeout` is cut off.
+  - [ ] A `Content-Length` for a stream of a known length, once files are served.
 - [x] Errors: handlers and middleware return `Sent` or `Result<Sent, HttpError>`. `?` makes a 500 of any error, `HttpError::new(status, source)` another status. `app.on_error(|error, res| ...)` makes the answer, which keeps the headers that middleware had set, except for `Content-Type`. It gets no `Req`, because the handler has used it up. Without it, a 4xx shows its text to the client, a 5xx goes to stderr.
 - [x] Middleware chain with ownership passing (`Next::run`) and the synchronous fast path; for every request (`use_`, `use_sync`), also without a route, and for the routes of a `Router` that are added after it. Unlike in Express, one of the app also runs for routes that were added before it.
 - [ ] `plugins` crate (`linet-plugins`, folder `plugins/`): optional middleware, not part of `http`. One crate with a module for each, using only the public API of `http`, so an application that does not depend on it pays nothing.
