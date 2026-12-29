@@ -1,18 +1,25 @@
-//! Routes, parameters, state, errors and middleware, with one worker per core:
+//! Routes, parameters, state, errors, middleware and a graceful stop, with one worker per core:
 //!
 //! ```sh
 //! cargo run --release -p linet-http --example app
 //! curl -i 'http://127.0.0.1:8080/hello/Ann?greeting=Good+morning'
 //! curl -i -X DELETE http://127.0.0.1:8080/count -H 'Authorization: Bearer secret'
+//! curl -i http://127.0.0.1:8080/slow # and meanwhile press Ctrl-C in the server: it still answers
 //! ```
 
 use std::cell::Cell;
+use std::time::Duration;
 use std::{io, thread};
 
 use linet_http::{App, Flow, Http1, HttpError, Router};
 use linet_io::Watermarks;
-use linet_rt_tokio::{bind, run, serve};
+use linet_rt_tokio::{bind, run, serve_until};
 use serde_json::json;
+use tokio::signal::ctrl_c;
+use tokio::signal::unix::{SignalKind, signal};
+
+/// For open requests after a signal. Less than the 10 s after which `docker stop` kills.
+const GRACE: Duration = Duration::from_secs(8);
 
 fn main() -> io::Result<()> {
     let workers = thread::available_parallelism()?;
@@ -47,10 +54,25 @@ fn main() -> io::Result<()> {
             let message = format!("{greeting}, {name}!");
             Ok(res.json(&json!({ "message": message, "count": count })))
         });
+        app.get("/slow", async |_, res| {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            res.send("done")
+        });
         app.use_path("/count", count());
         let http = Http1::new(app.into_handler());
-        serve(listener, Watermarks::default(), || http.handler()).await
+        // Every worker waits for the signal on its own. `run` returns after the last one.
+        let (wm, stop) = (Watermarks::default(), told_to_stop());
+        serve_until(listener, wm, || http.handler(), stop, GRACE).await
     })
+}
+
+/// Ctrl-C, or SIGTERM as from `kill` and `docker stop`.
+async fn told_to_stop() {
+    let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM can be handled");
+    tokio::select! {
+        _ = terminate.recv() => {}
+        result = ctrl_c() => result.expect("Ctrl-C can be handled"),
+    }
 }
 
 /// Routes for `/count`, as they could be in a module of their own.

@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~route table~~ (`linet_http::RouteTable`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, ~~errors with `?` and `app.on_error`~~ (`linet_http::HttpError`), ~~middleware~~ (`app.use_`), ~~routers~~ (`linet_http::Router`, `app.use_path`). What is left is in the checklist of M3 in section 3. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
+**Next: M3** (framework API, Express style), in this order: ~~route table~~ (`linet_http::RouteTable`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, ~~errors with `?` and `app.on_error`~~ (`linet_http::HttpError`), ~~middleware~~ (`app.use_`), ~~routers~~ (`linet_http::Router`, `app.use_path`), ~~graceful shutdown~~ (`linet_rt_tokio::serve_until`). What is left is in the checklist of M3 in section 3. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -31,7 +31,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 - [x] Handler timeout: the handler is dropped and the answer is 503 (`Config::handler_timeout`).
 - [x] Keep-alive timeout, header read timeout from the first byte, and body read timeout from the end of the head (slowloris).
 - [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
-- [ ] Graceful shutdown on SIGTERM: stop accepting, drain with a deadline, close idle connections.
+- [x] Graceful shutdown: `serve_until` stops accepting, drains with a deadline and closes idle connections. The application says when, e.g. on SIGTERM as in `http/examples/app.rs`.
 - [ ] `AcceptPolicy` hook, `WorkerStats`, handler poll hook — each measured to cost nothing when unused.
 - [ ] Check the Feed API prototype's `drive` for the edge-triggered trap of step 3 (read paused at `WRITE_HIGH`, then fully flushed).
 
@@ -256,7 +256,7 @@ server.accept_policy(MaxConnections::new(50_000).then(AcceptRate::per_sec(2_000)
 - [x] Handler timeout on the timer wheel, answering 503. The handler is dropped, so no late answer can come.
 - [x] Header read timeout, counted from the first byte of a request, and body read timeout, counted from the end of the head.
 - [x] File-descriptor exhaustion: when `accept` fails with EMFILE/ENFILE, retry from a timer (the mio listener is edge-triggered and may not signal again).
-- [ ] Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests with a deadline, close idle connections.
+- [x] Graceful shutdown: stop accepting, drain in-flight requests with a deadline, close idle connections (`serve_until`, `ConnectionHandler::on_drain`). Waiting for SIGTERM is up to the application: tokio has that already.
 - [ ] `AcceptPolicy` hook, `WorkerStats`, and the handler poll hook, each measured to cost nothing when unused.
 
 ### Repository layout
@@ -292,7 +292,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 **Rules that keep it scalable**
 
 - **Dependencies point one way.** `framework` → `http`; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
-- **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_wake`, `on_timeout`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
+- **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_wake`, `on_timeout`, `on_drain`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
 - **Shared HTTP types.** `http` holds the request and response types used for both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
 - **Opt-in feature flags** on the `framework` crate: `tls`, `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
 - **Each protocol owns its tests:** a fuzz target and a conformance suite per crate (byte-split tests for h1, Autobahn for ws, h2spec for h2).
@@ -566,14 +566,14 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Create the Cargo workspace with `core` and `http` (shared lints, release profile).
 - [x] CI on Linux for every crate: fmt, clippy, unit tests with coverage ≥ 95%, integration tests.
 - [x] Add the `io` crate.
-- [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` (the event loop of one worker), `bind` and `run` (several workers).
+- [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` and `serve_until` (the event loop of one worker), `bind` and `run` (several workers).
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
 - [x] Add the route table to the `http` crate.
 - [ ] Add the `framework` crate, once there are feature flags to choose from: `App` is in `http` (other crates wait for their milestone).
 - [ ] CI on macOS and Windows, and Miri for `proto/h1`.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
-- [x] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker. The first worker to fail ends `run`; stopping the others waits for graceful shutdown.
+- [x] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker. The first worker to fail ends `run`, which does not stop the others.
 - [x] Event loop (Linux): move the feed prototype’s `server.rs` into `rt-tokio`. The worker owns a mio `Poll`, client sockets are registered through mio’s `Registry` (always edge-triggered), and only the poll fd goes to tokio via `AsyncFd`. One task per worker drains events.
 - [ ] Event loop (macOS): the same code, mio uses kqueue; run the tests there in CI. Event loop (Windows): fallback of one task per connection, as in `m0.rs`.
 - [x] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved. Also caps the reads per connection (`READS_CAP`), so one client that never pauses cannot hold the thread.
@@ -666,7 +666,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
 - [ ] 204 and 304 semantics (no body; `HEAD` done in M1); configurable 404 for unknown paths.
-- [ ] Graceful shutdown: stop accepting, finish in-flight requests, with a timeout.
+- [x] Graceful shutdown (`linet_rt_tokio::serve_until`): stops accepting, answers the requests that have begun with `Connection: close`, and ends after the last connection or a timeout. A client that does not close its side holds it up for at most 5 s. Pipelined requests behind the one that has begun, and those still on the way, are not answered.
 - [x] `catch_unwind` around handlers answers 500.
 - [x] Async handlers on any tokio library, without a task: `IoContext::waker` and `ConnectionHandler::on_wake` lead from a waker back to the connection. One request per connection at a time, so pipelined answers stay in order.
 - [ ] `Upgrade` hook ready: `http` can hand the connection to another `ConnectionHandler` (WebSocket later).
