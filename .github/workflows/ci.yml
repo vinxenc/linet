@@ -50,3 +50,6 @@ jobs:
 
       - name: Unit and integration tests
         run: cargo test --workspace --tests --locked
+
+      - name: Examples in the docs and the README
+        run: cargo test --workspace --doc --locked

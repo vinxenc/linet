@@ -10,10 +10,14 @@ use std::time::{Duration, SystemTime};
 use httpdate::HttpDate;
 use linet_core::StatusCode;
 use linet_core::header::CONTENT_TYPE;
-use linet_h1::{Body, CONTINUE, Chunked, ChunkedError, Error, ResponseHead, parse_head};
+use linet_h1::{
+    self as h1, CONTINUE, Chunked, ChunkedError, Error, Framing, LAST_CHUNK, ResponseHead,
+    parse_head, write_chunk,
+};
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
-use crate::{Request, Response};
+use crate::body::Parts;
+use crate::{Body, BodyStream, Request, Response};
 
 /// The highest `Config::max_headers`: room for this many is on the stack.
 const MAX_HEADERS: usize = 128;
@@ -42,12 +46,14 @@ pub struct Config {
     /// `max_body` on the slowest connection that should work.
     pub body_timeout: Duration,
     /// How long a connection stays open without a request, or while the client takes nothing
-    /// of an answer. While output is queued, only this one counts; the time for the rest of a
-    /// head or body, or for the handler, starts again after that.
+    /// of an answer, or a streamed body writes nothing. While output is queued, only this one
+    /// counts; the time for the rest of a head or body, or for the handler, starts again after
+    /// that.
     pub idle_timeout: Duration,
-    /// For the handler, from the end of the request. Then it is dropped, wherever it waits, and
-    /// the answer is 503. Cannot stop a handler that never waits. Does not count while earlier
-    /// answers are queued, when a 503 could not be sent either: see `idle_timeout`.
+    /// For the handler, from the end of the request, but not for a body that it streams. Then it
+    /// is dropped, wherever it waits, and the answer is 503. Cannot stop a handler that never
+    /// waits. Does not count while earlier answers are queued, when a 503 could not be sent
+    /// either: see `idle_timeout`.
     pub handler_timeout: Duration,
 }
 
@@ -165,6 +171,8 @@ enum Current<Fut> {
     /// Its body is arriving. The input starts inside that body.
     Partial(Partial),
     Running(Running<Fut>),
+    /// It has an answer, but the body of that is still being written.
+    Streaming(Streaming),
 }
 
 /// A request whose handler waits for something.
@@ -175,7 +183,16 @@ struct Running<Fut> {
     after: After,
 }
 
-/// What a connection needs to go on: something from the client, or `Handler`.
+/// An answer whose head is sent, or at least queued.
+struct Streaming {
+    body: Parts,
+    waker: Waker,
+    /// Else the body ends with the connection.
+    chunked: bool,
+    keep_alive: bool,
+}
+
+/// What a connection needs to go on: something from the client, or from the application.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Waiting {
     /// The first byte of a request.
@@ -188,6 +205,8 @@ enum Waiting {
     Reader,
     /// The answer of the handler.
     Handler,
+    /// The next part of a streamed body.
+    Stream,
 }
 
 /// A request without the end of its body. Taken out of the input, because a backend buffers
@@ -257,14 +276,14 @@ enum Stop {
     BatchFull,
     /// The rest of the input is not a whole request yet.
     Incomplete,
-    /// The handler is not done. It has a waker.
+    /// The handler, or the body it streams, is not done. It has a waker.
     Running,
     /// That was the last answer on this connection.
     Close,
 }
 
-/// Polls a handler once. Gives it back if it is not done, and else drops it.
-fn poll<Fut: Future>(
+/// Polls a future of the application once. Gives it back if it is not done, and else drops it.
+fn poll<Fut: Future + ?Sized>(
     mut future: Pin<Box<Fut>>,
     waker: &Waker,
 ) -> Result<Fut::Output, Pin<Box<Fut>>> {
@@ -312,7 +331,8 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 }
                 let stop = match *current {
                     Current::Partial(p) => self.start(p.request, p.after, io, &date, out),
-                    Current::Running(running) => self.resume(running, &date, out),
+                    Current::Running(running) => self.resume(running, io, &date, out),
+                    Current::Streaming(streaming) => self.stream(streaming, out),
                 };
                 if let Some(stop) = stop {
                     return (pos, stop);
@@ -343,8 +363,8 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 // would then pass on requests it has not checked, and we would answer them.
                 Ok(Some(head)) if head.method == "CONNECT" => Err(StatusCode::NOT_IMPLEMENTED),
                 Ok(Some(head)) => match head.body {
-                    Body::Chunked => Ok((head, Rest::Chunked(Chunked::default()))),
-                    Body::Length(n) => match usize::try_from(n) {
+                    h1::Body::Chunked => Ok((head, Rest::Chunked(Chunked::default()))),
+                    h1::Body::Length(n) => match usize::try_from(n) {
                         Ok(length) if length <= max_body => Ok((head, Rest::Length(length))),
                         _ => Err(StatusCode::PAYLOAD_TOO_LARGE),
                     },
@@ -420,9 +440,9 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                     waker,
                     after,
                 };
-                self.resume(running, date, out)
+                self.resume(running, io, date, out)
             }
-            done => self.finish(done.and_then(Result::ok), after, date, out),
+            done => self.finish(done.and_then(Result::ok), after, io, date, out),
         }
     }
 
@@ -430,6 +450,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     fn resume(
         &mut self,
         running: Running<Fut>,
+        io: &dyn IoContext,
         date: &DateText,
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
@@ -447,32 +468,91 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 })));
                 Some(Stop::Running)
             }
-            done => self.finish(done.and_then(Result::ok), after, date, out),
+            done => self.finish(done.and_then(Result::ok), after, io, date, out),
         }
     }
 
     /// Writes the answer of a handler, or a 500 if it panicked. Then the connection ends, as it
     /// does if the client wants that or the server is stopping.
     fn finish(
-        &self,
+        &mut self,
         response: Option<Response>,
         after: After,
+        io: &dyn IoContext,
         date: &DateText,
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
         let keep_alive = response.is_some() && after.keep_alive && !self.draining;
-        // 1xx is not an answer: the client would go on waiting for one.
-        let response = response.filter(|r| !r.status.is_informational());
-        let response =
-            response.unwrap_or_else(|| Response::error(StatusCode::INTERNAL_SERVER_ERROR));
-        let connection = match after.http10 {
-            _ if !keep_alive => Some("close"),
-            true => Some("keep-alive"), // not its default, so say it
-            false => None,
+        let response = match response {
+            Some(response) if !response.status.is_informational() => response,
+            // 1xx is not an answer: the client would go on waiting for one.
+            other => {
+                caught(|| drop(other)); // a stream holds values of the application
+                Response::error(StatusCode::INTERNAL_SERVER_ERROR)
+            }
         };
-        // A body in an answer to HEAD would be read as the start of the next answer.
-        write_response(out, &response, date, connection, !after.is_head);
-        (!keep_alive).then_some(Stop::Close)
+        // Chunks came with HTTP/1.1. Before, only the end of the connection can end a stream.
+        let chunked = !after.http10;
+        let keep_alive = keep_alive && (chunked || matches!(response.body, Body::Full(_)));
+        let after = After {
+            keep_alive,
+            ..after
+        };
+        match write_response(out, response, date, after) {
+            Some(body) => {
+                let streaming = Streaming {
+                    body: body.into_parts(),
+                    waker: io.waker(),
+                    chunked,
+                    keep_alive,
+                };
+                self.stream(streaming, out)
+            }
+            None => (!keep_alive).then_some(Stop::Close),
+        }
+    }
+
+    /// Goes on with the body of an answer. Returns the same as `start`.
+    fn stream(&mut self, streaming: Streaming, out: &mut Vec<u8>) -> Option<Stop> {
+        let Streaming {
+            body: Parts { future, written },
+            waker,
+            chunked,
+            keep_alive,
+        } = streaming;
+        let polled = caught(|| poll(future, &waker));
+        let data = written.take();
+        if chunked {
+            write_chunk(&data, out);
+        } else {
+            out.extend_from_slice(&data);
+        }
+        match polled {
+            Some(Err(future)) => {
+                self.current = Some(Box::new(Current::Streaming(Streaming {
+                    body: Parts { future, written },
+                    waker,
+                    chunked,
+                    keep_alive,
+                })));
+                Some(Stop::Running)
+            }
+            Some(Ok(Ok(()))) => {
+                if chunked {
+                    out.extend_from_slice(LAST_CHUNK);
+                }
+                (!keep_alive || self.draining).then_some(Stop::Close)
+            }
+            // Without the last chunk, so that the client does not take this for the whole body.
+            Some(Ok(Err(error))) => {
+                // The error is of the application too. Dropped on its own: a panic during another
+                // one would end the process.
+                caught(|| eprintln!("a streamed body is incomplete: {:?}", error.source()));
+                caught(|| drop(error));
+                Some(Stop::Close)
+            }
+            None => Some(Stop::Close),
+        }
     }
 
     /// Answers what is in the read buffer for as long as the socket takes the output.
@@ -509,6 +589,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         let waiting = match self.current.as_deref() {
             _ if closing || !io.readiness().contains(Readiness::WRITABLE) => Waiting::Reader,
             Some(Current::Running(_)) => Waiting::Handler,
+            Some(Current::Streaming(_)) => Waiting::Stream,
             Some(Current::Partial(_)) => Waiting::Body,
             None if self.is_idle(io) => Waiting::Request,
             None => Waiting::Head,
@@ -535,7 +616,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         io.set_timeout(match waiting {
             Waiting::Head => config.head_timeout,
             Waiting::Body => config.body_timeout,
-            Waiting::Request | Waiting::Reader => config.idle_timeout,
+            Waiting::Request | Waiting::Reader | Waiting::Stream => config.idle_timeout,
             Waiting::Handler => config.handler_timeout,
         });
     }
@@ -543,7 +624,12 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
 
 /// Answers a request that cannot be served, as the last answer on its connection.
 fn refuse(out: &mut Vec<u8>, status: StatusCode, date: &DateText, is_head: bool) {
-    write_response(out, &Response::error(status), date, Some("close"), !is_head);
+    let after = After {
+        is_head,
+        http10: false,
+        keep_alive: false,
+    };
+    write_response(out, Response::error(status), date, after);
 }
 
 /// For a request whose head may be incomplete or not valid.
@@ -551,13 +637,13 @@ fn is_head(input: &[u8]) -> bool {
     input.starts_with(b"HEAD ")
 }
 
+/// Writes the head, and the body if that is in memory. Gives back a body to be streamed.
 fn write_response(
     out: &mut Vec<u8>,
-    response: &Response,
+    response: Response,
     date: &DateText,
-    connection: Option<&str>,
-    with_body: bool,
-) {
+    after: After,
+) -> Option<BodyStream> {
     // The client does not expect a body after these, and would read it as the next answer.
     let bodyless = [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&response.status);
     let headers = response.headers.as_slice();
@@ -566,14 +652,29 @@ fn write_response(
         status: response.status,
         date,
         content_type: (!has_type).then_some(response.content_type),
-        content_length: (!bodyless).then_some(response.body.len()),
-        connection,
+        framing: match &response.body {
+            _ if bodyless => Framing::None,
+            Body::Full(body) => Framing::Length(body.len()),
+            Body::Stream(_) if after.http10 => Framing::None,
+            Body::Stream(_) => Framing::Chunked,
+        },
+        connection: match after.http10 {
+            _ if !after.keep_alive => Some("close"),
+            true => Some("keep-alive"), // not its default, so say it
+            false => None,
+        },
         headers,
     };
     head.write_to(out);
-    if with_body && !bodyless {
-        out.extend_from_slice(&response.body);
+    // Nor after an answer to HEAD.
+    let bodyless = bodyless || after.is_head;
+    match response.body {
+        Body::Full(body) if !bodyless => out.extend_from_slice(&body),
+        Body::Stream(body) if !bodyless => return Some(body),
+        // What a stream holds is of the application, and may panic when it is dropped.
+        body => drop(caught(|| drop(body))),
     }
+    None
 }
 
 impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler for Conn<F, Fut> {
@@ -628,9 +729,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
 
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
 
     use super::*;
+    use crate::HttpError;
 
     const WRITABLE: Readiness = Readiness::WRITABLE;
 
@@ -1461,14 +1563,16 @@ mod tests {
         assert!(io.closing);
     }
 
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("a panic for the test");
+        }
+    }
+
     #[test]
     fn a_panic_while_a_handler_is_dropped_goes_no_further() {
-        struct Bomb;
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                panic!("a panic for the test");
-            }
-        }
         let http = Http1::new(|_| async {
             let _bomb = Bomb;
             pending().await
@@ -1478,6 +1582,252 @@ mod tests {
         io.input = get("/").into();
         handler.on_data(&mut io);
         drop(handler);
+    }
+
+    #[test]
+    fn a_panic_while_an_unused_stream_is_dropped_goes_no_further() {
+        for (status, line) in [
+            (StatusCode::CONTINUE, "500 "),
+            (StatusCode::NO_CONTENT, "204 "),
+        ] {
+            let http = Http1::new(move |_| {
+                let bomb = Bomb;
+                let response = Response::stream(async move |_| {
+                    let _bomb = bomb;
+                    Ok(())
+                });
+                ready(Response { status, ..response })
+            });
+            let mut io = fake_io(usize::MAX);
+            io.input = get("/").into();
+            http.handler().on_data(&mut io);
+            assert!(sent(&mut io).starts_with(&format!("HTTP/1.1 {line}")));
+        }
+    }
+
+    #[test]
+    fn a_panic_of_the_error_of_a_stream_goes_no_further() {
+        struct Bad(Bomb);
+
+        impl std::fmt::Debug for Bad {
+            fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result {
+                panic!("a panic for the test");
+            }
+        }
+
+        impl std::fmt::Display for Bad {
+            fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result {
+                Ok(())
+            }
+        }
+
+        impl std::error::Error for Bad {}
+
+        let http = Http1::new(|_| ready(Response::stream(async |_| Err(Bad(Bomb).into()))));
+        let mut io = fake_io(usize::MAX);
+        io.input = get("/").into();
+        http.handler().on_data(&mut io);
+        assert_eq!((sent(&mut io).as_str(), io.closing), (STREAM_HEAD, true));
+    }
+
+    /// Answers `/stream` with a body that sends what comes through the gate, each part twice, until
+    /// the gate closes. Fails if a part is empty. Answers others with their target.
+    fn streams() -> (
+        mpsc::UnboundedSender<&'static str>,
+        Box<dyn ConnectionHandler>,
+    ) {
+        let (gate, parts) = mpsc::unbounded_channel::<&str>();
+        let parts = Cell::new(Some(parts));
+        let config = Config {
+            idle_timeout: IDLE,
+            handler_timeout: HANDLER,
+            ..Config::default()
+        };
+        let http = Http1::with_config(config, move |req: Request| {
+            ready(match req.target() {
+                "/stream" => {
+                    let mut parts = parts.take().unwrap();
+                    Response::stream(async move |body| {
+                        while let Some(part) = parts.recv().await {
+                            if part.is_empty() {
+                                return Err(HttpError::new(500, "an error for the test"));
+                            }
+                            body.write(part).await;
+                            body.write(part).await;
+                        }
+                        Ok(())
+                    })
+                }
+                target => Response::text(target.to_owned()),
+            })
+        });
+        (gate, http.handler())
+    }
+
+    /// What was sent since the last call, without dates.
+    fn sent(io: &mut FakeIo) -> String {
+        let output = String::from_utf8(mem::take(&mut io.output)).unwrap();
+        let lines = output.split_inclusive("\r\n");
+        lines.filter(|l| !l.starts_with("Date: ")).collect()
+    }
+
+    const STREAM_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+        Transfer-Encoding: chunked\r\n\r\n";
+
+    #[test]
+    fn a_stream_is_sent_in_chunks_and_the_next_request_follows() {
+        let (gate, mut handler) = streams();
+        let mut io = fake_io(usize::MAX);
+        io.input = [get("/stream"), get("/2")].concat().into();
+        gate.send("first").unwrap();
+        handler.on_data(&mut io);
+        // The head does not wait, and writes in a row make one chunk.
+        let expected = format!("{STREAM_HEAD}a\r\nfirstfirst\r\n");
+        assert_eq!(sent(&mut io), expected);
+        assert_eq!(io.timeout.take(), Some(IDLE), "not that of the handler");
+        handler.on_wake(&mut io); // for nothing
+        assert_eq!((sent(&mut io).as_str(), io.timeout), ("", None));
+
+        gate.send("b").unwrap();
+        assert_eq!(io.wakes.0.load(Ordering::Relaxed), 1);
+        handler.on_wake(&mut io);
+        assert_eq!(sent(&mut io), "2\r\nbb\r\n");
+        assert_eq!(io.timeout.take(), Some(IDLE));
+
+        gate.send("c").unwrap();
+        drop(gate);
+        handler.on_wake(&mut io);
+        let output = sent(&mut io);
+        let next = output.strip_prefix("2\r\ncc\r\n0\r\n\r\nHTTP/1.1 200 OK\r\n");
+        assert!(next.is_some_and(|n| n.ends_with("/2")), "{output}");
+        assert!(!io.closing);
+    }
+
+    #[test]
+    fn a_stream_for_http10_ends_with_the_connection() {
+        let (gate, mut handler) = streams();
+        let mut io = fake_io(usize::MAX);
+        io.input = b"GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n".to_vec();
+        gate.send("a").unwrap();
+        drop(gate);
+        handler.on_data(&mut io);
+        let expected = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+            Connection: close\r\n\r\naa";
+        assert_eq!((sent(&mut io).as_str(), io.closing), (expected, true));
+    }
+
+    #[test]
+    fn a_stream_does_not_run_if_the_answer_has_no_body() {
+        for (method, status, framing) in [
+            ("HEAD", StatusCode::OK, "Transfer-Encoding: chunked\r\n"),
+            ("GET", StatusCode::NO_CONTENT, ""),
+            ("GET", StatusCode::NOT_MODIFIED, ""),
+        ] {
+            let http = Http1::new(move |_| {
+                let response = Response::stream(async |_| panic!("it runs"));
+                ready(Response { status, ..response })
+            });
+            let mut io = fake_io(usize::MAX);
+            io.input = get("/").replace("GET", method).into();
+            http.handler().on_data(&mut io);
+            let expected = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n{framing}\r\n"
+            );
+            assert_eq!((sent(&mut io), io.closing), (expected, false));
+        }
+    }
+
+    #[test]
+    fn a_stream_waits_for_a_slow_client() {
+        const PART: usize = 1000;
+        const PARTS: usize = 100;
+        let written = Rc::new(Cell::new(0));
+        let count = written.clone();
+        let http = Http1::new(move |_| {
+            let count = count.clone();
+            ready(Response::stream(async move |body| {
+                for _ in 0..PARTS {
+                    body.write([b'x'; PART]).await;
+                    count.set(count.get() + 1);
+                }
+                Ok(())
+            }))
+        });
+        let mut handler = http.handler();
+        let mut io = fake_io(0); // full after every write
+        io.input = get("/").into();
+        handler.on_data(&mut io);
+        let (mut turns, mut body) = (0, 0);
+        while written.get() < PARTS {
+            turns += 1;
+            let before = written.get();
+            assert!(io.output.len() < 2 * BATCH, "{}", io.output.len());
+            assert_eq!(io.wakes.0.swap(0, Ordering::Relaxed), 1);
+            handler.on_wake(&mut io);
+            assert_eq!(written.get(), before, "the socket is still full");
+            body += io.output.iter().filter(|&&b| b == b'x').count();
+            io.output.clear();
+            io.readiness |= WRITABLE;
+            handler.on_writable(&mut io);
+        }
+        assert!(turns >= PARTS * PART / (2 * BATCH), "{turns}");
+        assert!(io.output.ends_with(b"\r\n0\r\n\r\n"));
+        body += io.output.iter().filter(|&&b| b == b'x').count();
+        assert_eq!(body, PARTS * PART);
+    }
+
+    #[test]
+    fn a_stream_that_fails_has_no_end() {
+        let (gate, mut handler) = streams();
+        let mut io = fake_io(usize::MAX);
+        io.input = [get("/stream"), get("/2")].concat().into();
+        gate.send("a").unwrap();
+        gate.send("").unwrap();
+        handler.on_data(&mut io);
+        let expected = format!("{STREAM_HEAD}2\r\naa\r\n");
+        assert_eq!((sent(&mut io), io.closing), (expected, true));
+
+        let panics = Http1::new(|_| {
+            ready(Response::stream(async |body| {
+                body.write("a").await;
+                panic!("a panic for the test")
+            }))
+        });
+        let mut io = fake_io(usize::MAX);
+        io.input = get("/").into();
+        panics.handler().on_data(&mut io);
+        let expected = format!("{STREAM_HEAD}1\r\na\r\n");
+        assert_eq!((sent(&mut io), io.closing), (expected, true));
+    }
+
+    #[test]
+    fn a_silent_stream_ends_the_connection() {
+        let (gate, mut handler) = streams();
+        let mut io = fake_io(usize::MAX);
+        io.input = get("/stream").into();
+        handler.on_data(&mut io);
+        assert_eq!(sent(&mut io), STREAM_HEAD);
+        handler.on_timeout(&mut io);
+        assert_eq!((sent(&mut io).as_str(), io.stopped), ("", true));
+        assert!(!gate.is_closed());
+        drop(handler);
+        assert!(gate.is_closed(), "dropped with the connection");
+    }
+
+    #[test]
+    fn a_stopping_server_finishes_a_stream() {
+        let (gate, mut handler) = streams();
+        let mut io = fake_io(usize::MAX);
+        io.input = [get("/stream"), get("/2")].concat().into();
+        handler.on_data(&mut io);
+        handler.on_drain(&mut io);
+        assert_eq!(sent(&mut io), STREAM_HEAD);
+        gate.send("a").unwrap();
+        drop(gate);
+        assert!(!io.closing);
+        handler.on_wake(&mut io);
+        let expected = "2\r\naa\r\n0\r\n\r\n";
+        assert_eq!((sent(&mut io).as_str(), io.closing), (expected, true));
     }
 
     #[test]

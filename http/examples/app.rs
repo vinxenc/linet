@@ -4,6 +4,7 @@
 //! cargo run --release -p linet-http --example app
 //! curl -i 'http://127.0.0.1:8080/hello/Ann?greeting=Good+morning'
 //! curl -i -X DELETE http://127.0.0.1:8080/count -H 'Authorization: Bearer secret'
+//! curl -N http://127.0.0.1:8080/stream
 //! curl -i http://127.0.0.1:8080/slow # and meanwhile press Ctrl-C in the server: it still answers
 //! ```
 
@@ -68,6 +69,15 @@ fn main() -> io::Result<()> {
         app.get("/slow", async |_, res| {
             tokio::time::sleep(Duration::from_secs(3)).await;
             res.send("done")
+        });
+        app.get("/stream", async |_, res| {
+            res.stream(async |body| {
+                for n in 1..=5 {
+                    body.write(format!("{n}\n")).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Ok(())
+            })
         });
         app.use_path("/count", count());
         let http = Http1::new(app.into_handler());

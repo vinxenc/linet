@@ -4,10 +4,12 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use linet_h1::Chunked;
 use linet_http::{App, Config, Http1, HttpError, Request, Response};
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve, serve_until};
@@ -247,6 +249,98 @@ fn large_pipelined_answers_all_arrive() {
     }
     assert_eq!(read_response(&mut client).1, "/last");
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+/// Tells when it is dropped.
+struct Guard(mpsc::Sender<()>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// A stream is not written faster than the client reads it, and ends with the connection.
+#[test]
+fn a_stream_follows_its_client() {
+    const PART: usize = 10_000;
+    const PARTS: usize = 5_000;
+    let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    let written = Arc::new(AtomicUsize::new(0));
+    let count = written.clone();
+    let (ended, end) = mpsc::channel();
+    thread::spawn(move || {
+        run(listeners, |listener| async move {
+            let mut app = App::with_state((count, ended));
+            app.get("/", async |req, res| {
+                let (count, ended) = req.state().clone();
+                let guard = Guard(ended);
+                res.stream(async move |body| {
+                    let _guard = guard;
+                    for n in 0..PARTS {
+                        body.write([n as u8; PART]).await;
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+            });
+            app.get("/next", async |_, res| res.send("next"));
+            let http = Http1::new(app.into_handler());
+            serve(listener, Watermarks::default(), || http.handler()).await
+        })
+    });
+    let mut client = connect(addr);
+    write!(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    // The worker has a turn for the stream between these answers. So once the number stays the
+    // same, the stream waits or is done.
+    let mut other = connect(addr);
+    let (mut early, mut same) = (0, 0);
+    while same < 100 {
+        write!(other, "GET /next HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert_eq!(read_response(&mut other).1, "next");
+        let now = written.load(Ordering::Relaxed);
+        same = if now == early { same + 1 } else { 0 };
+        early = now;
+    }
+    assert!(
+        early < PARTS / 2,
+        "{early} parts for a client that reads none"
+    );
+
+    let (mut chunked, mut body) = (Chunked::default(), Vec::new());
+    let (mut buf, mut input) = (vec![0; 100_000], Vec::new());
+    loop {
+        let n = client.read(&mut buf).unwrap();
+        assert_ne!(n, 0, "the stream has no end");
+        input.extend_from_slice(&buf[..n]);
+        let (used, done) = chunked.decode(&input, &mut body, usize::MAX).unwrap();
+        input.drain(..used);
+        if done {
+            break;
+        }
+    }
+    assert!(input.is_empty() && body.len() == PARTS * PART);
+    let mut parts = body.chunks(PART).enumerate();
+    assert!(parts.all(|(n, part)| part == [n as u8; PART]));
+    write!(client, "GET /next HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut client).1, "next");
+
+    let limit = Duration::from_secs(10);
+    end.recv_timeout(limit).unwrap();
+
+    // The client goes away in the middle, while the body waits: that drops the body.
+    write!(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    client.read_exact(&mut buf).unwrap();
+    assert!(end.try_recv().is_err());
+    drop(client);
+    end.recv_timeout(limit).unwrap();
 }
 
 /// Unlike a panic. Both the middleware and the handler wait on the way.

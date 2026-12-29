@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::message::{FORM, Headers};
 use crate::middleware::{Answer, Endpoint, Layer, endpoint, layer, stack, sync_layer};
 use crate::route_table::ALL;
-use crate::{Flow, HttpError, Locals, Next, Request, Response, RouteTable};
+use crate::{Body, BodyWriter, Flow, HttpError, Locals, Next, Request, Response, RouteTable};
 
 /// An application in the style of Express: handlers by method and path, and the state they
 /// share. Create one per worker, so that the state needs no lock.
@@ -33,6 +33,8 @@ use crate::{Flow, HttpError, Locals, Next, Request, Response, RouteTable};
 /// ```
 ///
 /// [`RouteTable`] describes the paths, and which route wins. A request without a route gets a 404.
+/// For one of your own, add `app.all("/*rest", handler)`, and the same for `/`, which `/*rest`
+/// leaves out: any other route wins over them.
 /// A [`Router`] groups routes.
 ///
 /// A handler returns the [`Sent`] of its answer, or a `Result` with it: see [`HttpError`].
@@ -561,8 +563,39 @@ impl Res {
         Sent(Response {
             status: self.status,
             content_type: "application/json; charset=utf-8",
-            body: body.into(),
+            body: Body::Full(body.into()),
             headers: self.headers,
+        })
+    }
+
+    /// Sends a body that `write` makes while it is sent, for one that is large or not known yet.
+    /// Set its `Content-Type` with [`header`](Self::header).
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// app.get("/numbers", async |_, res| {
+    ///     let res = res.header("Content-Type", "text/csv");
+    ///     res.stream(async |body| {
+    ///         for n in 0..1_000_000 {
+    ///             body.write(format!("{n}\n")).await; // waits for a slow client
+    ///         }
+    ///         Ok(())
+    ///     })
+    /// });
+    /// ```
+    ///
+    /// What it uses of the handler must be moved into it: `async move |body| ...`.
+    ///
+    /// The handler is done at once, and so are the middleware: `write` runs after them. An error in
+    /// it does not go to [`App::on_error`], as the head is on its way: see [`Response::stream`].
+    pub fn stream<F>(self, write: F) -> Sent
+    where
+        F: AsyncFnOnce(&mut BodyWriter) -> Result<(), HttpError> + 'static,
+    {
+        Sent(Response {
+            status: self.status,
+            headers: self.headers,
+            ..Response::stream(write)
         })
     }
 
@@ -614,7 +647,7 @@ mod tests {
         target: &str,
     ) -> (u16, String) {
         let response = respond(app, method, target);
-        let body = str::from_utf8(&response.body).unwrap();
+        let body = str::from_utf8(response.body.bytes()).unwrap();
         let kind = response.content_type.split(';').next().unwrap();
         (response.status.as_u16(), format!("{kind}: {body}"))
     }
@@ -673,6 +706,32 @@ mod tests {
         ] {
             let expected = (200, format!("text/plain: {expected}"));
             assert_eq!(answer(&app, "GET", target), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn a_404_of_your_own() {
+        async fn not_found(_: Req, res: Res) -> Sent {
+            res.status(404).send("own")
+        }
+        let mut app = App::new();
+        app.all("/*rest", not_found);
+        app.all("/", not_found);
+        app.get("/a", async |_, res| res.send("a"));
+        app.get("/files/*path", async |_, res| res.send("file"));
+        let app = app.into_handler();
+        for (method, target, status, body) in [
+            ("GET", "/a", 200, "a"),
+            ("HEAD", "/a", 200, "a"),
+            ("GET", "/files/b", 200, "file"),
+            ("GET", "/", 404, "own"),
+            ("GET", "/b/c?d=e", 404, "own"),
+            ("POST", "/a", 404, "own"),
+            // Not a path, so no route can have it.
+            ("OPTIONS", "*", 404, "Not Found"),
+        ] {
+            let expected = (status, format!("text/plain: {body}"));
+            assert_eq!(answer(&app, method, target), expected, "{method} {target}");
         }
     }
 
@@ -753,7 +812,7 @@ mod tests {
             ),
         ] {
             let response = respond_to(&app, "POST", "/", header, body);
-            let text = str::from_utf8(&response.body).unwrap();
+            let text = str::from_utf8(response.body.bytes()).unwrap();
             let case = format!("{header} {}: {text}", body.escape_ascii());
             assert_eq!(response.status, status, "{case}");
             assert!(text.starts_with(expected), "{case}");
@@ -899,7 +958,7 @@ mod tests {
             ("POST", "/form/name", "X-A: b", "name=a", 200, "None"),
         ] {
             let response = respond_to(&app, method, target, header, body.as_bytes());
-            let text = str::from_utf8(&response.body).unwrap();
+            let text = str::from_utf8(response.body.bytes()).unwrap();
             let case = format!("{method} {target} {header} {body}: {text}");
             assert_eq!(response.status, status, "{case}");
             assert!(text.starts_with(expected), "{case}");
@@ -1155,7 +1214,7 @@ mod tests {
         ] {
             let response = respond(&app, method, target);
             assert_eq!(response.status, status, "{method} {target}");
-            assert_eq!(response.body, body.as_bytes(), "{method} {target}");
+            assert_eq!(response.body.bytes(), body.as_bytes(), "{method} {target}");
             assert_eq!(traced(&response), expected, "{method} {target}");
         }
     }
