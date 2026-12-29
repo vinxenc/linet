@@ -82,6 +82,10 @@ impl Default for Config {
 ///
 /// If `respond` or its future panics, the client gets a 500 and its connection is closed; all
 /// others go on. Not with `panic = "abort"` in the profile of the binary: then the process ends.
+///
+/// When the server stops, a connection without a request is shut down at once. Else that happens
+/// after the answer to the request that has begun, which says so with `Connection: close`;
+/// requests behind that one, or still on the way, are not answered.
 pub struct Http1<F>(Rc<Shared<F>>);
 
 struct Shared<F> {
@@ -121,6 +125,7 @@ where
             shared: self.0.clone(),
             scanned: 0,
             waiting: Waiting::Request,
+            draining: false,
             current: None,
         })
     }
@@ -149,6 +154,8 @@ struct Conn<F, Fut> {
     scanned: u32,
     /// What the current timeout is for.
     waiting: Waiting,
+    /// The server is stopping: the next answer is the last one.
+    draining: bool,
     /// The request that comes before the rest of the input.
     current: Option<Box<Current<Fut>>>,
 }
@@ -415,7 +422,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 };
                 self.resume(running, date, out)
             }
-            done => finish(done.and_then(Result::ok), after, date, out),
+            done => self.finish(done.and_then(Result::ok), after, date, out),
         }
     }
 
@@ -440,8 +447,32 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 })));
                 Some(Stop::Running)
             }
-            done => finish(done.and_then(Result::ok), after, date, out),
+            done => self.finish(done.and_then(Result::ok), after, date, out),
         }
+    }
+
+    /// Writes the answer of a handler, or a 500 if it panicked. Then the connection ends, as it
+    /// does if the client wants that or the server is stopping.
+    fn finish(
+        &self,
+        response: Option<Response>,
+        after: After,
+        date: &DateText,
+        out: &mut Vec<u8>,
+    ) -> Option<Stop> {
+        let keep_alive = response.is_some() && after.keep_alive && !self.draining;
+        // 1xx is not an answer: the client would go on waiting for one.
+        let response = response.filter(|r| !r.status.is_informational());
+        let response =
+            response.unwrap_or_else(|| Response::error(StatusCode::INTERNAL_SERVER_ERROR));
+        let connection = match after.http10 {
+            _ if !keep_alive => Some("close"),
+            true => Some("keep-alive"), // not its default, so say it
+            false => None,
+        };
+        // A body in an answer to HEAD would be read as the start of the next answer.
+        write_response(out, &response, date, connection, !after.is_head);
+        (!keep_alive).then_some(Stop::Close)
     }
 
     /// Answers what is in the read buffer for as long as the socket takes the output.
@@ -463,8 +494,11 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 Stop::BatchFull => continue,
                 // Also if the peer has finished sending: it may still read.
                 Stop::Running => {}
-                // The peer sends nothing more: the rest never becomes a request.
-                Stop::Incomplete if !io.readiness().contains(Readiness::READ_CLOSED) => {}
+                // Unless the peer sends nothing more, so that the rest never becomes a request,
+                // or the server is stopping and no request has begun.
+                Stop::Incomplete
+                    if !io.readiness().contains(Readiness::READ_CLOSED)
+                        && !(self.draining && self.is_idle(io)) => {}
                 Stop::Incomplete | Stop::Close => {
                     io.shutdown();
                     closing = true;
@@ -476,8 +510,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             _ if closing || !io.readiness().contains(Readiness::WRITABLE) => Waiting::Reader,
             Some(Current::Running(_)) => Waiting::Handler,
             Some(Current::Partial(_)) => Waiting::Body,
-            // Not for a lone CR: it may belong to an empty line, which is ignored.
-            None if matches!(io.read_buf(), b"" | b"\r") => Waiting::Request,
+            None if self.is_idle(io) => Waiting::Request,
             None => Waiting::Head,
         };
         // Bytes alone change nothing: a client that sends one now and then gets no extra time.
@@ -487,6 +520,12 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         if out.capacity() <= KEEP_CAPACITY {
             self.shared.out.set(out);
         }
+    }
+
+    /// True if no request has begun.
+    fn is_idle(&self, io: &dyn IoContext) -> bool {
+        // A lone CR may belong to an empty line, which is ignored.
+        self.current.is_none() && matches!(io.read_buf(), b"" | b"\r")
     }
 
     /// Starts the time that the client has for `waiting`.
@@ -500,28 +539,6 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             Waiting::Handler => config.handler_timeout,
         });
     }
-}
-
-/// Writes the answer of a handler, or a 500 if it panicked. Then the connection ends, as it does
-/// if the client wants that.
-fn finish(
-    response: Option<Response>,
-    after: After,
-    date: &DateText,
-    out: &mut Vec<u8>,
-) -> Option<Stop> {
-    let keep_alive = response.is_some() && after.keep_alive;
-    // 1xx is not an answer: the client would go on waiting for one.
-    let response = response.filter(|r| !r.status.is_informational());
-    let response = response.unwrap_or_else(|| Response::error(StatusCode::INTERNAL_SERVER_ERROR));
-    let connection = match after.http10 {
-        _ if !keep_alive => Some("close"),
-        true => Some("keep-alive"), // not its default, so say it
-        false => None,
-    };
-    // A body in an answer to HEAD would be read as the start of the next answer.
-    write_response(out, &response, date, connection, !after.is_head);
-    (!keep_alive).then_some(Stop::Close)
 }
 
 /// Answers a request that cannot be served, as the last answer on its connection.
@@ -574,6 +591,11 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
     }
 
     fn on_wake(&mut self, io: &mut dyn IoContext) {
+        self.run(io);
+    }
+
+    fn on_drain(&mut self, io: &mut dyn IoContext) {
+        self.draining = true;
         self.run(io);
     }
 
@@ -1342,6 +1364,59 @@ mod tests {
         io.readiness |= WRITABLE;
         handler.on_writable(&mut io);
         assert_eq!(bodies(&io), ["/1", "waited"]);
+    }
+
+    #[test]
+    fn a_stopping_server_closes_connections_without_a_request() {
+        for input in ["", "\r", &get("/1"), &get("/1").repeat(2)] {
+            let mut io = fake_io(usize::MAX);
+            let mut handler = echo_target();
+            handler.on_open(&mut io);
+            io.input = input.into();
+            handler.on_data(&mut io);
+            let sent = io.output.len();
+            assert!(!io.closing);
+            handler.on_drain(&mut io);
+            assert_eq!((io.closing, io.output.len()), (true, sent), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopping_server_answers_the_request_that_has_begun() {
+        let post = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nxy";
+        let http10 = "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n";
+        for (request, begun) in [(post, 1), (post, 30), (post, post.len() - 1), (http10, 5)] {
+            let mut io = fake_io(usize::MAX);
+            let mut handler = echo_target();
+            let (start, rest) = request.split_at(begun);
+            io.input = start.into();
+            handler.on_data(&mut io);
+            handler.on_drain(&mut io);
+            assert!(!io.closing && io.output.is_empty(), "{start:?}");
+            io.input
+                .extend_from_slice((rest.to_owned() + &get("/2")).as_bytes());
+            handler.on_data(&mut io);
+            let output = str::from_utf8(&io.output).unwrap();
+            assert!(output.contains("\r\nConnection: close\r\n"), "{output}");
+            assert_eq!((bodies(&io).len(), io.closing), (1, true), "{output}");
+        }
+    }
+
+    #[test]
+    fn a_stopping_server_closes_once_the_socket_has_room() {
+        // Behind an answer that is not sent yet, there is nothing or one more request.
+        for (behind, answers) in [(String::new(), 1), (get("/2"), 2)] {
+            let mut io = fake_io(0); // full after every write
+            let mut handler = echo_target();
+            io.input = get("/1").into();
+            handler.on_data(&mut io);
+            io.input = behind.into();
+            handler.on_drain(&mut io);
+            assert_eq!((bodies(&io).len(), io.closing), (1, false));
+            io.readiness |= WRITABLE;
+            handler.on_writable(&mut io);
+            assert_eq!((bodies(&io).len(), io.closing), (answers, true));
+        }
     }
 
     #[test]

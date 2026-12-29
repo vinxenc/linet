@@ -4,12 +4,13 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use linet_http::{App, Config, Http1, HttpError, Request, Response};
 use linet_io::Watermarks;
-use linet_rt_tokio::{bind, run, serve};
+use linet_rt_tokio::{bind, run, serve, serve_until};
 use tokio::sync::Notify;
 
 /// A server whose answer is the target and body of the request, or 1 MB for `/large`.
@@ -282,4 +283,51 @@ fn an_error_of_an_app_does_not_end_the_connection() {
         assert!(!head.contains("Connection: close"), "{head}");
         assert_eq!(body, expected);
     }
+}
+
+#[test]
+fn a_stopping_server_finishes_its_requests_and_closes_the_rest() {
+    let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    let (stop, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (started, waits) = mpsc::channel();
+    let (ended, end) = mpsc::channel();
+    let (stopped, gone) = (stop.clone(), go.clone());
+    thread::spawn(move || {
+        let result = run(listeners, move |listener| async move {
+            let http = Http1::new(move |req: Request| {
+                let (go, started) = (gone.clone(), started.clone());
+                async move {
+                    if req.target() == "/wait" {
+                        started.send(()).unwrap();
+                        go.notified().await;
+                    }
+                    Response::text(req.target().to_owned())
+                }
+            });
+            let (stop, grace) = (stopped.notified(), Duration::from_secs(60));
+            let new_handler = || http.handler();
+            serve_until(listener, Watermarks::default(), new_handler, stop, grace).await
+        });
+        ended.send(result).unwrap();
+    });
+
+    let (mut idle, mut waiting) = (connect(addr), connect(addr));
+    write!(idle, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut idle).1, "/1");
+    write!(waiting, "GET /wait HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    let limit = Duration::from_secs(10);
+    waits.recv_timeout(limit).unwrap();
+
+    stop.notify_one();
+    assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+    assert!(TcpStream::connect(addr).is_err());
+    assert!(end.try_recv().is_err(), "a request is not answered yet");
+    go.notify_one();
+    let (head, body) = read_response(&mut waiting);
+    assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+    assert_eq!(body, "/wait");
+    assert_eq!(waiting.read(&mut [0]).unwrap(), 0);
+    drop((idle, waiting));
+    end.recv_timeout(limit).unwrap().unwrap();
 }

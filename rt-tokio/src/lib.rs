@@ -2,7 +2,8 @@
 //!
 //! `serve` is the event loop of one worker: a mio `Poll` watches every socket, tokio watches
 //! only that `Poll`, and one future drives all connections. `Conn` moves the bytes of one
-//! connection between its socket and its buffers.
+//! connection between its socket and its buffers. `serve_until` is `serve` with an end: it stops
+//! accepting when told to, and gives the open connections some time to finish.
 //!
 //! `bind` and `run` start several workers: one thread, runtime and listener each, with nothing
 //! shared between them.
@@ -12,5 +13,5 @@ mod worker;
 mod workers;
 
 use conn::Conn;
-pub use worker::serve;
+pub use worker::{serve, serve_until};
 pub use workers::{bind, run};
