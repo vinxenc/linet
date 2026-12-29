@@ -787,10 +787,10 @@ try the manual commands, answer the self-check question.
 | 1 | mio basics | 77 |
 | 2 | Echo; partial writes | 93 |
 | 3 | Output buffer, backpressure, `drive` | 143 |
-| 4 | HTTP/1.1 | 260 |
-| 5 | mio inside tokio | 312 |
-| 6 | Async handlers | 370 |
-| 7 | One worker per core | 389 |
+| 4 | HTTP/1.1 | 262 |
+| 5 | mio inside tokio | 314 |
+| 6 | Async handlers | 372 |
+| 7 | One worker per core | 393 |
 
 ### Step 1. mio basics
 
@@ -843,7 +843,7 @@ pipelined answers in order; keep-alive rules (1.1 / 1.0); `eof` kept apart from 
 - [ ] A request followed by a half-close still gets its answer.
 
 Tests: `get_root`, `not_found`, `post_echo` (30 KB), `pipelined`, `split_request` (7 bytes at a time),
-`connection_close`, `http10`, `half_close`, `bad_requests` (400/501/413/400/431 + close), `many_clients`
+`connection_close`, `http10`, `half_close`, `bad_requests` (400/501/413/413/400/431 + close), `many_clients`
 (50 × 20). Manual: `curl -i 127.0.0.1:8080/`, `curl -i -d hello 127.0.0.1:8080/echo`.
 
 ### Step 5. mio inside tokio
@@ -1670,7 +1670,7 @@ fn process(c: &mut Conn) {
             }
         };
         let body_len = match body_length(req.headers) {
-            Ok(n) if head_len + n <= MAX_INPUT => n,
+            Ok(n) if head_len.saturating_add(n) <= MAX_INPUT => n,
             Ok(_) => {
                 write_response(&mut c.out, 413, b"Payload Too Large", false);
                 c.close_after = true;
@@ -1734,11 +1734,13 @@ fn body_length(headers: &[httparse::Header]) -> Result<usize, u16> {
 }
 
 fn keep_alive(req: &httparse::Request) -> bool {
-    let conn = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("connection")).map(|h| h.value);
-    match req.version {
-        Some(1) => !conn.is_some_and(|v| v.eq_ignore_ascii_case(b"close")),
-        _ => conn.is_some_and(|v| v.eq_ignore_ascii_case(b"keep-alive")),
-    }
+    // a list like `keep-alive, close`, maybe over several headers; `close` wins
+    let has = |name: &str| {
+        let conn = req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("connection"));
+        let mut options = conn.flat_map(|h| h.value.split(|&b| b == b','));
+        options.any(|o| o.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
+    };
+    !has("close") && (req.version == Some(1) || has("keep-alive"))
 }
 
 fn write_response(out: &mut Vec<u8>, status: u16, body: &[u8], keep_alive: bool) {
@@ -1994,7 +1996,7 @@ fn process(c: &mut Conn) {
             }
         };
         let body_len = match body_length(req.headers) {
-            Ok(n) if head_len + n <= MAX_INPUT => n,
+            Ok(n) if head_len.saturating_add(n) <= MAX_INPUT => n,
             Ok(_) => {
                 write_response(&mut c.out, 413, b"Payload Too Large", false);
                 c.close_after = true;
@@ -2054,11 +2056,13 @@ fn body_length(headers: &[httparse::Header]) -> Result<usize, u16> {
 }
 
 fn keep_alive(req: &httparse::Request) -> bool {
-    let conn = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("connection")).map(|h| h.value);
-    match req.version {
-        Some(1) => !conn.is_some_and(|v| v.eq_ignore_ascii_case(b"close")),
-        _ => conn.is_some_and(|v| v.eq_ignore_ascii_case(b"keep-alive")),
-    }
+    // a list like `keep-alive, close`, maybe over several headers; `close` wins
+    let has = |name: &str| {
+        let conn = req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("connection"));
+        let mut options = conn.flat_map(|h| h.value.split(|&b| b == b','));
+        options.any(|o| o.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
+    };
+    !has("close") && (req.version == Some(1) || has("keep-alive"))
 }
 
 fn write_response(out: &mut Vec<u8>, status: u16, body: &[u8], keep_alive: bool) {
@@ -2355,7 +2359,7 @@ fn process(c: &mut Conn, key: usize, me: &Weak<RefCell<Server>>, spawned: &mut u
             }
         };
         let body_len = match body_length(req.headers) {
-            Ok(n) if head_len + n <= MAX_INPUT => n,
+            Ok(n) if head_len.saturating_add(n) <= MAX_INPUT => n,
             Ok(_) => {
                 write_response(&mut c.out, 413, b"Payload Too Large", false);
                 c.close_after = true;
@@ -2432,11 +2436,13 @@ fn body_length(headers: &[httparse::Header]) -> Result<usize, u16> {
 }
 
 fn keep_alive(req: &httparse::Request) -> bool {
-    let conn = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("connection")).map(|h| h.value);
-    match req.version {
-        Some(1) => !conn.is_some_and(|v| v.eq_ignore_ascii_case(b"close")),
-        _ => conn.is_some_and(|v| v.eq_ignore_ascii_case(b"keep-alive")),
-    }
+    // a list like `keep-alive, close`, maybe over several headers; `close` wins
+    let has = |name: &str| {
+        let conn = req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("connection"));
+        let mut options = conn.flat_map(|h| h.value.split(|&b| b == b','));
+        options.any(|o| o.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
+    };
+    !has("close") && (req.version == Some(1) || has("keep-alive"))
 }
 
 fn write_response(out: &mut Vec<u8>, status: u16, body: &[u8], keep_alive: bool) {
@@ -2552,8 +2558,11 @@ impl AsRawFd for PollFd {
 fn main() -> io::Result<()> {
     let addr: SocketAddr = "0.0.0.0:8080".parse().unwrap();
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // all of them before the message: from then on, the kernel keeps clients until a worker accepts
+    let listeners = (0..workers).map(|_| reuseport_listener(addr)).collect::<io::Result<Vec<_>>>()?;
     println!("step7 listening on {addr} with {workers} workers");
-    let threads: Vec<_> = (0..workers).map(|i| std::thread::spawn(move || worker(i, addr))).collect();
+    let threads: Vec<_> =
+        listeners.into_iter().enumerate().map(|(i, l)| std::thread::spawn(move || worker(i, l))).collect();
     for t in threads {
         t.join().expect("worker panicked")?;
     }
@@ -2572,14 +2581,13 @@ fn reuseport_listener(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// The step-6 event loop, one per thread.
-fn worker(index: usize, addr: SocketAddr) -> io::Result<()> {
+fn worker(index: usize, mut listener: TcpListener) -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let mut poll = Poll::new()?;
         // a separate handle, because `poll.poll()` needs `&mut poll`
         let registry = poll.registry().try_clone()?;
-        let mut listener = reuseport_listener(addr)?;
         registry.register(&mut listener, LISTENER, Interest::READABLE)?;
         let server = Rc::new_cyclic(|me| {
             RefCell::new(Server {
@@ -2752,7 +2760,7 @@ fn process(c: &mut Conn, key: usize, me: &Weak<RefCell<Server>>, spawned: &mut u
             }
         };
         let body_len = match body_length(req.headers) {
-            Ok(n) if head_len + n <= MAX_INPUT => n,
+            Ok(n) if head_len.saturating_add(n) <= MAX_INPUT => n,
             Ok(_) => {
                 write_response(&mut c.out, 413, b"Payload Too Large", false);
                 c.close_after = true;
@@ -2829,11 +2837,13 @@ fn body_length(headers: &[httparse::Header]) -> Result<usize, u16> {
 }
 
 fn keep_alive(req: &httparse::Request) -> bool {
-    let conn = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("connection")).map(|h| h.value);
-    match req.version {
-        Some(1) => !conn.is_some_and(|v| v.eq_ignore_ascii_case(b"close")),
-        _ => conn.is_some_and(|v| v.eq_ignore_ascii_case(b"keep-alive")),
-    }
+    // a list like `keep-alive, close`, maybe over several headers; `close` wins
+    let has = |name: &str| {
+        let conn = req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("connection"));
+        let mut options = conn.flat_map(|h| h.value.split(|&b| b == b','));
+        options.any(|o| o.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
+    };
+    !has("close") && (req.version == Some(1) || has("keep-alive"))
 }
 
 fn write_response(out: &mut Vec<u8>, status: u16, body: &[u8], keep_alive: bool) {
@@ -3010,7 +3020,9 @@ def echo_small(srv):
     s.sendall(b"hello\n")
     got = b""
     while len(got) < 6:
-        got += s.recv(100)
+        chunk = s.recv(100)
+        expect(chunk, f"closed after {got!r}")
+        got += chunk
     s.close()
     expect(got == b"hello\n", f"echo returned {got!r}")
 
@@ -3107,11 +3119,13 @@ def split_request(srv):
 
 
 def connection_close(srv):
-    c = Http()
-    c.send(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-    status, headers, _ = c.response()
-    expect(status == 200 and headers.get("connection") == "close", "Connection: close in the answer")
-    expect(c.closed(), "server closes afterwards")
+    for lines in [b"Connection: close", b"Connection: keep-alive, Close",
+                  b"Connection: keep-alive\r\nConnection: close"]:
+        c = Http()
+        c.send(b"GET / HTTP/1.1\r\nHost: x\r\n" + lines + b"\r\n\r\n")
+        status, headers, _ = c.response()
+        expect(status == 200 and headers.get("connection") == "close", f"{lines!r}: close in the answer")
+        expect(c.closed(), "server closes afterwards")
 
 
 def half_close(srv):
@@ -3135,6 +3149,7 @@ def bad_requests(srv):
         (b"garbage\r\n\r\n", 400),
         (b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 501),
         (b"POST /echo HTTP/1.1\r\nContent-Length: 100000\r\n\r\n", 413),
+        (b"POST /echo HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n", 413),
         (b"POST /echo HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 400),
         (b"GET / HTTP/1.1\r\nX: " + b"a" * 70_000, 431),
     ]
