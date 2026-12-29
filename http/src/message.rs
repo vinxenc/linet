@@ -5,6 +5,15 @@ use linet_core::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, DATE, TRANSFE
 use linet_core::{HeaderName, HeaderValue, StatusCode};
 use linet_h1::Head;
 
+/// The type of the body that an HTML form sends, unless it has files.
+pub(crate) const FORM: &str = "application/x-www-form-urlencoded";
+
+/// The value of the first `name`, decoded.
+fn find<'a>(form: &'a [u8], name: &str) -> Option<Cow<'a, str>> {
+    let mut pairs = form_urlencoded::parse(form);
+    pairs.find(|(key, _)| key == name).map(|(_, value)| value)
+}
+
 /// A complete request. It owns its bytes, so a handler can keep it for as long as it needs.
 pub struct Request {
     /// The bytes of the head as they came. The ranges are places in it.
@@ -53,11 +62,29 @@ impl Request {
     /// The value of the first `name` in the query, decoded: `%20` and `+` are spaces, and U+FFFD
     /// stands for what is not UTF-8. Empty if there is no `=`.
     pub fn query(&self, name: &str) -> Option<Cow<'_, str>> {
-        let mut pairs = form_urlencoded::parse(self.path_and_query().1.as_bytes());
-        pairs.find(|(key, _)| key == name).map(|(_, value)| value)
+        find(self.path_and_query().1.as_bytes(), name)
     }
 
-    fn path_and_query(&self) -> (&str, &str) {
+    /// The value of the first `name` in a body of the type `application/x-www-form-urlencoded`,
+    /// as an HTML form sends it. Decoded like [`query`](Self::query). `None` also if the body has
+    /// another type.
+    pub fn form(&self, name: &str) -> Option<Cow<'_, str>> {
+        find(self.form_body()?, name)
+    }
+
+    /// The body, if it is a form.
+    pub(crate) fn form_body(&self) -> Option<&[u8]> {
+        let is_form = self.content_type().eq_ignore_ascii_case(FORM);
+        is_form.then_some(self.body())
+    }
+
+    /// Without parameters such as `charset`. Empty if there is none.
+    pub(crate) fn content_type(&self) -> &str {
+        let value = self.header("content-type").unwrap_or_default();
+        value.split(';').next().unwrap_or_default().trim()
+    }
+
+    pub(crate) fn path_and_query(&self) -> (&str, &str) {
         let split = |text| str::split_once(text, '?').unwrap_or((text, ""));
         let target = self.target();
         if target.starts_with('/') {
@@ -85,10 +112,19 @@ impl Request {
     /// The value of the first header called `name`, in any case. `None` also if that value is
     /// not UTF-8.
     pub fn header(&self, name: &str) -> Option<&str> {
-        let mut headers = self.headers.iter();
-        let (_, value) =
-            headers.find(|(n, _)| self.head[*n].eq_ignore_ascii_case(name.as_bytes()))?;
-        str::from_utf8(&self.head[*value]).ok()
+        str::from_utf8(self.values(name).next()?).ok()
+    }
+
+    /// The values of all headers called `name`, in any case, as they came: one value may be a list
+    /// with commas. Leaves out those that are not UTF-8.
+    pub fn header_all<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.values(name).filter_map(|v| str::from_utf8(v).ok())
+    }
+
+    fn values<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> {
+        let headers = self.headers.iter();
+        let named = headers.filter(|(n, _)| self.head[*n].eq_ignore_ascii_case(name.as_bytes()));
+        named.map(|(_, value)| &self.head[*value])
     }
 
     /// Empty if the request has none.
@@ -211,6 +247,17 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(request.header(name), value, "{name:?}");
+        }
+        for (name, values) in [
+            ("X-Name", &["first: 1", "second"][..]),
+            ("bytes", &["text"]), // the other one is not UTF-8
+            ("empty", &[""]),
+            ("none", &[]),
+        ] {
+            assert!(
+                request.header_all(name).eq(values.iter().copied()),
+                "{name}"
+            );
         }
     }
 

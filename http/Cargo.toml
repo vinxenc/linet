@@ -22,7 +22,10 @@ percent-encoding = "2"
 # Why: docs/adr/0007-serde-json.md
 serde = "1"
 serde_json = "1"
+# Why: docs/adr/0008-serde-urlencoded.md
+serde_urlencoded = "0.7"
 
 [dev-dependencies]
 linet-rt-tokio = { path = "../rt-tokio" }
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.55", features = ["macros", "rt", "signal", "sync", "time"] }
