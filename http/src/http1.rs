@@ -1607,7 +1607,7 @@ mod tests {
 
     #[test]
     fn a_panic_of_the_error_of_a_stream_goes_no_further() {
-        struct Bad(#[expect(dead_code, reason = "panics when it is dropped")] Bomb);
+        struct Bad(Bomb);
 
         impl std::fmt::Debug for Bad {
             fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result {
