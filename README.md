@@ -22,7 +22,7 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~route table~~ (`linet_http::RouteTable`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, ~~errors with `?` and `app.on_error`~~ (`linet_http::HttpError`), ~~middleware~~ (`app.use_`), ~~routers~~ (`linet_http::Router`, `app.use_path`), ~~graceful shutdown~~ (`linet_rt_tokio::serve_until`). What is left is in the checklist of M3 in section 3. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
+**Next: M3** (framework API, Express style), in this order: ~~route table~~ (`linet_http::RouteTable`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, ~~errors with `?` and `app.on_error`~~ (`linet_http::HttpError`), ~~middleware~~ (`app.use_`), ~~routers~~ (`linet_http::Router`, `app.use_path`), ~~graceful shutdown~~ (`linet_rt_tokio::serve_until`), ~~typed helpers of `Req`~~ (`json`, `query_as`, `params_as`, `form_as`). What is left is in the checklist of M3 in section 3. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -656,7 +656,9 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] `App<S>`, created once per worker in the closure given to `run`; `app.get/post/put/patch/delete/all(path, handler)`, and `app.on(method, path, handler)` for other methods.
 - [x] `Router`, like `express.Router()`: its own routes and middleware, mounted with `app.use_path(prefix, router)`, also inside another router. Unlike in Express, its middleware does not run for a path under the prefix that has no route.
 - [x] `Req`: `method`, `path` (also from an absolute-form target such as `GET http://a/b`), `param`, `query`, `header`, `body`, `state()`.
-- [ ] `Req`: `header_all`, `json::<T>()` (reusing `json()`’s value), `params_as::<T>()`, `query_as::<T>()`, `form`/`form_as::<T>()`.
+- [x] `Req`: `json::<T>()`, from the body. 400 if it does not fit, 415 if the `Content-Type` is not JSON: else a page of another site could send it without a CORS preflight.
+- [x] `Req`: `header_all`, `query_as::<T>()`, `params_as::<T>()`, `form`/`form_as::<T>()`: 400 if a value does not fit, 415 if the body is not a form. No middleware is needed for them, nor for `json::<T>()`.
+- [ ] `Req`: `json::<T>()` reusing the value of the `json()` middleware, if there will be one.
 - [x] `Req`: `locals`, one value of each type.
 - [x] `Res`: `status()`, `json()`, `send()`, `end()`. They return `Sent`, which holds the answer, and a handler must return it: so one that does not send fails to compile, and no `Drop` has to answer 500.
 - [x] `Res`: `header()`. Unlike in Express, a second header with the same name does not replace the first, except for `Content-Type`. A name or value that is not valid panics, so the answer is 500; so does a header that only the server sets (`Content-Length`, `Transfer-Encoding`, `Connection`, `Date`).

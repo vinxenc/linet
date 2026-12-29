@@ -8,9 +8,10 @@ use std::task::{Context, Poll, ready};
 
 use linet_core::StatusCode;
 use percent_encoding::percent_decode_str;
-use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
-use crate::message::Headers;
+use crate::message::{FORM, Headers};
 use crate::middleware::{Answer, Endpoint, Layer, endpoint, layer, stack, sync_layer};
 use crate::route_table::ALL;
 use crate::{Flow, HttpError, Locals, Next, Request, Response, RouteTable};
@@ -375,9 +376,103 @@ impl<S> Req<S> {
         percent_decode_str(params.get(name)?).decode_utf8().ok()
     }
 
+    /// The body, read as JSON. `T` may borrow from it.
+    ///
+    /// ```
+    /// #[derive(serde::Deserialize)]
+    /// struct NewPost {
+    ///     title: String,
+    /// }
+    ///
+    /// # let mut app = linet_http::App::new();
+    /// app.post("/posts", async |req, res| {
+    ///     let post: NewPost = req.json()?;
+    ///     Ok(res.status(201).send(post.title))
+    /// });
+    /// ```
+    ///
+    /// # Errors
+    /// 400 if the body is not JSON or does not fit `T`; the text says where. 415 if the
+    /// `Content-Type` is not `application/json` or one that ends in `+json`: a browser sends
+    /// other types, with any body, from a page of another site without asking the server first.
+    pub fn json<'a, T: Deserialize<'a>>(&'a self) -> Result<T, HttpError> {
+        let kind = self.content_type();
+        let suffix = kind.rsplit_once('+').map_or("", |(_, suffix)| suffix);
+        if !kind.eq_ignore_ascii_case("application/json") && !suffix.eq_ignore_ascii_case("json") {
+            return Err(HttpError::new(
+                415,
+                "the Content-Type must be application/json",
+            ));
+        }
+        serde_json::from_slice(self.body()).map_err(|e| HttpError::new(400, e))
+    }
+
+    /// The query, with its values turned into what `T` has: numbers, `Option`, or an enum whose
+    /// variants are the names. What `T` does not have is ignored.
+    ///
+    /// ```
+    /// #[derive(serde::Deserialize)]
+    /// struct Page {
+    ///     limit: Option<u32>,
+    /// }
+    ///
+    /// # let mut app = linet_http::App::new();
+    /// app.get("/posts", async |req, res| {
+    ///     let page: Page = req.query_as()?;
+    ///     Ok(res.send(format!("{} posts", page.limit.unwrap_or(20))))
+    /// });
+    /// ```
+    ///
+    /// # Errors
+    /// 400 if a value is missing, does not fit or is there twice. `?limit=` is an empty value, not
+    /// a missing one, so it is no number.
+    pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+        from_form(self.path_and_query().1.as_bytes(), "query")
+    }
+
+    /// All that [`param`](Self::param) finds, turned into what `T` has, as with
+    /// [`query_as`](Self::query_as).
+    ///
+    /// # Errors
+    /// 400 if a value does not fit or is not UTF-8. Also if the route has no parameter for a
+    /// field of `T`.
+    pub fn params_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+        // ponytail: written as a form to be read again. A deserializer of our own would save that,
+        // if it ever matters.
+        let mut form = form_urlencoded::Serializer::new(String::new());
+        if let Some((_, params)) = self.app.routes.find(self.method(), self.path()) {
+            for (name, value) in params.iter() {
+                let value = percent_decode_str(value).decode_utf8();
+                let value =
+                    value.map_err(|e| HttpError::new(400, format!("invalid params: {e}")))?;
+                form.append_pair(name, &value);
+            }
+        }
+        from_form(form.finish().as_bytes(), "params")
+    }
+
+    /// The body of an HTML form, turned into what `T` has, as with [`query_as`](Self::query_as).
+    /// For a single value there is [`form`](Request::form).
+    ///
+    /// # Errors
+    /// 400 as for `query_as`, 415 if the body has another `Content-Type` than
+    /// `application/x-www-form-urlencoded`.
+    pub fn form_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+        let form = self.form_body();
+        let form =
+            form.ok_or_else(|| HttpError::new(415, format!("the Content-Type must be {FORM}")))?;
+        from_form(form, "form")
+    }
+
     pub fn state(&self) -> &S {
         &self.app.state
     }
+}
+
+fn from_form<T: DeserializeOwned>(form: &[u8], what: &str) -> Result<T, HttpError> {
+    // The error alone may be only "invalid digit found in string".
+    serde_urlencoded::from_bytes(form)
+        .map_err(|e| HttpError::new(400, format!("invalid {what}: {e}")))
 }
 
 impl<S> Deref for Req<S> {
@@ -491,10 +586,20 @@ mod tests {
 
     /// What `app` answers with. No handler here waits.
     fn respond<S>(app: &impl Fn(Request) -> Responding<S>, method: &str, target: &str) -> Response {
-        let bytes = format!("{method} {target} HTTP/1.1\r\nHost: a\r\nX-A: b\r\n\r\n");
+        respond_to(app, method, target, "X-A: b", b"body")
+    }
+
+    fn respond_to<S>(
+        app: &impl Fn(Request) -> Responding<S>,
+        method: &str,
+        target: &str,
+        header: &str,
+        body: &[u8],
+    ) -> Response {
+        let bytes = format!("{method} {target} HTTP/1.1\r\nHost: a\r\n{header}\r\n\r\n");
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-        let mut answer = pin!(app(Request::new(&head, bytes.as_bytes(), b"body")));
+        let mut answer = pin!(app(Request::new(&head, bytes.as_bytes(), body)));
         let mut context = Context::from_waker(Waker::noop());
         let Poll::Ready(response) = answer.as_mut().poll(&mut context) else {
             panic!("{method} {target} waits");
@@ -588,6 +693,217 @@ mod tests {
         let second = answer(&app, "POST", "/");
         assert_eq!(second, (200, "text/plain: 2 b body".to_owned()));
         assert_eq!(answer(&app, "GET", "/").1, "text/plain: 2");
+    }
+
+    #[test]
+    fn json_bodies() {
+        #[derive(Deserialize)]
+        struct Post<'a> {
+            id: u8,
+            title: &'a str,
+        }
+        let mut app = App::new();
+        app.post("/", async |req, res| {
+            let Post { id, title } = req.json()?;
+            Ok(res.send(format!("{id} {title}")))
+        });
+        let app = app.into_handler();
+        let good = r#"{"id":1,"title":"é","more":[]}"#.as_bytes();
+        let json = "Content-Type: application/json";
+        let not_json = "the Content-Type must be application/json";
+        for (header, body, status, expected) in [
+            (json, good, 200, "1 é"),
+            (
+                "content-type: Application/JSON ; charset=utf-8",
+                good,
+                200,
+                "1 é",
+            ),
+            (
+                "Content-Type: application/merge-patch+json",
+                good,
+                200,
+                "1 é",
+            ),
+            ("Content-Type: text/plain", good, 415, not_json),
+            (
+                "Content-Type: text/plain; a=application/json",
+                good,
+                415,
+                not_json,
+            ),
+            ("Content-Type: application/jsonp", good, 415, not_json),
+            ("Content-Type: json", good, 415, not_json),
+            ("X-A: b", good, 415, not_json),
+            (json, b"", 400, "EOF while parsing a value"),
+            (json, b"{", 400, "EOF while parsing an object"),
+            (json, br#"{"id":1}"#, 400, "missing field `title`"),
+            (json, br#"{"id":256,"title":""}"#, 400, "invalid value"),
+            (
+                json,
+                br#"{"id":1,"title":""} x"#,
+                400,
+                "trailing characters",
+            ),
+            (
+                json,
+                b"{\"id\":1,\"title\":\"\xff\"}",
+                400,
+                "invalid unicode",
+            ),
+        ] {
+            let response = respond_to(&app, "POST", "/", header, body);
+            let text = str::from_utf8(&response.body).unwrap();
+            let case = format!("{header} {}: {text}", body.escape_ascii());
+            assert_eq!(response.status, status, "{case}");
+            assert!(text.starts_with(expected), "{case}");
+        }
+    }
+
+    #[test]
+    fn queries_params_and_forms() {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Sort {
+            New,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Fields {
+            id: u8,
+            name: Option<String>,
+            sort: Option<Sort>,
+        }
+        fn show(fields: &Fields) -> String {
+            let Fields { id, name, sort } = fields;
+            format!("{id} {name:?} {sort:?}")
+        }
+        let mut app = App::new();
+        app.get("/query", async |req, res| {
+            Ok(res.send(show(&req.query_as()?)))
+        });
+        app.get("/params/:id/:name", async |req, res| {
+            Ok(res.send(show(&req.params_as()?)))
+        });
+        app.post(
+            "/form",
+            async |req, res| Ok(res.send(show(&req.form_as()?))),
+        );
+        app.post("/form/name", async |req, res| {
+            res.send(format!("{:?}", req.form("name")))
+        });
+        let app = app.into_handler();
+        let form = "Content-Type: Application/x-www-form-urlencoded; charset=utf-8";
+        let other = "Content-Type: application/json";
+        for (method, target, header, body, status, expected) in [
+            (
+                "GET",
+                "/query?id=7&name=a+%C3%A9%26&more=1&sort=new",
+                other,
+                "",
+                200,
+                r#"7 Some("a é&") Some(New)"#,
+            ),
+            ("GET", "/query?id=7", other, "id=8", 200, "7 None None"),
+            (
+                "GET",
+                "/query",
+                other,
+                "",
+                400,
+                "invalid query: missing field `id`",
+            ),
+            (
+                "GET",
+                "/query?id=x",
+                other,
+                "",
+                400,
+                "invalid query: invalid digit found in string",
+            ),
+            ("GET", "/query?id=", other, "", 400, "invalid query: "),
+            (
+                "GET",
+                "/query?id=1&id=2",
+                other,
+                "",
+                400,
+                "invalid query: duplicate field `id`",
+            ),
+            (
+                "GET",
+                "/query?id=1&sort=old",
+                other,
+                "",
+                400,
+                "invalid query: unknown variant `old`",
+            ),
+            // A `+` is a space only in a query, and what is encoded cannot add a field.
+            (
+                "GET",
+                "/params/7/a+b%20%26id=8%2F?id=9",
+                other,
+                "",
+                200,
+                r#"7 Some("a+b &id=8/") None"#,
+            ),
+            (
+                "GET",
+                "/params/256/a",
+                other,
+                "",
+                400,
+                "invalid params: number too large",
+            ),
+            (
+                "GET",
+                "/params/7/%ff",
+                other,
+                "",
+                400,
+                "invalid params: invalid utf-8",
+            ),
+            (
+                "POST",
+                "/form?id=9",
+                form,
+                "id=7&name=a+b",
+                200,
+                r#"7 Some("a b") None"#,
+            ),
+            (
+                "POST",
+                "/form",
+                form,
+                "name=a",
+                400,
+                "invalid form: missing field `id`",
+            ),
+            (
+                "POST",
+                "/form",
+                other,
+                "id=7",
+                415,
+                "the Content-Type must be application/x-www-form-urlencoded",
+            ),
+            (
+                "POST",
+                "/form/name",
+                form,
+                "id=7&name=a%26&name=b",
+                200,
+                r#"Some("a&")"#,
+            ),
+            ("POST", "/form/name", form, "id=7", 200, "None"),
+            ("POST", "/form/name", other, "name=a", 200, "None"),
+            ("POST", "/form/name", "X-A: b", "name=a", 200, "None"),
+        ] {
+            let response = respond_to(&app, method, target, header, body.as_bytes());
+            let text = str::from_utf8(&response.body).unwrap();
+            let case = format!("{method} {target} {header} {body}: {text}");
+            assert_eq!(response.status, status, "{case}");
+            assert!(text.starts_with(expected), "{case}");
+        }
     }
 
     #[test]
