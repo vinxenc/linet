@@ -33,6 +33,8 @@ use crate::{Flow, HttpError, Locals, Next, Request, Response, RouteTable};
 /// ```
 ///
 /// [`RouteTable`] describes the paths, and which route wins. A request without a route gets a 404.
+/// For one of your own, add `app.all("/*rest", handler)`, and the same for `/`, which `/*rest`
+/// leaves out: any other route wins over them.
 /// A [`Router`] groups routes.
 ///
 /// A handler returns the [`Sent`] of its answer, or a `Result` with it: see [`HttpError`].
@@ -673,6 +675,32 @@ mod tests {
         ] {
             let expected = (200, format!("text/plain: {expected}"));
             assert_eq!(answer(&app, "GET", target), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn a_404_of_your_own() {
+        async fn not_found(_: Req, res: Res) -> Sent {
+            res.status(404).send("own")
+        }
+        let mut app = App::new();
+        app.all("/*rest", not_found);
+        app.all("/", not_found);
+        app.get("/a", async |_, res| res.send("a"));
+        app.get("/files/*path", async |_, res| res.send("file"));
+        let app = app.into_handler();
+        for (method, target, status, body) in [
+            ("GET", "/a", 200, "a"),
+            ("HEAD", "/a", 200, "a"),
+            ("GET", "/files/b", 200, "file"),
+            ("GET", "/", 404, "own"),
+            ("GET", "/b/c?d=e", 404, "own"),
+            ("POST", "/a", 404, "own"),
+            // Not a path, so no route can have it.
+            ("OPTIONS", "*", 404, "Not Found"),
+        ] {
+            let expected = (status, format!("text/plain: {body}"));
+            assert_eq!(answer(&app, method, target), expected, "{method} {target}");
         }
     }
 

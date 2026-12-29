@@ -667,7 +667,8 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] Middleware chain with ownership passing (`Next::run`) and the synchronous fast path; for every request (`use_`, `use_sync`), also without a route, and for the routes of a `Router` that are added after it. Unlike in Express, one of the app also runs for routes that were added before it.
 - [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
-- [ ] 204 and 304 semantics (no body; `HEAD` done in M1); configurable 404 for unknown paths.
+- [x] 204 and 304 semantics (no body, no `Content-Length`; `HEAD` done in M1).
+- [x] A 404 of your own for unknown paths: `app.all("/*rest", handler)` and `app.all("/", handler)`. Every other route wins over them. No API of its own. Not for `OPTIONS *`, which has no path: middleware can answer that.
 - [x] Graceful shutdown (`linet_rt_tokio::serve_until`): stops accepting, answers the requests that have begun with `Connection: close`, and ends after the last connection or a timeout. A client that does not close its side holds it up for at most 5 s. Pipelined requests behind the one that has begun, and those still on the way, are not answered.
 - [x] `catch_unwind` around handlers answers 500.
 - [x] Async handlers on any tokio library, without a task: `IoContext::waker` and `ConnectionHandler::on_wake` lead from a waker back to the connection. One request per connection at a time, so pipelined answers stay in order.
