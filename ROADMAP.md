@@ -1,12 +1,10 @@
-# HTTP/1.1 Rust framework on tokio — working notes
+# Roadmap — the detailed plan
 
-A high-performance HTTP framework in Rust inspired by uWebSockets: tokio stays the runtime, the core
-handles thousands of connections with **one task per worker** and a few bytes per idle connection,
-and the public API is **Express-style**. This README is the only file kept in the repo, so it carries
-everything needed to continue: where to resume, a summary, the full plan, a tested minimal server built
-in 7 steps, the Feed API task, and the full source of the steps.
+How linet is built and what comes next: where to resume, the architecture, the milestones with every
+open item, the Feed API task, and a tested minimal server in 7 steps with its full source. How to
+*use* linet is in the [README](README.md), which also has the short version of the checklist.
 
-Status: 2026-12-17. The plan was exported from the Claude Doc
+Status: 2026-12-29. The plan was exported from the Claude Doc
 "Plan: HTTP/1.1 Rust framework on tokio" (https://claude.ai/artifact/1e4n7ck1SSkR77vdi4YCyX); this file is the copy to keep.
 
 **Contents**
@@ -22,7 +20,14 @@ Status: 2026-12-17. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: M3** (framework API, Express style), in this order: ~~route table~~ (`linet_http::RouteTable`), ~~owned `Request` with headers~~, ~~async handlers~~, ~~`App` with `Req`/`Res`~~ (`linet_http::App`), ~~`res.header()`~~, ~~errors with `?` and `app.on_error`~~ (`linet_http::HttpError`), ~~middleware~~ (`app.use_`), ~~routers~~ (`linet_http::Router`, `app.use_path`), ~~graceful shutdown~~ (`linet_rt_tokio::serve_until`), ~~typed helpers of `Req`~~ (`json`, `query_as`, `params_as`, `form_as`). What is left is in the checklist of M3 in section 3. M2 is done: bodies, limits and timeouts are in `linet_http::Config`. Try it: `cargo run --release -p linet-http --example app`.
+**Next: the rest of M3** (framework API, Express style), in this order. The details are in the checklist of M3 in section 3.
+
+1. Streaming response bodies: `res.stream(...)` with backpressure.
+2. `Upgrade` hook: `http` hands the connection to another `ConnectionHandler`.
+3. The `plugins` crate: `cors` and `logger`. Then a JWT guard as an example, and validation.
+4. Acceptance: the Feed API on this API.
+
+M0 to M2 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -193,7 +198,7 @@ mio does very little, and on Linux each call maps to one syscall (read from mio 
 - Switching `WRITABLE` costs one `epoll_ctl(MOD)` per change. Keeping `EPOLLOUT` registered all the time cost 5–12% in M0, so keep switching it.
 - The listen backlog is set by us through socket2 (4096), not by mio’s default.
 
-A minimal server built on this backend, split into 7 tested steps: see section 4 of this README.
+A minimal server built on this backend, split into 7 tested steps: see section 4.
 
 ### Design principle: mechanism in core, policy in plugins
 
@@ -213,8 +218,9 @@ The core provides mechanisms and hooks; every policy lives in plugins, middlewar
 | Concern | Where it lives | What the core provides |
 | --- | --- | --- |
 | Connection limits, accept rate | `AcceptPolicy` plugin | The hook, listener pause and resume, `WorkerStats` |
-| Request rate limiting, CORS, gzip, auth | Middleware | The middleware chain with its synchronous fast path |
-| Metrics, access log, slow-handler warnings | Plugin | The poll hook, `WorkerStats` |
+| CORS, access log | The `plugins` crate | The middleware chain with its synchronous fast path |
+| Request rate limiting, gzip, auth | Middleware of the application, or later a plugin | The same |
+| Metrics, slow-handler warnings | Plugin | The poll hook, `WorkerStats` |
 | Database pools, pipelining, transactions, reconnect, ORM | Application or a database crate | The per-worker factory, cancellation and shutdown semantics |
 | Whether to move CPU-heavy work off the worker thread | Application | Nothing extra: `tokio::task::spawn_blocking` works directly |
 | Validation | Middleware (`express::validate*`) | Typed `Req` helpers |
@@ -249,15 +255,7 @@ server.accept_policy(MaxConnections::new(50_000).then(AcceptRate::per_sec(2_000)
 - When unsure, keep it out of the core and record it as an open question in this document.
 - Use mio for readiness. Do not write epoll or kqueue calls by hand; an exception needs a measurement and an ADR. A special fd goes through `mio::unix::SourceFd`.
 
-**Core mechanisms still missing in the prototype** (from the express-opt review)
-
-- [x] `catch_unwind` around the synchronous handler in `Http1`. The release profile keeps the default `panic = "unwind"`.
-- [x] `catch_unwind` around every poll of an async handler, and around dropping one.
-- [x] Handler timeout on the timer wheel, answering 503. The handler is dropped, so no late answer can come.
-- [x] Header read timeout, counted from the first byte of a request, and body read timeout, counted from the end of the head.
-- [x] File-descriptor exhaustion: when `accept` fails with EMFILE/ENFILE, retry from a timer (the mio listener is edge-triggered and may not signal again).
-- [x] Graceful shutdown: stop accepting, drain in-flight requests with a deadline, close idle connections (`serve_until`, `ConnectionHandler::on_drain`). Waiting for SIGTERM is up to the application: tokio has that already.
-- [ ] `AcceptPolicy` hook, `WorkerStats`, and the handler poll hook, each measured to cost nothing when unused.
+What is still missing of these mechanisms is listed in section 1.
 
 ### Repository layout
 
@@ -278,6 +276,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 │   │   ├── ws/           # <name>-ws: frame codec, handshake, permessage-deflate  [later]
 │   │   ├── sse/          # <name>-sse: text/event-stream encoder               [later]
 │   │   └── h2/           # <name>-h2: frames, HPACK, flow control              [later]
+│   ├── plugins/          # <name>-plugins: optional middleware, a module each: cors, logger   [M3]
 │   ├── pubsub/           # <name>-pubsub: topics, per-worker registry, cross-worker fan-out [later]
 │   ├── grpc/             # <name>-grpc: gRPC over h2, prost codegen             [later]
 │   └── framework/        # <name>: re-exports, feature flags [later; App is in http]
@@ -291,7 +290,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 
 **Rules that keep it scalable**
 
-- **Dependencies point one way.** `framework` → `http`; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
+- **Dependencies point one way.** `framework` → `http`; `plugins` → `http`, never the other way round; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
 - **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_wake`, `on_timeout`, `on_drain`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
 - **Shared HTTP types.** `http` holds the request and response types used for both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
 - **Opt-in feature flags** on the `framework` crate: `tls`, `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
@@ -345,7 +344,7 @@ The prototype only frames requests on `\r\n\r\n`: no header validation, no `Date
 
 Prototype code shared in the chat: `m0.rs`, `m0_notask.rs`, `hyper_baseline.rs`, `loadgen.rs`, `measure.sh`.
 
-Next step: turn `m0-notask` into the full Feed API server, keeping the zero-tasks-per-connection design. Requirements: Appendix A of this README.
+Next step: turn `m0-notask` into the full Feed API server, keeping the zero-tasks-per-connection design. Requirements: Appendix A.
 
 ### Express layer prototype
 
@@ -658,14 +657,17 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] `Req`: `method`, `path` (also from an absolute-form target such as `GET http://a/b`), `param`, `query`, `header`, `body`, `state()`.
 - [x] `Req`: `json::<T>()`, from the body. 400 if it does not fit, 415 if the `Content-Type` is not JSON: else a page of another site could send it without a CORS preflight.
 - [x] `Req`: `header_all`, `query_as::<T>()`, `params_as::<T>()`, `form`/`form_as::<T>()`: 400 if a value does not fit, 415 if the body is not a form. No middleware is needed for them, nor for `json::<T>()`.
-- [ ] `Req`: `json::<T>()` reusing the value of the `json()` middleware, if there will be one.
 - [x] `Req`: `locals`, one value of each type.
 - [x] `Res`: `status()`, `json()`, `send()`, `end()`. They return `Sent`, which holds the answer, and a handler must return it: so one that does not send fails to compile, and no `Drop` has to answer 500.
 - [x] `Res`: `header()`. Unlike in Express, a second header with the same name does not replace the first, except for `Content-Type`. A name or value that is not valid panics, so the answer is 500; so does a header that only the server sets (`Content-Length`, `Transfer-Encoding`, `Connection`, `Date`).
-- [ ] `Res`: streaming `write()` with backpressure (`on_writable`) and cork.
+- [ ] `Res`: streaming body with backpressure (`on_writable`) and cork.
 - [x] Errors: handlers and middleware return `Sent` or `Result<Sent, HttpError>`. `?` makes a 500 of any error, `HttpError::new(status, source)` another status. `app.on_error(|error, res| ...)` makes the answer, which keeps the headers that middleware had set, except for `Content-Type`. It gets no `Req`, because the handler has used it up. Without it, a 4xx shows its text to the client, a 5xx goes to stderr.
 - [x] Middleware chain with ownership passing (`Next::run`) and the synchronous fast path; for every request (`use_`, `use_sync`), also without a route, and for the routes of a `Router` that are added after it. Unlike in Express, one of the app also runs for routes that were added before it.
-- [ ] Optional middleware, kept outside the core: `json()` (with the 415 charset check), `urlencoded()`, `cors()`, `logger()`, and a JWT guard example.
+- [ ] `plugins` crate (`linet-plugins`, folder `plugins/`): optional middleware, not part of `http`. One crate with a module for each, using only the public API of `http`, so an application that does not depend on it pays nothing.
+  - [ ] `cors()`: also answers the preflight request.
+  - [ ] `logger()`: method, path, status and time of each request.
+- [ ] JWT guard, as an example.
+- [x] ~~`json()` and `urlencoded()` middleware~~: not needed, `req.json()` and `req.form_as()` do it where the value is used.
 - [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
 - [x] 204 and 304 semantics (no body, no `Content-Length`; `HEAD` done in M1).
 - [x] A 404 of your own for unknown paths: `app.all("/*rest", handler)` and `app.all("/", handler)`. Every other route wins over them. No API of its own. Not for `OPTIONS *`, which has no path: middleware can answer that.

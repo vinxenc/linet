@@ -19,3 +19,8 @@ pub use linet_core::StatusCode;
 pub use message::{Request, Response};
 pub use middleware::{Flow, Locals, Next};
 pub use route_table::{Params, RouteTable};
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;

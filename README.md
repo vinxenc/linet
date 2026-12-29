@@ -1,0 +1,274 @@
+# linet
+
+A fast HTTP/1.1 server framework for Rust on tokio, with an API in the style of Express. Each core
+runs one worker, and one task per worker handles all of its connections, so an idle connection
+costs about 135 bytes instead of a task. [benchmark/README.md](benchmark/README.md) compares it with
+hyper, actix-web, ntex and uWebSockets.
+
+**Status:** in development, not on crates.io, and the API may still change. See the
+[roadmap](#roadmap). It runs on Linux and macOS.
+
+## Getting started
+
+```toml
+[dependencies]
+linet-http = { git = "https://github.com/vinxenc/linet" }
+linet-io = { git = "https://github.com/vinxenc/linet" }
+linet-rt-tokio = { git = "https://github.com/vinxenc/linet" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+```rust,no_run
+use std::{io, thread};
+
+use linet_http::{App, Http1};
+use linet_io::Watermarks;
+use linet_rt_tokio::{bind, run, serve};
+
+fn main() -> io::Result<()> {
+    let workers = thread::available_parallelism()?;
+    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
+    run(listeners, |listener| async move {
+        // Runs once per worker, each on its own thread.
+        let mut app = App::new();
+        app.get("/", async |_, res| res.send("Hello, World!"));
+        app.get("/hello/:name", async |req, res| match req.param("name") {
+            Some(name) => res.send(format!("Hello, {name}!")),
+            None => res.status(400).send("the name is not UTF-8"),
+        });
+        let http = Http1::new(app.into_handler());
+        serve(listener, Watermarks::default(), || http.handler()).await
+    })
+}
+```
+
+[`http/examples/app.rs`](http/examples/app.rs) is a larger one, with state, errors, middleware and a
+graceful stop:
+
+```sh
+cargo run --release -p linet-http --example app
+```
+
+## Routes
+
+`get`, `post`, `put`, `patch`, `delete`, `all`, and `on(method, path, handler)` for other methods.
+In a path, `:name` stands for one segment, and `*name` at the end for all that is left.
+
+```rust
+use linet_http::{App, Req, Res, Sent};
+
+async fn not_found(_: Req, res: Res) -> Sent {
+    res.status(404).send("nothing here")
+}
+
+fn routes(app: &mut App) {
+    app.get("/posts/:id", async |req, res| {
+        res.send(format!("post {:?}", req.param("id")))
+    });
+    app.get("/files/*path", async |req, res| {
+        res.send(format!("file {:?}", req.param("path")))
+    });
+    // A 404 of your own. Every other route wins over these two.
+    app.all("/*rest", not_found);
+    app.all("/", not_found);
+}
+```
+
+- The order of the routes does not matter: fixed text wins over `:name`, and that over `*name`.
+- Upper and lower case are different. A `/` at the end makes no difference.
+- `HEAD` is answered by the route for `GET`.
+- A decoded parameter may contain `/` and `..`: check it before using it in a file path.
+
+## Reading the request
+
+| | |
+| --- | --- |
+| `req.method()`, `req.path()` | As they were sent |
+| `req.param("id")`, `req.query("page")`, `req.form("title")` | One value, decoded |
+| `req.header("accept")`, `req.header_all("cookie")` | Names in any case |
+| `req.body()` | The bytes |
+| `req.json::<T>()`, `req.query_as::<T>()`, `req.params_as::<T>()`, `req.form_as::<T>()` | All values, as a type of yours |
+| `req.state()`, `req.locals` | See [State](#state) and [Middleware](#middleware) |
+
+The typed ones need no middleware. They fail with 400 if a value does not fit; `json` and `form_as`
+with 415 if the `Content-Type` is another one.
+
+```rust
+use linet_http::App;
+use serde::Deserialize;
+use serde_json::json;
+
+#[derive(Deserialize)]
+struct NewPost {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    limit: Option<u32>,
+}
+
+fn routes(app: &mut App) {
+    app.post("/posts", async |req, res| {
+        let post: NewPost = req.json()?;
+        Ok(res.status(201).json(&json!({ "title": post.title })))
+    });
+    app.get("/posts", async |req, res| {
+        let page: Page = req.query_as()?;
+        Ok(res.send(format!("{} posts", page.limit.unwrap_or(20))))
+    });
+}
+```
+
+## Answering
+
+`res.status(code)` and `res.header(name, value)` prepare the answer; `res.send(text)`,
+`res.json(&value)` and `res.end()` send it. These use up `res` and return a `Sent`, which the handler
+must return: one that sends nothing, or twice, does not compile.
+
+- `send` is plain text, not HTML. For HTML, set the `Content-Type` with `header`.
+- A second header with the same name does not replace the first, except for `Content-Type`.
+- `Content-Length`, `Transfer-Encoding`, `Connection` and `Date` are set by the server only. Setting one,
+  or a name or value that is not valid, panics.
+
+## Errors
+
+A handler returns `Sent` or `Result<Sent, HttpError>`. `?` turns any error into a 500, and
+`HttpError::new(status, source)` makes another status.
+
+```rust
+use linet_http::{App, HttpError};
+use serde_json::json;
+
+fn routes(app: &mut App) {
+    app.get("/double/:n", async |req, res| {
+        let n = req.param("n").ok_or(HttpError::new(400, "not UTF-8"))?;
+        let n: u32 = n.parse().map_err(|e| HttpError::new(400, e))?;
+        Ok(res.send((u64::from(n) * 2).to_string()))
+    });
+    // Optional: makes the answer to every error.
+    app.on_error(|error, res| {
+        eprintln!("{error:?}");
+        res.status(error.status()).json(&json!({ "error": "sorry" }))
+    });
+}
+```
+
+Without `on_error`, the client sees the text of an error below 500. For all others it gets only the
+name of the status, and the error goes to stderr. A handler that panics is answered with 500, and
+the other connections go on.
+
+## State
+
+Each worker has an `App` and a state of its own, so the state needs no lock: `Cell`, `RefCell` and
+`Rc` are fine. What all workers must share needs an `Arc`, a database or the like.
+
+```rust
+use std::cell::Cell;
+
+use linet_http::App;
+
+fn app() -> App<Cell<u64>> {
+    let mut app = App::with_state(Cell::new(0));
+    app.get("/count", async |req, res| {
+        let count = req.state().get() + 1;
+        req.state().set(count);
+        res.send(count.to_string())
+    });
+    app
+}
+```
+
+Handlers run on the thread of the event loop. They can await anything from tokio, but code that
+blocks or computes for long stops every connection of its worker: use `tokio::task::spawn_blocking`.
+
+## Middleware
+
+`app.use_` adds one for every request, `app.use_sync` one that neither waits nor looks at the answer,
+which is faster. A `Router` groups routes, and its middleware is only for the routes added after it.
+
+```rust
+use linet_http::{App, Flow, HttpError, Next, Req, Res, Router, Sent};
+
+struct User(String);
+
+async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
+    let name = req.header("x-user").ok_or(HttpError::new(401, "who are you?"))?;
+    let user = User(name.to_owned());
+    req.locals.insert(user); // for the handler
+    next.run(req, res).await
+}
+
+fn posts() -> Router {
+    let mut posts = Router::new();
+    posts.get("/", async |_, res| res.send("all posts"));
+    posts.use_(auth); // only for the routes below
+    posts.post("/", async |req, res| {
+        let User(name) = req.locals.get().expect("auth has set it");
+        res.status(201).send(format!("a post by {name}"))
+    });
+    posts
+}
+
+fn routes(app: &mut App) {
+    app.use_sync(|_, res| Ok(Flow::Continue(res.header("X-Frame-Options", "DENY"))));
+    app.use_path("/posts", posts());
+}
+```
+
+## Limits, timeouts and stopping
+
+`Http1::with_config` takes a `Config`. The defaults:
+
+| Field | Default | Answer when exceeded |
+| --- | --- | --- |
+| `max_head` | 16 KiB | 431 |
+| `max_headers` | 32 | 431 |
+| `max_body` | 1 MiB | 413 |
+| `head_timeout` | 10 s | 408 |
+| `body_timeout` | 30 s | 408 |
+| `handler_timeout` | 60 s | 503, and the handler is dropped where it waits |
+| `idle_timeout` | 75 s | The connection is closed |
+
+```rust
+use linet_http::{App, Config, Http1};
+
+let config = Config {
+    max_body: 10 * 1024 * 1024,
+    ..Config::default()
+};
+let http = Http1::with_config(config, App::new().into_handler());
+```
+
+`serve_until` is `serve` with an end: it stops accepting, answers the requests that have begun, and
+returns after the last connection or a timeout. [`http/examples/app.rs`](http/examples/app.rs) calls it on
+SIGTERM and Ctrl-C.
+
+## Different from Express
+
+- `use` is a keyword in Rust, so it is `app.use_(middleware)`, and `app.use_path(prefix, router)`.
+- Middleware of the app also runs for routes that were added before it.
+- Middleware of a router does not run for a path without a route.
+- There is no `app.get(path, auth, handler)`: put the route on a `Router` with that middleware.
+- `on_error` gets no request.
+
+## Roadmap
+
+- [x] **M0** Event loop, workers, backpressure
+- [x] **M1** HTTP/1.1 parser, keep-alive, pipelining
+- [x] **M2** Request bodies, limits, timeouts
+- [ ] **M3** Framework API
+  - [x] Routes, `Router`, typed requests, errors, middleware, graceful stop
+  - [ ] Streaming response bodies
+  - [ ] `Upgrade` hook, for WebSocket later
+  - [ ] Plugins in a crate of their own: CORS and logger
+  - [ ] Validation, and an example with JWT
+  - [ ] Acceptance: the Feed API on this API
+- [ ] **M4** TLS, hooks for metrics and tracing
+- [ ] **M5** Hardening and release 0.1
+- [ ] **M6** Optional io_uring backend on Linux
+- [ ] After 0.1: WebSocket, SSE, HTTP/2, gRPC
+
+M0 to M2 still have a few open items. They, the design and the reasons are in
+[ROADMAP.md](ROADMAP.md).
