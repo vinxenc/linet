@@ -46,12 +46,14 @@ pub struct Config {
     /// `max_body` on the slowest connection that should work.
     pub body_timeout: Duration,
     /// How long a connection stays open without a request, or while the client takes nothing
-    /// of an answer. While output is queued, only this one counts; the time for the rest of a
-    /// head or body, or for the handler, starts again after that.
+    /// of an answer, or a streamed body writes nothing. While output is queued, only this one
+    /// counts; the time for the rest of a head or body, or for the handler, starts again after
+    /// that.
     pub idle_timeout: Duration,
-    /// For the handler, from the end of the request. Then it is dropped, wherever it waits, and
-    /// the answer is 503. Cannot stop a handler that never waits. Does not count while earlier
-    /// answers are queued, when a 503 could not be sent either: see `idle_timeout`.
+    /// For the handler, from the end of the request, but not for a body that it streams. Then it
+    /// is dropped, wherever it waits, and the answer is 503. Cannot stop a handler that never
+    /// waits. Does not count while earlier answers are queued, when a 503 could not be sent
+    /// either: see `idle_timeout`.
     pub handler_timeout: Duration,
 }
 
@@ -481,10 +483,14 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
         let keep_alive = response.is_some() && after.keep_alive && !self.draining;
-        // 1xx is not an answer: the client would go on waiting for one.
-        let response = response.filter(|r| !r.status.is_informational());
-        let response =
-            response.unwrap_or_else(|| Response::error(StatusCode::INTERNAL_SERVER_ERROR));
+        let response = match response {
+            Some(response) if !response.status.is_informational() => response,
+            // 1xx is not an answer: the client would go on waiting for one.
+            other => {
+                caught(|| drop(other)); // a stream holds values of the application
+                Response::error(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        };
         // Chunks came with HTTP/1.1. Before, only the end of the connection can end a stream.
         let chunked = !after.http10;
         let keep_alive = keep_alive && (chunked || matches!(response.body, Body::Full(_)));
@@ -1554,14 +1560,16 @@ mod tests {
         assert!(io.closing);
     }
 
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("a panic for the test");
+        }
+    }
+
     #[test]
     fn a_panic_while_a_handler_is_dropped_goes_no_further() {
-        struct Bomb;
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                panic!("a panic for the test");
-            }
-        }
         let http = Http1::new(|_| async {
             let _bomb = Bomb;
             pending().await
@@ -1571,6 +1579,27 @@ mod tests {
         io.input = get("/").into();
         handler.on_data(&mut io);
         drop(handler);
+    }
+
+    #[test]
+    fn a_panic_while_an_unused_stream_is_dropped_goes_no_further() {
+        for (status, line) in [
+            (StatusCode::CONTINUE, "500 "),
+            (StatusCode::NO_CONTENT, "204 "),
+        ] {
+            let http = Http1::new(move |_| {
+                let bomb = Bomb;
+                let response = Response::stream(async move |_| {
+                    let _bomb = bomb;
+                    Ok(())
+                });
+                ready(Response { status, ..response })
+            });
+            let mut io = fake_io(usize::MAX);
+            io.input = get("/").into();
+            http.handler().on_data(&mut io);
+            assert!(sent(&mut io).starts_with(&format!("HTTP/1.1 {line}")));
+        }
     }
 
     /// Answers `/stream` with a body that sends what comes through the gate, each part twice, until
