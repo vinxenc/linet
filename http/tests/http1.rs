@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use linet_h1::Chunked;
 use linet_http::{App, Config, Http1, HttpError, Request, Response};
-use linet_io::Watermarks;
+use linet_io::{ConnectionHandler, IoContext, Readiness, Watermarks};
 use linet_rt_tokio::{bind, run, serve, serve_until};
 use tokio::sync::Notify;
 
@@ -424,4 +424,78 @@ fn a_stopping_server_finishes_its_requests_and_closes_the_rest() {
     assert_eq!(waiting.read(&mut [0]).unwrap(), 0);
     drop((idle, waiting));
     end.recv_timeout(limit).unwrap().unwrap();
+}
+
+/// Sends back what it gets, in upper case, until the client is done.
+struct Shout;
+
+impl ConnectionHandler for Shout {
+    fn on_data(&mut self, io: &mut dyn IoContext) {
+        let bytes = io.read_buf().to_ascii_uppercase();
+        io.write(&bytes);
+        io.consume(bytes.len());
+        if io.readiness().contains(Readiness::READ_CLOSED) {
+            io.shutdown();
+        }
+    }
+
+    fn on_timeout(&mut self, _io: &mut dyn IoContext) {
+        panic!("nobody has set a timeout");
+    }
+}
+
+#[test]
+fn an_upgraded_connection_speaks_another_protocol() {
+    let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    thread::spawn(move || {
+        run(listeners, |listener| async move {
+            let mut app = App::new();
+            app.get("/shout", async |req, res| {
+                // So that the end of the input can come first.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !req.wants_upgrade("shout") {
+                    return res.status(426).header("Upgrade", "shout").end();
+                }
+                res.upgrade("shout", Box::new(Shout))
+            });
+            let config = Config {
+                idle_timeout: Duration::from_millis(200),
+                ..Config::default()
+            };
+            let http = Http1::with_config(config, app.into_handler());
+            serve(listener, Watermarks::default(), || http.handler()).await
+        })
+    });
+    let upgrade = "GET /shout HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: shout\r\n\r\n";
+
+    let mut client = connect(addr);
+    write!(client, "GET /shout HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(read_response(&mut client).0.starts_with("HTTP/1.1 426 "));
+    write!(client, "{upgrade}early ").unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"EARLY ") {
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        answer.push(byte[0]);
+    }
+    assert!(answer.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+    // Longer than the timeout of HTTP: a read that has to wait fails in time.
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!(client.read(&mut [0]).is_err(), "closed too early");
+    client.write_all(b"late").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut rest = String::new();
+    client.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "LATE");
+
+    // The end of the input comes before the new handler does.
+    let mut client = connect(addr);
+    write!(client, "{upgrade}all").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.ends_with("\r\n\r\nALL"), "{answer}");
 }

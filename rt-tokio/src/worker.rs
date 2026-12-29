@@ -401,8 +401,12 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             draining: false,
             timer: Timer::Off,
         });
-        if let Some(Slot { conn, handler, .. }) = self.conns.get_mut(handle) {
-            handler.on_open(&mut conn.io(self.wm, &[], &|| waker(&self.waker, handle)));
+        if let Some(slot) = self.conns.get_mut(handle) {
+            let (waker, mut next) = (|| waker(&self.waker, handle), None);
+            let mut io = slot.conn.io(self.wm, &[], &waker, &mut next);
+            slot.handler.on_open(&mut io);
+            drop(io);
+            hand_over(slot, self.wm, &waker, next);
         }
         self.watch_conn(handle, true);
         self.drive(handle); // for what `on_open` did
@@ -453,29 +457,45 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         slot.queued = false;
         let Slot { conn, handler, .. } = slot;
         let waker = || waker(&self.waker, handle);
+        // Once this is there, `handler` is not called any more.
+        let mut next = None;
 
         if conn.flush(self.wm) {
-            handler.on_writable(&mut conn.io(self.wm, &[], &waker));
+            handler.on_writable(&mut conn.io(self.wm, &[], &waker, &mut next));
         }
         // Before reading: that may be on hold until the handler takes some input.
-        if mem::take(&mut slot.woken) && conn.is_open() {
-            handler.on_wake(&mut conn.io(self.wm, &[], &waker));
+        if next.is_none() && mem::take(&mut slot.woken) && conn.is_open() {
+            handler.on_wake(&mut conn.io(self.wm, &[], &waker, &mut next));
         }
         let mut reads = 0;
         while reads < READS_CAP
+            && next.is_none()
             && let Some(new) = conn.read(&mut self.rbuf)
         {
-            handler.on_data(&mut conn.io(self.wm, new, &waker));
+            handler.on_data(&mut conn.io(self.wm, new, &waker, &mut next));
             reads += 1;
         }
-        if mem::take(&mut slot.draining) && conn.is_open() {
-            handler.on_drain(&mut conn.io(self.wm, &[], &waker));
+        if next.is_none() && mem::take(&mut slot.draining) && conn.is_open() {
+            handler.on_drain(&mut conn.io(self.wm, &[], &waker, &mut next));
         }
         let mut timeout = conn.restarted_timeout();
-        if mem::take(&mut slot.overdue) && timeout.is_none() {
-            handler.on_timeout(&mut conn.io(self.wm, &[], &waker));
+        if next.is_none() && mem::take(&mut slot.overdue) && timeout.is_none() {
+            handler.on_timeout(&mut conn.io(self.wm, &[], &waker, &mut next));
             timeout = conn.restarted_timeout();
         }
+        // Else the old handler ends the connection, and keeps its timeout for that.
+        let upgraded = next.is_some() && conn.is_open();
+        if upgraded {
+            if let Timer::On { entry, .. } = mem::replace(&mut slot.timer, Timer::Off) {
+                self.timers.remove(&entry);
+            }
+            slot.overdue = false;
+            // The old handler may have been told already, but not the new one.
+            slot.draining = self.listener.is_none();
+            hand_over(slot, self.wm, &waker, next);
+            timeout = slot.conn.restarted_timeout();
+        }
+        let conn = &mut slot.conn;
         while reads < READS_CAP && conn.discard(&mut self.rbuf) {
             reads += 1;
         }
@@ -508,7 +528,8 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                 }
             }
         }
-        if reads == READS_CAP {
+        // What was left out above for a new handler is done in the next turn.
+        if reads == READS_CAP || upgraded {
             slot.queued = true;
             self.queue.push_back(handle);
         }
@@ -525,6 +546,27 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                 self.timers.remove(entry);
             }
             slot.handler.on_close();
+        }
+    }
+}
+
+/// Gives a connection to the handler `next`, if there is one. That may pass it on at once.
+fn hand_over(
+    slot: &mut Slot,
+    wm: Watermarks,
+    waker: &dyn Fn() -> Waker,
+    mut next: Option<Box<dyn ConnectionHandler>>,
+) {
+    let Slot { conn, handler, .. } = slot;
+    while conn.is_open()
+        && let Some(new) = next.take()
+    {
+        *handler = new;
+        conn.clear_timeout();
+        handler.on_open(&mut conn.io(wm, &[], waker, &mut next));
+        // `read` would not report these again.
+        if next.is_none() && conn.is_open() && conn.has_input() {
+            handler.on_data(&mut conn.io(wm, &[], waker, &mut next));
         }
     }
 }
@@ -794,6 +836,164 @@ mod tests {
         };
         let grace = Duration::from_millis(200);
         stop_after(&echo, grace, flood, async |_, ()| ()).await;
+    }
+
+    /// Gives the connection to an `Echo` once it gets `!`, or once it is told to stop. Else it
+    /// ends the connection soon.
+    struct Switch(Echo);
+
+    impl ConnectionHandler for Switch {
+        fn on_open(&mut self, io: &mut dyn IoContext) {
+            io.set_timeout(Duration::from_millis(300));
+        }
+
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            assert_eq!(io.read_buf()[0], b'!');
+            io.consume(1);
+            io.write(b"ok");
+            io.upgrade(Box::new(Through(self.0.clone())));
+        }
+
+        fn on_timeout(&mut self, io: &mut dyn IoContext) {
+            io.stop();
+        }
+
+        fn on_drain(&mut self, io: &mut dyn IoContext) {
+            io.upgrade(Box::new(Farewell));
+        }
+
+        fn on_close(&mut self) {
+            panic!("the connection was passed on");
+        }
+    }
+
+    /// Passes the connection on at once.
+    struct Through(Echo);
+
+    impl ConnectionHandler for Through {
+        fn on_open(&mut self, io: &mut dyn IoContext) {
+            io.upgrade(Box::new(self.0.clone()));
+        }
+
+        fn on_data(&mut self, _io: &mut dyn IoContext) {
+            panic!("the connection was passed on");
+        }
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+    }
+
+    /// Answers the stop of the server.
+    struct Farewell;
+
+    impl ConnectionHandler for Farewell {
+        fn on_data(&mut self, _io: &mut dyn IoContext) {}
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+
+        fn on_drain(&mut self, io: &mut dyn IoContext) {
+            io.write(b"bye");
+            io.shutdown();
+        }
+    }
+
+    /// Runs `client` against a server that stops when it gets the sender's message.
+    async fn with_switch(
+        echo: &Echo,
+        client: impl AsyncFnOnce(SocketAddr, tokio::sync::oneshot::Sender<()>),
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let new_handler = || Box::new(Switch(echo.clone())) as Box<dyn ConnectionHandler>;
+        let stopped = async { drop(stopped.await) };
+        let server = serve_until(listener, Watermarks::default(), new_handler, stopped, LONG);
+        let both = async { tokio::join!(server, client(addr, stop)) };
+        let (result, ()) = timeout(Duration::from_secs(10), both).await.expect("stuck");
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_handler_can_take_over_the_connection() {
+        let echo = Echo::default();
+        with_switch(&echo, async |addr, _stop| {
+            let mut c = Client::connect(addr).await.unwrap();
+            // The new handler gets what came right behind.
+            c.write_all(b"!first").await.unwrap();
+            let mut got = [0; 7];
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"okfirst");
+            // The timeout of the old one is off.
+            sleep(Duration::from_millis(500)).await;
+            echo_once(&mut c, b"second").await;
+            assert_eq!(echo.closed.get(), 0);
+            c.shutdown().await.unwrap();
+            assert_eq!(read_all(&mut c).await, b"");
+        })
+        .await;
+        assert_eq!(echo.closed.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_handler_sees_an_end_of_input_that_came_before_it() {
+        let echo = Echo::default();
+        with_switch(&echo, async |addr, _stop| {
+            let mut c = Client::connect(addr).await.unwrap();
+            c.write_all(b"!all").await.unwrap();
+            c.shutdown().await.unwrap();
+            assert_eq!(read_all(&mut c).await, b"okall");
+        })
+        .await;
+        assert_eq!(echo.closed.get(), 1);
+    }
+
+    /// Passes the connection on, but also ends it, after far more output than a socket takes.
+    struct Undecided;
+
+    impl ConnectionHandler for Undecided {
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            io.set_timeout(LONG);
+            io.write(&vec![0; 20_000_000]);
+            io.upgrade(Box::new(Farewell));
+            io.shutdown();
+        }
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+    }
+
+    #[tokio::test] // the timer needs a runtime
+    async fn a_connection_that_ends_keeps_its_timeout_and_is_not_passed_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(b"x").unwrap(); // and never reads
+        let new_handler = || Box::new(Undecided) as Box<dyn ConnectionHandler>;
+        let (mut worker, mut poll) =
+            Worker::new(listener, Watermarks::default(), new_handler).unwrap();
+        let mut events = Events::with_capacity(EVENTS_CAP);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the byte did not arrive");
+            worker.turn(&mut poll, &mut events).unwrap();
+            // In the same turn: a client that never reads may cause no other.
+            if let Some((_, slot)) = worker.conns.iter_mut().next()
+                && !slot.conn.is_open()
+            {
+                assert!(slot.conn.wants_write());
+                assert!(matches!(slot.timer, Timer::On { .. }));
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_handler_is_told_of_the_stop() {
+        with_switch(&Echo::default(), async |addr, stop| {
+            let mut c = Client::connect(addr).await.unwrap();
+            // Accepted, before the server stops.
+            sleep(Duration::from_millis(50)).await;
+            stop.send(()).unwrap();
+            assert_eq!(read_all(&mut c).await, b"bye");
+        })
+        .await;
     }
 
     #[test]

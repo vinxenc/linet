@@ -280,6 +280,8 @@ enum Stop {
     Running,
     /// That was the last answer on this connection.
     Close,
+    /// That too, but this handler goes on with the connection, and with the rest of the input.
+    Upgrade(Box<dyn ConnectionHandler>),
 }
 
 /// Polls a future of the application once. Gives it back if it is not done, and else drops it.
@@ -484,6 +486,9 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     ) -> Option<Stop> {
         let keep_alive = response.is_some() && after.keep_alive && !self.draining;
         let response = match response {
+            Some(response) if matches!(response.body, Body::Upgrade(_)) => {
+                return Some(switch_protocols(response, after, date, out));
+            }
             Some(response) if !response.status.is_informational() => response,
             // 1xx is not an answer: the client would go on waiting for one.
             other => {
@@ -572,6 +577,8 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             out.clear();
             match stop {
                 Stop::BatchFull => continue,
+                // No timeout: that is up to the new handler now.
+                Stop::Upgrade(handler) => return io.upgrade(handler),
                 // Also if the peer has finished sending: it may still read.
                 Stop::Running => {}
                 // Unless the peer sends nothing more, so that the rest never becomes a request,
@@ -622,6 +629,31 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     }
 }
 
+/// Writes the answer of [`Response::upgrade`].
+#[cold]
+fn switch_protocols(response: Response, after: After, date: &DateText, out: &mut Vec<u8>) -> Stop {
+    match response.body {
+        Body::Upgrade(handler) if response.status == StatusCode::SWITCHING_PROTOCOLS => {
+            let head = ResponseHead {
+                status: response.status,
+                date,
+                content_type: None,
+                framing: Framing::None,
+                connection: Some("Upgrade"),
+                headers: response.headers.as_slice(),
+            };
+            head.write_to(out);
+            Stop::Upgrade(handler)
+        }
+        body => {
+            caught(|| drop(body)); // of the application, like a stream
+            let status = StatusCode::INTERNAL_SERVER_ERROR;
+            refuse(out, status, date, after.is_head);
+            Stop::Close
+        }
+    }
+}
+
 /// Answers a request that cannot be served, as the last answer on its connection.
 fn refuse(out: &mut Vec<u8>, status: StatusCode, date: &DateText, is_head: bool) {
     let after = After {
@@ -656,6 +688,7 @@ fn write_response(
             _ if bodyless => Framing::None,
             Body::Full(body) => Framing::Length(body.len()),
             Body::Stream(_) if after.http10 => Framing::None,
+            Body::Upgrade(_) => Framing::None, // not here: see `switch_protocols`
             Body::Stream(_) => Framing::Chunked,
         },
         connection: match after.http10 {
@@ -747,6 +780,7 @@ mod tests {
         /// What was given to `set_timeout` since a test last took it.
         timeout: Option<Duration>,
         wakes: Arc<Wakes>,
+        next: Option<Box<dyn ConnectionHandler>>,
     }
 
     /// Counts how often a waker was woken.
@@ -787,6 +821,10 @@ mod tests {
             self.wakes.clone().into()
         }
 
+        fn upgrade(&mut self, handler: Box<dyn ConnectionHandler>) {
+            self.next = Some(handler);
+        }
+
         fn shutdown(&mut self) {
             self.closing = true;
         }
@@ -806,6 +844,7 @@ mod tests {
             stopped: false,
             timeout: None,
             wakes: Arc::default(),
+            next: None,
         }
     }
 
@@ -964,6 +1003,74 @@ mod tests {
                 }
             }
             assert_eq!(serve_pieces(input.chunks(1)), whole, "byte by byte");
+        }
+    }
+
+    /// Takes over a connection; what it does is up to the backend.
+    struct Next;
+
+    impl ConnectionHandler for Next {
+        fn on_data(&mut self, _io: &mut dyn IoContext) {}
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+    }
+
+    #[test]
+    fn an_upgrade_leaves_the_rest_of_the_input_to_the_new_handler() {
+        for waits in [false, true] {
+            let http = Http1::new(move |req: Request| async move {
+                if waits {
+                    tokio::task::yield_now().await;
+                }
+                match req.target() {
+                    "/up" => {
+                        let mut response = Response::upgrade("echo", Box::new(Next));
+                        response.header("X-A", "b");
+                        response
+                    }
+                    target => Response::text(target.to_owned()),
+                }
+            });
+            let mut handler = http.handler();
+            let mut io = fake_io(usize::MAX);
+            // Not a request of ours, although it looks like one.
+            let rest = b"GET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
+            io.input =
+                b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /up HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+            io.input.extend_from_slice(rest);
+            handler.on_data(&mut io);
+            while io.wakes.0.swap(0, Ordering::Relaxed) > 0 {
+                handler.on_wake(&mut io);
+            }
+            assert!(io.next.is_some() && !io.closing);
+            assert_eq!(io.input, rest);
+            let output = String::from_utf8(io.output).unwrap();
+            let (_, upgrade) = output.split_once("\r\n\r\n/1").unwrap();
+            let lines = upgrade.split("\r\n").filter(|l| !l.starts_with("Date: "));
+            let expected = [
+                "HTTP/1.1 101 Switching Protocols",
+                "Connection: Upgrade",
+                "upgrade: echo",
+                "x-a: b",
+                "",
+                "",
+            ];
+            assert_eq!(lines.collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn a_wrong_status_does_not_upgrade() {
+        for status in [StatusCode::OK, StatusCode::CONTINUE] {
+            let http = Http1::new(move |_| {
+                let mut response = Response::upgrade("echo", Box::new(Next));
+                response.status = status;
+                ready(response)
+            });
+            let mut io = fake_io(usize::MAX);
+            io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+            http.handler().on_data(&mut io);
+            assert!(io.output.starts_with(b"HTTP/1.1 500 "));
+            assert!(io.next.is_none());
         }
     }
 

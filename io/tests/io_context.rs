@@ -79,6 +79,10 @@ impl IoContext for FakeConn {
         Waker::noop().clone()
     }
 
+    fn upgrade(&mut self, _handler: Box<dyn ConnectionHandler>) {
+        unreachable!("no handler here does that");
+    }
+
     fn shutdown(&mut self) {
         self.closing = true;
     }

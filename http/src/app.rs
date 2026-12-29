@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
 use linet_core::StatusCode;
+use linet_core::header::UPGRADE;
+use linet_io::ConnectionHandler;
 use percent_encoding::percent_decode_str;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -599,6 +601,45 @@ impl Res {
         })
     }
 
+    /// Answers with 101 and gives the connection to `handler`, which goes on with `protocol`. Only
+    /// if [`wants_upgrade`](Request::wants_upgrade) is true for it: see [`Response::upgrade`].
+    ///
+    /// ```
+    /// use linet_io::{ConnectionHandler, IoContext};
+    ///
+    /// /// Sends everything back.
+    /// struct Echo;
+    ///
+    /// impl ConnectionHandler for Echo {
+    ///     fn on_data(&mut self, io: &mut dyn IoContext) {
+    ///         let bytes = io.read_buf().to_vec();
+    ///         io.write(&bytes);
+    ///         io.consume(bytes.len());
+    ///     }
+    ///
+    ///     fn on_timeout(&mut self, io: &mut dyn IoContext) {
+    ///         io.stop();
+    ///     }
+    /// }
+    ///
+    /// # let mut app = linet_http::App::new();
+    /// app.get("/echo", async |req, res| {
+    ///     if !req.wants_upgrade("echo") {
+    ///         return res.status(426).header("Upgrade", "echo").end();
+    ///     }
+    ///     res.upgrade("echo", Box::new(Echo))
+    /// });
+    /// ```
+    ///
+    /// A status set before does not count. Middleware sees 101, and may still replace the answer.
+    pub fn upgrade(mut self, protocol: &str, handler: Box<dyn ConnectionHandler>) -> Sent {
+        self.headers.add(UPGRADE.as_str(), protocol);
+        Sent(Response {
+            headers: self.headers,
+            ..Response::upgrade(protocol, handler)
+        })
+    }
+
     /// Sends an empty body.
     pub fn end(self) -> Sent {
         self.send("")
@@ -752,6 +793,28 @@ mod tests {
         let second = answer(&app, "POST", "/");
         assert_eq!(second, (200, "text/plain: 2 b body".to_owned()));
         assert_eq!(answer(&app, "GET", "/").1, "text/plain: 2");
+    }
+
+    #[test]
+    fn an_upgrade_has_the_headers_of_middleware() {
+        struct Next;
+        impl ConnectionHandler for Next {
+            fn on_data(&mut self, _io: &mut dyn linet_io::IoContext) {}
+            fn on_timeout(&mut self, _io: &mut dyn linet_io::IoContext) {}
+        }
+        let mut app = App::new();
+        app.use_sync(|_, res| Ok(Flow::Continue(res.header("X-A", "b"))));
+        app.get("/", async |_, res| {
+            res.status(200).upgrade("echo", Box::new(Next))
+        });
+        let response = respond(&app.into_handler(), "GET", "/");
+        assert_eq!(response.status, 101);
+        assert!(matches!(response.body, Body::Upgrade(_)));
+        let headers = response.headers.as_slice().iter();
+        let headers: Vec<_> = headers
+            .map(|(n, v)| (n.as_str(), v.to_str().unwrap()))
+            .collect();
+        assert_eq!(headers, [("x-a", "b"), ("upgrade", "echo")]);
     }
 
     #[test]

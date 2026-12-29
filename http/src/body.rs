@@ -5,6 +5,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
+use linet_io::ConnectionHandler;
+
 use crate::HttpError;
 
 /// A writer waits once this many bytes have not been taken by the connection.
@@ -16,6 +18,9 @@ pub enum Body {
     Full(Cow<'static, [u8]>),
     /// Written while it is sent: see [`Response::stream`](crate::Response::stream).
     Stream(BodyStream),
+    /// Nothing: this handler takes over the connection. See
+    /// [`Response::upgrade`](crate::Response::upgrade).
+    Upgrade(Box<dyn ConnectionHandler>),
 }
 
 // Every answer is moved through several futures, so one without a stream must not pay for it.
@@ -46,7 +51,7 @@ impl Body {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Full(bytes) => bytes,
-            Self::Stream(_) => panic!("the body is streamed"),
+            _ => panic!("the body is not in memory"),
         }
     }
 }

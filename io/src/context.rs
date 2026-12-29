@@ -1,7 +1,7 @@
 use std::task::Waker;
 use std::time::Duration;
 
-use crate::Readiness;
+use crate::{ConnectionHandler, Readiness};
 
 /// A backend stops reading while this many bytes wait for the handler to consume them.
 ///
@@ -39,6 +39,15 @@ pub trait IoContext {
     ///
     /// Makes a new one each time, so ask for it only when there is something to wait for.
     fn waker(&self) -> Waker;
+
+    /// Gives the connection to another handler, for a client that switches to another protocol.
+    /// It happens once the current call returns, and that was the last one for the old handler:
+    /// it is dropped, without `on_close`.
+    ///
+    /// The new one gets `on_open`, then the bytes that were not consumed. Output that is queued is
+    /// still sent first. The timeout of the old one is off. Nothing happens if the connection ends
+    /// in the same call.
+    fn upgrade(&mut self, handler: Box<dyn ConnectionHandler>);
 
     /// Graceful close: stop reading, send everything already written, then close.
     ///
