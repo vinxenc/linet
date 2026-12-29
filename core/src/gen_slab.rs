@@ -48,6 +48,19 @@ impl<T> GenSlab<T> {
         self.get_mut(handle)?;
         Some(self.slots.remove(handle.key as usize).1)
     }
+
+    /// All values with their handles, in no particular order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (Handle, &mut T)> {
+        self.slots.iter_mut().map(|(key, (generation, value))| {
+            let (key, generation) = (key as u32, *generation); // `insert` checked the key
+            (Handle { key, generation }, value)
+        })
+    }
+
+    /// True if no value is stored.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
 }
 
 impl<T> Default for GenSlab<T> {
@@ -85,5 +98,9 @@ mod tests {
         let b = s.insert("b");
         assert_eq!(a.key, b.key);
         assert_eq!(s.slots.len(), 1);
+        assert!(s.iter_mut().eq([(b, &mut "b")]));
+        assert!(!s.is_empty());
+        s.remove(b);
+        assert!(s.is_empty());
     }
 }

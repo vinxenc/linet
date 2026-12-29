@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::io::{self, ErrorKind};
 use std::mem;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll as TaskPoll, Wake, Waker};
@@ -52,6 +53,8 @@ struct Slot {
     overdue: bool,
     /// A waker of this connection was woken: tell the handler in the next `drive`.
     woken: bool,
+    /// The server is stopping: tell the handler in the next `drive`.
+    draining: bool,
     timer: Timer,
 }
 
@@ -88,7 +91,8 @@ impl Wake for ConnWaker {
 }
 
 struct Worker<F> {
-    listener: TcpListener,
+    /// `None` once the server stops: then `run` ends with the last connection.
+    listener: Option<TcpListener>,
     /// Clients may be waiting: `accept` has not answered `WouldBlock` since the last event.
     can_accept: bool,
     /// Accepting failed; the entry of `LISTENER` in `timers` ends the pause.
@@ -112,7 +116,8 @@ struct Worker<F> {
 /// Accepts connections and runs their handlers, all in this one future.
 ///
 /// `new_handler` makes the handler of each new connection. Returns only if the event loop
-/// itself fails. Dropping the future closes every connection without calling `on_close`.
+/// itself fails: see [`serve_until`] for a server that can stop. Dropping the future closes every
+/// connection without calling `on_close`.
 ///
 /// # Panics
 /// If called outside a tokio runtime with I/O and time enabled.
@@ -124,37 +129,46 @@ pub async fn serve<F>(
 where
     F: FnMut() -> Box<dyn ConnectionHandler>,
 {
+    serve_until(listener, wm, new_handler, pending(), Duration::ZERO).await
+}
+
+/// Like [`serve`], until `stop` is done. Then it closes the listener, tells the handlers of the
+/// open connections to finish (`on_drain`), and returns `Ok` once the last connection has ended,
+/// or after `grace`.
+///
+/// A connection that its handler has shut down ends once the client closes too, or after 5 s.
+/// Connections still open after `grace` are closed without calling `on_close`. Clients that the
+/// kernel has connected, but that were not accepted yet, may get a reset.
+///
+/// # Panics
+/// If called outside a tokio runtime with I/O and time enabled.
+pub async fn serve_until<F>(
+    listener: std::net::TcpListener,
+    wm: Watermarks,
+    new_handler: F,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> io::Result<()>
+where
+    F: FnMut() -> Box<dyn ConnectionHandler>,
+{
     // Panics now if the runtime has no timer, not at the first deadline hours later.
     drop(tokio::time::sleep(Duration::ZERO));
     let (mut worker, poll) = Worker::new(listener, wm, new_handler)?;
     let mut poll = watch(poll)?;
-    let mut events = Events::with_capacity(EVENTS_CAP);
-    let mut more = false;
-    loop {
-        // Sleeps until there are events, a timer is due or a waker was woken. Events first: bytes
-        // that are already here count before a timeout does.
-        let has_events = poll_fn(|cx| match poll.poll_read_ready(cx) {
-            TaskPoll::Ready(guard) => TaskPoll::Ready(guard.map(|_| true)),
-            TaskPoll::Pending if more || worker.collect(cx) => TaskPoll::Ready(Ok(false)),
-            TaskPoll::Pending => TaskPoll::Pending,
+    {
+        let mut stop = pin!(stop);
+        let mut running = pin!(worker.run(&mut poll));
+        // `stop` first, and `run` pauses after every turn: so it also counts under full load.
+        poll_fn(|cx| match stop.as_mut().poll(cx) {
+            TaskPoll::Ready(()) => TaskPoll::Ready(Ok(())),
+            TaskPoll::Pending => running.as_mut().poll(cx),
         })
         .await?;
-        if has_events {
-            let mut guard = poll.readable_mut().await?; // at once
-            more = worker.turn(guard.get_inner_mut(), &mut events)?;
-            if !more {
-                // Not otherwise: tokio reports only new events, not the ones left behind.
-                guard.clear_ready();
-            }
-        } else {
-            more = worker.turn(poll.get_mut(), &mut events)?;
-        }
-        if more {
-            // Timers and wakers also count if there is never a pause.
-            poll_fn(|cx| TaskPoll::Ready(worker.collect(cx))).await;
-            tokio::task::yield_now().await;
-        }
     }
+    worker.drain();
+    let drained = tokio::time::timeout(grace, worker.run(&mut poll)).await;
+    drained.unwrap_or(Ok(()))
 }
 
 /// Lets tokio wake this task when `poll` has events.
@@ -183,7 +197,7 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             .register(&mut listener, LISTENER, Interest::READABLE)?;
         let (waker, woken) = mpsc::unbounded_channel();
         let worker = Self {
-            listener,
+            listener: Some(listener),
             can_accept: false,
             accept_paused: false,
             registry: poll.registry().try_clone()?,
@@ -198,6 +212,62 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             new_handler,
         };
         Ok((worker, poll))
+    }
+
+    /// The event loop. Ends if it fails, or without a listener once there are no connections.
+    /// May be dropped at any `await` and called again.
+    async fn run(&mut self, poll: &mut AsyncFd<Poll>) -> io::Result<()> {
+        let mut events = Events::with_capacity(EVENTS_CAP);
+        let mut more = true; // an earlier call may have left something behind
+        while !self.is_done() {
+            // Sleeps until there are events, a timer is due or a waker was woken. Events first:
+            // bytes that are already here count before a timeout does.
+            let has_events = poll_fn(|cx| match poll.poll_read_ready(cx) {
+                TaskPoll::Ready(guard) => TaskPoll::Ready(guard.map(|_| true)),
+                // Last, because `collect` may close the last connection.
+                TaskPoll::Pending if more || self.collect(cx) || self.is_done() => {
+                    TaskPoll::Ready(Ok(false))
+                }
+                TaskPoll::Pending => TaskPoll::Pending,
+            })
+            .await?;
+            if has_events {
+                let mut guard = poll.readable_mut().await?; // at once
+                more = self.turn(guard.get_inner_mut(), &mut events)?;
+                if !more {
+                    // Not otherwise: tokio reports only new events, not the ones left behind.
+                    guard.clear_ready();
+                }
+            } else {
+                more = self.turn(poll.get_mut(), &mut events)?;
+            }
+            if more {
+                // Timers and wakers also count if there is never a pause.
+                poll_fn(|cx| TaskPoll::Ready(self.collect(cx))).await;
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// No connections, and there will be no new ones.
+    fn is_done(&self) -> bool {
+        self.listener.is_none() && self.conns.is_empty()
+    }
+
+    /// Takes no new clients from now on, and queues all connections to be told.
+    fn drain(&mut self) {
+        // Closed, not just ignored: the kernel would go on giving it clients.
+        self.listener = None;
+        for (handle, slot) in self.conns.iter_mut() {
+            slot.draining = true;
+            // Maybe not true, then one read finds out. A request can be here without its event.
+            slot.conn.set_ready(Readiness::READABLE);
+            if !slot.queued {
+                slot.queued = true;
+                self.queue.push_back(handle);
+            }
+        }
     }
 
     /// Handles one batch of events without blocking. True if there is more to do right now.
@@ -293,10 +363,11 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
     /// Accepts up to `EVENTS_CAP` clients: one event can stand for many of them.
     fn accept(&mut self) {
         for _ in 0..EVENTS_CAP {
-            if !self.can_accept {
+            let Some(listener) = self.listener.as_ref().filter(|_| self.can_accept) else {
+                self.can_accept = false; // the end of a pause may have set it after the stop
                 return;
-            }
-            match self.listener.accept() {
+            };
+            match listener.accept() {
                 Ok((sock, _)) => self.open(sock),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => self.can_accept = false,
                 // Only this client is gone; others may be waiting behind it.
@@ -327,6 +398,7 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             lingering: false,
             overdue: false,
             woken: false,
+            draining: false,
             timer: Timer::Off,
         });
         if let Some(Slot { conn, handler, .. }) = self.conns.get_mut(handle) {
@@ -395,6 +467,9 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         {
             handler.on_data(&mut conn.io(self.wm, new, &waker));
             reads += 1;
+        }
+        if mem::take(&mut slot.draining) && conn.is_open() {
+            handler.on_drain(&mut conn.io(self.wm, &[], &waker));
         }
         let mut timeout = conn.restarted_timeout();
         if mem::take(&mut slot.overdue) && timeout.is_none() {
@@ -492,7 +567,7 @@ fn readiness(event: &Event) -> Readiness {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::SocketAddr;
     use std::rc::Rc;
     use std::task::Waker;
@@ -547,6 +622,190 @@ mod tests {
             result = server => panic!("server ended: {result:?}"),
             out = timeout(Duration::from_secs(10), client(addr)) => out.expect("client is stuck"),
         }
+    }
+
+    /// Runs a server that stops once `client` is done, then `after` with what `client` returned.
+    /// Returns how long the server took to end after the stop.
+    async fn stop_after<T>(
+        echo: &Echo,
+        grace: Duration,
+        client: impl AsyncFnOnce(SocketAddr) -> T,
+        after: impl AsyncFnOnce(SocketAddr, T),
+    ) -> Duration {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = async {
+            let new_handler = || Box::new(echo.clone()) as Box<dyn ConnectionHandler>;
+            let stop = async { stopped.await.unwrap() };
+            let result = serve_until(listener, Watermarks::default(), new_handler, stop, grace);
+            result.await.unwrap();
+            Instant::now()
+        };
+        let client = async {
+            let out = client(addr).await;
+            let start = Instant::now();
+            stop.send(()).unwrap();
+            after(addr, out).await;
+            start
+        };
+        let both = async { tokio::join!(server, client) };
+        let (end, start) = timeout(Duration::from_secs(10), both).await.expect("stuck");
+        end - start
+    }
+
+    /// Longer than `stop_after` waits for the server.
+    const LONG: Duration = Duration::from_secs(60);
+
+    async fn connect_and_echo(addr: SocketAddr) -> Client {
+        let mut c = Client::connect(addr).await.unwrap();
+        echo_once(&mut c, b"before").await;
+        c
+    }
+
+    #[tokio::test]
+    async fn a_server_without_connections_stops_at_once() {
+        stop_after(&Echo::default(), LONG, async |_| (), async |_, ()| ()).await;
+    }
+
+    #[tokio::test]
+    async fn a_stopping_server_goes_on_with_its_connections_but_takes_no_new_ones() {
+        let echo = Echo::default();
+        stop_after(&echo, LONG, connect_and_echo, async |addr, mut c| {
+            while Client::connect(addr).await.is_ok() {
+                sleep(Duration::from_millis(1)).await; // the listener is not closed yet
+            }
+            echo_once(&mut c, b"after").await;
+            assert_eq!(echo.closed.get(), 0);
+            c.shutdown().await.unwrap();
+            assert_eq!(c.read(&mut [0; 8]).await.unwrap(), 0);
+        })
+        .await;
+        assert_eq!(echo.closed.get(), 1);
+    }
+
+    /// Answers `on_drain` with how many bytes came before it, and closes.
+    struct Drained(usize);
+
+    impl ConnectionHandler for Drained {
+        fn on_data(&mut self, io: &mut dyn IoContext) {
+            self.0 += io.read_buf().len();
+            io.consume(usize::MAX);
+        }
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+
+        fn on_drain(&mut self, io: &mut dyn IoContext) {
+            io.write(&[self.0 as u8]);
+            io.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn more_connections_than_one_batch_holds_are_all_told_of_the_stop() {
+        // One more, so that the last timers to end them are not a full batch.
+        const CLIENTS: usize = EVENTS_CAP * 5 + 1;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Cell::new(0);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let new_handler = || {
+            accepted.set(accepted.get() + 1);
+            Box::new(Drained(0)) as Box<dyn ConnectionHandler>
+        };
+        let stopped = async { stopped.await.unwrap() };
+        let server = serve_until(listener, Watermarks::default(), new_handler, stopped, LONG);
+        let clients = async {
+            let mut clients = Vec::new();
+            for _ in 0..CLIENTS {
+                clients.push(Client::connect(addr).await.unwrap());
+            }
+            while accepted.get() < CLIENTS {
+                sleep(Duration::from_millis(1)).await;
+            }
+            stop.send(()).unwrap();
+            for c in &mut clients {
+                assert_eq!(read_all(c).await, [0]);
+            }
+            clients // open until the end: the server must not wait for them longer than `LINGER`
+        };
+        let both = async { tokio::join!(server, clients) };
+        let (result, _clients) = timeout(Duration::from_secs(10), both).await.expect("stuck");
+        result.unwrap();
+    }
+
+    #[tokio::test] // the timer needs a runtime
+    async fn bytes_without_their_event_count_before_the_stop() {
+        let limit = Duration::from_secs(10);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(limit)).unwrap();
+        let new_handler = || Box::new(Drained(0)) as Box<dyn ConnectionHandler>;
+        let (mut worker, mut poll) =
+            Worker::new(listener, Watermarks::default(), new_handler).unwrap();
+        let mut events = Events::with_capacity(EVENTS_CAP);
+        let deadline = Instant::now() + limit;
+        while worker.conns.is_empty() {
+            assert!(Instant::now() < deadline, "not accepted");
+            worker.turn(&mut poll, &mut events).unwrap();
+        }
+        client.write_all(b"abc").unwrap();
+        let (handle, slot) = worker.conns.iter_mut().next().unwrap();
+        // They may arrive a little later.
+        while !matches!(slot.conn.socket_mut().peek(&mut [0; 8]), Ok(3)) {
+            assert!(Instant::now() < deadline, "the bytes did not arrive");
+        }
+        worker.drain();
+        worker.drive(handle); // without a look at the events
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, [3]);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_stays_is_closed_after_the_grace() {
+        let grace = Duration::from_millis(200);
+        let took = stop_after(
+            &Echo::default(),
+            grace,
+            connect_and_echo,
+            async |_, mut c| {
+                assert_eq!(c.read(&mut [0; 8]).await.unwrap(), 0);
+            },
+        )
+        .await;
+        assert!(took >= grace, "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_pauses_does_not_hold_up_the_stop() {
+        // Reads never end in `WouldBlock`, so there is always more to do.
+        let echo = Echo {
+            delay: Duration::from_micros(500),
+            ..Echo::default()
+        };
+        let flood = async |addr| {
+            let flood = std::net::TcpStream::connect(addr).unwrap();
+            let mut flood_in = flood.try_clone().unwrap();
+            // Both threads end when the server closes the connection.
+            thread::spawn(move || io::copy(&mut flood_in, &mut io::sink()));
+            thread::spawn(move || while (&flood).write_all(&[0; 64 * 1024]).is_ok() {});
+            sleep(Duration::from_millis(50)).await;
+        };
+        let grace = Duration::from_millis(200);
+        stop_after(&echo, grace, flood, async |_, ()| ()).await;
+    }
+
+    #[test]
+    fn the_end_of_an_accept_pause_does_not_matter_after_the_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let new_handler = || Box::new(Echo::default()) as Box<dyn ConnectionHandler>;
+        let (mut worker, mut poll) =
+            Worker::new(listener, Watermarks::default(), new_handler).unwrap();
+        worker.listener = None;
+        worker.can_accept = true; // as `collect` does when the pause is over
+        let mut events = Events::with_capacity(EVENTS_CAP);
+        assert!(!worker.turn(&mut poll, &mut events).unwrap()); // or it would never sleep
     }
 
     async fn echo_once(client: &mut Client, message: &[u8]) {

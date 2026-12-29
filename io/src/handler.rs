@@ -31,6 +31,13 @@ pub trait ConnectionHandler {
     /// connection open forever.
     fn on_timeout(&mut self, io: &mut dyn IoContext);
 
+    /// The server is stopping: finish what the client has begun, then call `shutdown`. Called at
+    /// most once, after `on_data` for bytes that were already here. More may be on the way: after
+    /// `shutdown` nobody reads them, and the client has to send them again elsewhere. Calls for
+    /// this connection go on as before, but not for long: what is still open after a while is cut
+    /// off, and so is a connection whose handler ignores this.
+    fn on_drain(&mut self, _io: &mut dyn IoContext) {}
+
     /// The connection is gone, whichever side closed it. Called exactly once, last;
     /// there is no I/O left to do. Skipped only if the whole event loop is dropped.
     fn on_close(&mut self) {}
