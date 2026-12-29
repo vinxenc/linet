@@ -92,18 +92,24 @@ impl Default for Config {
 /// When the server stops, a connection without a request is shut down at once. Else that happens
 /// after the answer to the request that has begun, which says so with `Connection: close`;
 /// requests behind that one, or still on the way, are not answered.
-pub struct Http1<F>(Rc<Shared<F>>);
+pub struct Http1<F, Fut>(Rc<Shared<F, Fut>>);
 
-struct Shared<F> {
+struct Shared<F, Fut> {
     respond: F,
     config: Config,
     /// The second that `date` was formatted for, and the result.
     date: Cell<(u64, DateText)>,
     /// Empty between calls; kept for its capacity. Taken out while in use.
     out: Cell<Vec<u8>>,
+    /// Empty, for the next request, so that most need no allocation of their own. Taken out
+    /// while in use: a handler that waits keeps it.
+    slot: Cell<Option<Slot<Fut>>>,
 }
 
-impl<F, Fut> Http1<F>
+/// A place for the future of one request.
+type Slot<Fut> = Pin<Box<Option<Fut>>>;
+
+impl<F, Fut> Http1<F, Fut>
 where
     F: Fn(Request) -> Fut + 'static,
     Fut: Future<Output = Response> + 'static,
@@ -122,6 +128,7 @@ where
             config,
             date: Cell::new((u64::MAX, [0; 29])), // no second yet
             out: Cell::default(),
+            slot: Cell::default(),
         }))
     }
 
@@ -137,7 +144,7 @@ where
     }
 }
 
-impl<F> Shared<F> {
+impl<F, Fut> Shared<F, Fut> {
     /// The current date, formatted only when the second changed.
     fn date(&self) -> DateText {
         // A clock set before 1970 is not worth failing for.
@@ -151,11 +158,27 @@ impl<F> Shared<F> {
         self.date.set((now, date));
         date
     }
+
+    /// Polls the future in `slot` once, and drops it if it is done. Gives the slot back if not.
+    fn poll(&self, mut slot: Slot<Fut>, waker: &Waker) -> Result<Fut::Output, Slot<Fut>>
+    where
+        Fut: Future,
+    {
+        let future = slot.as_mut().as_pin_mut().expect("the slot is in use");
+        match future.poll(&mut Context::from_waker(waker)) {
+            Poll::Ready(output) => {
+                slot.set(None);
+                self.slot.set(Some(slot));
+                Ok(output)
+            }
+            Poll::Pending => Err(slot),
+        }
+    }
 }
 
 /// The state of one connection between calls. Idle connections hold nothing else.
 struct Conn<F, Fut> {
-    shared: Rc<Shared<F>>,
+    shared: Rc<Shared<F, Fut>>,
     /// Bytes at the start of the input known to hold no complete head.
     scanned: u32,
     /// What the current timeout is for.
@@ -177,7 +200,7 @@ enum Current<Fut> {
 
 /// A request whose handler waits for something.
 struct Running<Fut> {
-    future: Pin<Box<Fut>>,
+    future: Slot<Fut>,
     /// The one that `future` was polled with last.
     waker: Waker,
     after: After,
@@ -430,9 +453,11 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
         // Most handlers never wait, so this saves them the waker.
-        // ponytail: one allocation per request, about 15 ns. A `Pin<Box<Option<Fut>>>` that the
-        // worker keeps and fills with `Pin::set` saves 9 of them, if that ever matters.
-        let first = caught(|| poll(Box::pin((self.shared.respond)(request)), Waker::noop()));
+        let first = caught(|| {
+            let mut slot = self.shared.slot.take().unwrap_or_else(|| Box::pin(None));
+            slot.set(Some((self.shared.respond)(request)));
+            self.shared.poll(slot, Waker::noop())
+        });
         match first {
             // Only the waker of the last poll counts: poll again with one that works.
             Some(Err(future)) => {
@@ -461,7 +486,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             waker,
             after,
         } = running;
-        match caught(|| poll(future, &waker)) {
+        match caught(|| self.shared.poll(future, &waker)) {
             Some(Err(future)) => {
                 self.current = Some(Box::new(Current::Running(Running {
                     future,
@@ -757,7 +782,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
 /// Unit tests: a fake connection, so that every split and every full socket can be played.
 #[cfg(test)]
 mod tests {
-    use std::future::{Ready, pending, ready};
+    use std::future::{Ready, pending, poll_fn, ready};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
@@ -1558,6 +1583,40 @@ mod tests {
         handler.on_wake(&mut io);
         assert_eq!(bodies(&io), ["/1", "waited", "/2", "/3"]);
         assert!(io.closing);
+    }
+
+    #[test]
+    fn the_place_of_a_future_is_used_again() {
+        // `on_data` polls twice, the second time with a waker that works.
+        let http = Http1::new(|_| {
+            let mut polls = 0;
+            poll_fn(move |_| {
+                polls += 1;
+                if polls < 3 {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Response::text("done"))
+            })
+        });
+        let place = || {
+            let slot = http.0.slot.take()?;
+            assert!(slot.is_none(), "the future is dropped");
+            let address = &raw const *slot;
+            http.0.slot.set(Some(slot));
+            Some(address)
+        };
+        let mut handler = http.handler();
+        let mut io = fake_io(usize::MAX);
+        let mut used = Vec::new();
+        for _ in 0..2 {
+            io.input = get("/").into();
+            handler.on_data(&mut io);
+            assert_eq!(place(), None, "a handler that waits keeps it");
+            handler.on_wake(&mut io);
+            used.push(place().expect("it is free again"));
+        }
+        assert_eq!(bodies(&io), ["done"; 2]);
+        assert_eq!(used[0], used[1]);
     }
 
     #[test]

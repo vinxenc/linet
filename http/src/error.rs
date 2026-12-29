@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::error::Error;
 use std::fmt;
 
@@ -24,59 +25,93 @@ use crate::{Res, Sent};
 ///
 /// It is not an [`Error`] itself: then `?` could not take all others.
 #[derive(Debug)]
-pub struct HttpError(Box<Failure>); // a pointer, because it is moved through several futures
-
-#[derive(Debug)]
-struct Failure {
+pub struct HttpError {
     status: StatusCode,
-    source: Box<dyn Error>,
+    source: Source,
     /// What the `Res` had when it went to the step that failed.
     headers: Headers,
+}
+
+// So it needs no box: every handler returns a `Result` with a `Sent`, which is no smaller.
+const _: () = assert!(size_of::<HttpError>() <= size_of::<Sent>());
+
+#[derive(Debug)]
+enum Source {
+    /// The usual case, and it needs no allocation.
+    Text(Text),
+    Other(Box<dyn Error>),
+}
+
+/// A fixed text as an error. Looks like the error that `std` makes from a `&str`.
+struct Text(&'static str);
+
+impl Error for Text {}
+
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self.0, f)
+    }
 }
 
 impl HttpError {
     /// `source` is a text or another error. The client gets to see it if `status` is below 500,
     /// unless `on_error` decides otherwise.
     ///
+    /// A fixed text costs no allocation of its own. One that is not `'static` must be a `String`.
+    ///
     /// # Panics
     /// If `status` is not between 100 and 999.
-    pub fn new(status: u16, source: impl Into<Box<dyn Error>>) -> Self {
-        Self(Box::new(Failure {
+    pub fn new(status: u16, source: impl Into<Box<dyn Error>> + 'static) -> Self {
+        // Decided when it is compiled, for each type of `source`.
+        let source = match (&source as &dyn Any).downcast_ref::<&'static str>() {
+            Some(text) => Source::Text(Text(text)),
+            None => Source::Other(source.into()),
+        };
+        Self {
             status: StatusCode::from_u16(status).expect("a status has three digits"),
-            source: source.into(),
+            source,
             headers: Headers::default(),
-        }))
+        }
     }
 
     pub fn status(&self) -> u16 {
-        self.0.status.as_u16()
+        self.status.as_u16()
     }
 
     /// The error that this one was made from. `downcast_ref` tells which type it has.
     pub fn source(&self) -> &(dyn Error + 'static) {
-        &*self.0.source
+        match &self.source {
+            Source::Text(text) => text,
+            Source::Other(error) => &**error,
+        }
     }
 
     /// Keeps `headers` for the answer, unless a later step has left its own, which include them.
     pub(crate) fn keep(mut self, headers: Headers) -> Self {
-        if self.0.headers.as_slice().is_empty() {
-            self.0.headers = headers;
+        if self.headers.as_slice().is_empty() {
+            self.headers = headers;
         }
         self
     }
 
     /// The `Res` for the answer to this error.
     pub(crate) fn take_res(&mut self) -> Res {
-        Res::new(std::mem::take(&mut self.0.headers).without_content_type())
+        Res::new(std::mem::take(&mut self.headers).without_content_type())
     }
 
     /// The answer without an `on_error`.
     pub(crate) fn answer(self, res: Res) -> Sent {
-        let status = self.0.status;
+        let status = self.status;
         let text = if status.as_u16() >= 500 {
             // Not for the client: it may tell about the inside of the application. Like a panic,
             // it must not get lost. `Debug` keeps a line break in a text from faking a line.
-            eprintln!("{status}: {:?}", self.0.source);
+            eprintln!("{status}: {:?}", self.source());
             status.canonical_reason().unwrap_or_default().to_owned()
         } else {
             self.to_string()
@@ -88,12 +123,39 @@ impl HttpError {
 /// The text of [`source`](Self::source).
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.0.source.fmt(f)
+        fmt::Display::fmt(self.source(), f)
     }
 }
 
 impl<E: Error + 'static> From<E> for HttpError {
     fn from(error: E) -> Self {
         Self::new(500, error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fixed_text_is_like_any_other_but_not_copied() {
+        let fixed = HttpError::new(400, "a\nb");
+        let made = HttpError::new(400, String::from("a\nb"));
+        assert!(matches!(fixed.source, Source::Text(Text("a\nb"))));
+        assert!(matches!(made.source, Source::Other(_)));
+        assert_eq!(fixed.to_string(), "a\nb");
+        assert_eq!(fixed.to_string(), made.to_string());
+        assert_eq!(
+            format!("{:?}", fixed.source()),
+            format!("{:?}", made.source())
+        );
+        assert_eq!(fixed.source().to_string(), "a\nb");
+    }
+
+    #[test]
+    fn other_errors_keep_their_type() {
+        let error = HttpError::from("x".parse::<u32>().unwrap_err());
+        assert_eq!(error.status(), 500);
+        assert!(error.source().is::<std::num::ParseIntError>());
     }
 }

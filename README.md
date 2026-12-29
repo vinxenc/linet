@@ -44,7 +44,7 @@ fn main() -> io::Result<()> {
 }
 ```
 
-[`http/examples/app.rs`](http/examples/app.rs) is a larger one, with state, errors, middleware and a
+[`examples/app.rs`](examples/app.rs) is a larger one, with state, errors, middleware and a
 graceful stop:
 
 ```sh
@@ -125,7 +125,7 @@ fn routes(app: &mut App) {
 ## Answering
 
 `res.status(code)` and `res.header(name, value)` prepare the answer; `res.send(text)`,
-`res.json(&value)`, `res.stream(...)` and `res.end()` send it. These use up `res` and return a `Sent`,
+`res.json(&value)`, `res.stream(...)`, `res.end()` and [`res.upgrade(...)`](#another-protocol) send it. These use up `res` and return a `Sent`,
 which the handler must return: one that sends nothing, or twice, does not compile.
 
 - `send` is plain text, not HTML. For HTML, set the `Content-Type` with `header`.
@@ -249,6 +249,55 @@ fn routes(app: &mut App) {
 }
 ```
 
+### CORS, a log and validation
+
+[`linet-plugins`](plugins/README.md) is a crate of its own, for those who need it: `cors(..)`, `logger(..)`, and
+`valid(req.json()?)?` for the rules of `#[derive(Validate)]`. Its
+[`examples/auth.rs`](examples/auth.rs) also has a guard that checks a JWT.
+
+## Another protocol
+
+`res.upgrade` answers with 101 and gives the connection to a `ConnectionHandler` of yours, which reads and
+writes bytes. WebSocket will be built on it.
+
+```rust
+use linet_http::App;
+use linet_io::{ConnectionHandler, IoContext, Readiness};
+
+/// Sends everything back.
+struct Echo;
+
+impl ConnectionHandler for Echo {
+    fn on_data(&mut self, io: &mut dyn IoContext) {
+        let bytes = io.read_buf().to_vec();
+        io.write(&bytes);
+        io.consume(bytes.len());
+        if io.readiness().contains(Readiness::READ_CLOSED) {
+            io.shutdown(); // the client is done
+        }
+    }
+
+    fn on_timeout(&mut self, io: &mut dyn IoContext) {
+        io.stop();
+    }
+
+    fn on_drain(&mut self, io: &mut dyn IoContext) {
+        io.shutdown(); // the server stops
+    }
+}
+
+fn routes(app: &mut App) {
+    app.get("/echo", async |req, res| {
+        if !req.wants_upgrade("echo") {
+            return res.status(426).header("Upgrade", "echo").end();
+        }
+        res.upgrade("echo", Box::new(Echo))
+    });
+}
+```
+
+The timeouts of HTTP end there: set one with `io.set_timeout`, or a silent client stays forever.
+
 ## Limits, timeouts and stopping
 
 `Http1::with_config` takes a `Config`. The defaults:
@@ -274,7 +323,7 @@ let http = Http1::with_config(config, App::new().into_handler());
 ```
 
 `serve_until` is `serve` with an end: it stops accepting, answers the requests that have begun, and
-returns after the last connection or a timeout. [`http/examples/app.rs`](http/examples/app.rs) calls it on
+returns after the last connection or a timeout. [`examples/app.rs`](examples/app.rs) calls it on
 SIGTERM and Ctrl-C.
 
 ## Different from Express
@@ -294,10 +343,11 @@ SIGTERM and Ctrl-C.
 - [ ] **M3** Framework API
   - [x] Routes, `Router`, typed requests, errors, middleware, graceful stop
   - [x] Streaming response bodies
-  - [ ] `Upgrade` hook, for WebSocket later
-  - [ ] Plugins in a crate of their own: CORS and logger
-  - [ ] Validation, and an example with JWT
-  - [ ] Acceptance: the Feed API on this API
+  - [x] `Upgrade` hook, for WebSocket later
+  - [x] Plugins in a crate of their own: CORS and logger
+  - [x] Validation, and an example with JWT
+  - [ ] Acceptance: [the Feed API](examples/feed-api) on this API. It passes the tests; errors still cost more CPU
+        than the limit
 - [ ] **M4** TLS, hooks for metrics and tracing
 - [ ] **M5** Hardening and release 0.1
 - [ ] **M6** Optional io_uring backend on Linux

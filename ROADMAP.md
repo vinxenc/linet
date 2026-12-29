@@ -23,9 +23,10 @@ Status: 2026-12-29. The plan was exported from the Claude Doc
 **Next: the rest of M3** (framework API, Express style), in this order. The details are in the checklist of M3 in section 3.
 
 1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
-2. `Upgrade` hook: `http` hands the connection to another `ConnectionHandler`.
-3. The `plugins` crate: `cors` and `logger`. Then a JWT guard as an example, and validation.
-4. Acceptance: the Feed API on this API.
+2. ~~`Upgrade` hook~~: `res.upgrade(protocol, handler)` hands the connection to another `ConnectionHandler`.
+3. ~~The `plugins` crate~~: `cors`, `logger` and `valid`, and a JWT guard as an example.
+4. Acceptance: the Feed API on this API (`examples/feed-api`). It passes the tests of the challenge, but errors
+   without the database cost 16 to 34% more instructions than written by hand: see the checklist of M3.
 
 M0 to M2 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet-http --example app`.
 
@@ -36,7 +37,7 @@ M0 to M2 are done, except for the open items in their checklists. Try it: `cargo
 - [x] Handler timeout: the handler is dropped and the answer is 503 (`Config::handler_timeout`).
 - [x] Keep-alive timeout, header read timeout from the first byte, and body read timeout from the end of the head (slowloris).
 - [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
-- [x] Graceful shutdown: `serve_until` stops accepting, drains with a deadline and closes idle connections. The application says when, e.g. on SIGTERM as in `http/examples/app.rs`.
+- [x] Graceful shutdown: `serve_until` stops accepting, drains with a deadline and closes idle connections. The application says when, e.g. on SIGTERM as in `examples/app.rs`.
 - [ ] `AcceptPolicy` hook, `WorkerStats`, handler poll hook — each measured to cost nothing when unused.
 - [ ] Check the Feed API prototype's `drive` for the edge-triggered trap of step 3 (read paused at `WRITE_HIGH`, then fully flushed).
 
@@ -57,9 +58,17 @@ M0 to M2 are done, except for the open items in their checklists. Try it: `cargo
 - [ ] One waker per connection instead of one per request that waits (`Http1::start`): saves up to 22 ns, but the connection has to keep it.
 - [ ] Keep the box of a handler that is still waiting (`Http1::resume`), instead of a new one after every poll. Not measured on its own.
 - [x] Move a timer only when it fires too early, not at every request (`Timer` in the worker): saved 94 ns without pipelining. The deadline fits into the entry of the timer, so a connection needs no more space.
-- [ ] One box per request with an `App` instead of two: `Http1::start` could take a boxed future as it is. Estimate, not measured: 15 ns, which is about 5% with pipelining and 1% without. Try it on a copy first.
+- [x] One box per request with an `App` instead of two, and none for a plain function (2026-12-29): the worker keeps the place of a future that is done for the next request (`Shared::slot` in `Http1`). About 200 instructions less for each small request, and about 600 for the Feed API by hand, probably because its futures are larger.
+- [x] The future around each handler by hand instead of an `async` block (`Attempt`, `docs/adr/0010-pin-project-lite.md`, 2026-12-29): the block copied the request twice. 312 instructions less, a tenth of a small request.
 - [ ] Errors and middleware made each request to an `App` about 18 ns (9%) slower, also if it uses neither (209 → 227 ns). The cause is not found: leaving out `locals`, the kept headers and the `Rc` for `on_error` did not bring it back. Used, a sync middleware adds about 4 ns, one that sets a header about 130 ns (about 70 of them for the header itself), and an async one about 43 ns.
 - [ ] Streaming bodies (2026-12-29) cost a request that does not stream about 60 instructions (1.6–2.6%; `/usr/bin/time -l` on macOS counts them), the same for `Http1` alone and an `App`, with and without pipelining. In time: 0–3 ns, but about 10 ns (5%) for an `App` without pipelining. As the instructions are the same there, the rest is probably the layout of the code. The size of `Response` is the same. Not the cause: inlining of the code for streams, or `catch_unwind` around the drop of a body.
+- [ ] `Upgrade` (2026-12-29) cost a request that does not use it about 90 instructions (1.6%) with pipelining, and nothing measurable without (`hello`, measured as above). Not the cause: writing the 101 in a function of its own, or a smaller `Stop` (20 of the 90).
+- [x] An `HttpError` without a box, and without a copy of a fixed text (2026-12-29): 660 to 820 instructions less for each error of the Feed API (404: 10,371 → 9,688), and nothing more for a request that succeeds. Leaving out the box is 170 to 320 of them. `on_error` still makes a `String` and JSON of it.
+- [ ] The rest of what an `App` costs more than a `match`. Counted in one process without sockets (2026-12-29):
+  - Every request: about 900. The search of the route takes 320, the box of the handler about 300 (its type is only known to the route), and the rest is probably calls through pointers and moving `Req`.
+  - `req.param`: 800, because it searches the route a second time (420) and decodes the value. To keep the places of the values would save most of that, for about 40 lines and a larger `Req` in every request.
+  - An error that goes to `on_error` instead of an answer of the handler: 540, probably most of it the `String` that the application makes of it.
+  - Tried and left out: the head checked as UTF-8 once instead of each time a part is read (up to 200 less with only `Host`, but 230 more with the headers of a browser); no search in empty route trees (70 less, only for unknown paths); no decoding of a parameter without `%` (57 less); `RouteTable::find` inlined (slower).
 - [x] `Content-Length` without `write!` (`ResponseHead::write_to`): `format_into` of `std` saves 20 ns. In some builds `write!` took 37 ns more, spent on a single load in `default_write_fmt`, and any change of the code around it could switch that on or off. That made `Res::header` look slow, which had added only 12 instructions per request. So avoid `write!` for every request.
 - [x] `&` instead of `&&` in the search for a bare LF (`has_bare_lf`), so that the compiler can vectorize it: a request with the 13 headers of a browser takes 24% less CPU time. The benchmark did not show the problem, because it sent only `Host`; now it has such a load too.
 
@@ -668,19 +677,31 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
   - [ ] A `Content-Length` for a stream of a known length, once files are served.
 - [x] Errors: handlers and middleware return `Sent` or `Result<Sent, HttpError>`. `?` makes a 500 of any error, `HttpError::new(status, source)` another status. `app.on_error(|error, res| ...)` makes the answer, which keeps the headers that middleware had set, except for `Content-Type`. It gets no `Req`, because the handler has used it up. Without it, a 4xx shows its text to the client, a 5xx goes to stderr.
 - [x] Middleware chain with ownership passing (`Next::run`) and the synchronous fast path; for every request (`use_`, `use_sync`), also without a route, and for the routes of a `Router` that are added after it. Unlike in Express, one of the app also runs for routes that were added before it.
-- [ ] `plugins` crate (`linet-plugins`, folder `plugins/`): optional middleware, not part of `http`. One crate with a module for each, using only the public API of `http`, so an application that does not depend on it pays nothing.
-  - [ ] `cors()`: also answers the preflight request.
-  - [ ] `logger()`: method, path, status and time of each request.
-- [ ] JWT guard, as an example.
+- [x] `plugins` crate (`linet-plugins`, folder `plugins/`): optional middleware, not part of `http`. One crate with a module for each, using only the public API of `http`, so an application that does not depend on it pays nothing.
+  - [x] `cors()`: also answers the preflight request. Only texts from its settings go into the answer, never what the client has sent.
+  - [x] `logger()`: method, path, status and time of each request, given to a function of the application.
+- [x] JWT guard, as an example: `examples/auth.rs`.
 - [x] ~~`json()` and `urlencoded()` middleware~~: not needed, `req.json()` and `req.form_as()` do it where the value is used.
-- [ ] Validation middleware: `validate::<T>()`, `validate_query::<T>()`, `validate_params::<T>()`, `.on_invalid(...)`, `req.valid::<T>()`; `Validate` trait plus a `validator` feature bridge; `de::trim` and `de::js_id` helpers.
+- [x] Validation: `valid(req.json()?)?` in `plugins`, for any type with `#[derive(validator::Validate)]`, and the same for `query_as`, `params_as` and `form_as`. See `docs/adr/0009-validator.md`. Instead of the middleware of the prototype (`validate::<T>()` and `req.valid::<T>()`), for the same reason as `req.json()` instead of `json()`: a handler checks the value where it uses it, and a route cannot have middleware of its own without a `Router`. `map_err` does what `.on_invalid(...)` did. No `de::js_id`: the challenge wants only digits now.
 - [x] 204 and 304 semantics (no body, no `Content-Length`; `HEAD` done in M1).
 - [x] A 404 of your own for unknown paths: `app.all("/*rest", handler)` and `app.all("/", handler)`. Every other route wins over them. No API of its own. Not for `OPTIONS *`, which has no path: middleware can answer that.
 - [x] Graceful shutdown (`linet_rt_tokio::serve_until`): stops accepting, answers the requests that have begun with `Connection: close`, and ends after the last connection or a timeout. A client that does not close its side holds it up for at most 5 s. Pipelined requests behind the one that has begun, and those still on the way, are not answered.
 - [x] `catch_unwind` around handlers answers 500.
 - [x] Async handlers on any tokio library, without a task: `IoContext::waker` and `ConnectionHandler::on_wake` lead from a waker back to the connection. One request per connection at a time, so pipelined answers stay in order.
-- [ ] `Upgrade` hook ready: `http` can hand the connection to another `ConnectionHandler` (WebSocket later).
-- [ ] Acceptance: rewrite the Feed API on this API; the 56 functional tests still pass and CPU per request stays within ±5% of the hand-written prototype (prototype: 56/56, +4.5% instructions on DB-free routes, no measurable difference on DB routes).
+- [x] `Upgrade` hook: `res.upgrade(protocol, handler)` answers 101, and the worker swaps the handler of the connection (`IoContext::upgrade`). The new one gets the bytes behind the request, no timeout of the old one, and the stop of the server also if that came first. `req.wants_upgrade(protocol)` tells if the client asked for it.
+- [ ] Acceptance: the Feed API on this API (`examples/feed-api`).
+  - [x] The 42 checks of the challenge pass, with 1 and with 4 workers (2026-12-29, b1f40be). The 56 tests of the prototype are lost with it. 91 more requests (tokens, ids, bodies) were also sent to the reference server in Node: 6 answers differ, none of which `test.sh` checks, see `examples/feed-api/README.md`.
+  - [ ] CPU per request within ±5% of the same routes written with a `match` on `Http1` (`src/bin/by_hand.rs`). Instructions of the whole process from `examples/feed-api/cpu.py` on an M2, 2026-12-29:
+
+    | Request | By hand | `App` | |
+    | --- | --- | --- | --- |
+    | `GET /posts/1`, from the database | 136,806 | 141,195 | +3.2% |
+    | Unknown path, 404 | 7,818 | 9,348 | +20% |
+    | No token, 401 | 8,532 | 9,932 | +16% |
+    | `GET /posts/abc`, 400 | 8,010 | 10,700 | +34% |
+    | Valid token, but no valid id, 400 | 23,730 | 27,725 | +17% |
+
+    So the route with the database is within the limit, and errors without it are not: 1,400 to 4,000 instructions more. The last optimizations made both faster (`App` 200 to 750 instructions, by hand about 600), so the percentages did not fall. The search of the route and the box of the handler alone are about 600 instructions, and 5% of the small errors by hand is only 400: for those the limit is out of reach with a route table and handlers of any type. Where the rest goes is in the list of optimizations above. The Feed API also listens on two ports, which the other version does not.
 
 #### M4. TLS and operations
 
@@ -885,6 +906,11 @@ Self-check: how many cores does one keep-alive connection use, and why?
 ---
 
 ## Appendix A. Task: turn m0-notask into the full Feed API
+
+**Out of date** (2026-12-29): `examples/feed-api` does this on the framework, and passes the 42 checks. The
+challenge has changed since this was written, and its `SPEC.md` counts. Now an id has only digits (no `Number()`),
+`sub` is a string, the 500 characters are code points and not UTF-16 units, the reference uses
+Fastify, not Express, and the server listens on two ports. The rest stays for its lists of cases to test.
 
 The next step after M0 turns the `m0-notask` prototype into the Feed API server defined by the [million-users-challenge SPEC](https://github.com/arjaythedev/million-users-challenge), keeping the zero-tasks-per-connection design. It is done when all 42 checks of `test/test.sh` pass, with responses byte-identical to the golden files.
 

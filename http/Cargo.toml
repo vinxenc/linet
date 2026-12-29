@@ -19,6 +19,8 @@ linet-io = { path = "../io" }
 matchit = "0.9"
 # Why: docs/adr/0006-percent-encoding.md
 percent-encoding = "2"
+# Why: docs/adr/0010-pin-project-lite.md
+pin-project-lite = "0.2"
 # Why: docs/adr/0007-serde-json.md
 serde = "1"
 serde_json = "1"
