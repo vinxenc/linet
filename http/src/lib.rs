@@ -12,6 +12,8 @@ mod http1;
 mod message;
 mod middleware;
 mod route_table;
+#[cfg(feature = "tls")]
+mod tls;
 
 pub use app::{App, Req, Res, Responding, Router, Sent};
 pub use body::{Body, BodyStream, BodyWriter};
@@ -21,6 +23,11 @@ pub use linet_core::StatusCode;
 pub use message::{Request, Response};
 pub use middleware::{Flow, Locals, Next};
 pub use route_table::{Params, RouteTable};
+/// The version that [`Tls::new`] takes its config from.
+#[cfg(feature = "tls")]
+pub use rustls;
+#[cfg(feature = "tls")]
+pub use tls::Tls;
 
 /// Compiles and runs the examples of the README.
 #[cfg(doctest)]

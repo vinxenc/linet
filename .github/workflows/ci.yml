@@ -43,13 +43,16 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Lint (clippy)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Build without optional features
+        run: cargo check --workspace --locked
 
       - name: Unit tests with coverage
-        run: cargo llvm-cov --workspace --lib --locked --fail-under-lines 95
+        run: cargo llvm-cov --workspace --all-features --lib --locked --fail-under-lines 95
 
       - name: Unit and integration tests
-        run: cargo test --workspace --tests --locked
+        run: cargo test --workspace --all-features --tests --locked
 
       - name: Examples in the docs and the README
-        run: cargo test --workspace --doc --locked
+        run: cargo test --workspace --all-features --doc --locked

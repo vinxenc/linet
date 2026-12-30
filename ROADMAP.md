@@ -20,7 +20,8 @@ Status: 2026-12-30. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**M3 is done** (framework API, Express style). **Next: M4**, with TLS first. The long p99 of the Feed API
+**M3 is done** (framework API, Express style). **M4 has begun**: HTTPS works with one certificate (`linet_http::Tls`). **Next:**
+several certificates (SNI) and session tickets, then a benchmark with and without TLS. The long p99 of the Feed API
 when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
 
 1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
@@ -155,7 +156,7 @@ Protocol code is separated from I/O by an intermediate layer modelled on ntex's 
 | Parser | `httparse` plus stricter checks, sans-IO, zero-copy | Widely used and fuzzed; see `docs/adr/0001-httparse.md` |
 | I/O layer | `IoContext`-style trait: lend/return buffers, readiness, lifecycle | io\_uring (or another backend) can be added later |
 | Timers | Coarse timer wheel per worker | No per-connection `Sleep` |
-| TLS | rustls, unbuffered API | We own the buffers, which fits the shared read buffer |
+| TLS | rustls, unbuffered API, as a handler around the one of HTTP | We own the buffers, so an idle connection keeps none; the backend needs no TLS code. See `docs/adr/0011-rustls.md` |
 | io\_uring | Optional backend, off by default, falls back to epoll | Security risk and seccomp blocking |
 
 ```text
@@ -281,8 +282,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 │   ├── io/               # <name>-io: IoContext and ConnectionHandler traits, read/write buffers, readiness
 │   ├── rt-tokio/         # <name>-rt-tokio: tokio backend, workers, SO_REUSEPORT listeners
 │   ├── rt-uring/         # <name>-rt-uring: io_uring backend, Linux only        [M6]
-│   ├── tls/              # <name>-tls: rustls unbuffered, SNI, ALPN              [M4]
-│   ├── http/             # <name>-http: connection loop, protocol dispatch, timeouts, shutdown; Request, Response, router, App
+│   ├── http/             # <name>-http: connection loop, protocol dispatch, timeouts, shutdown; Request, Response, router, App; TLS (feature `tls`)
 │   ├── proto/
 │   │   ├── h1/           # <name>-h1: sans-IO HTTP/1.1 parser, serializer, chunked codec
 │   │   ├── ws/           # <name>-ws: frame codec, handshake, permessage-deflate  [later]
@@ -305,7 +305,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 - **Dependencies point one way.** `framework` → `http`; `plugins` → `http`, never the other way round; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
 - **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_wake`, `on_timeout`, `on_drain`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
 - **Shared HTTP types.** `http` holds the request and response types used for both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
-- **Opt-in feature flags** on the `framework` crate: `tls`, `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
+- **Opt-in feature flags** on the `framework` crate: `tls` (now on `http`), `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
 - **Each protocol owns its tests:** a fuzz target and a conformance suite per crate (byte-split tests for h1, Autobahn for ws, h2spec for h2).
 
 **How each future protocol plugs in**
@@ -707,7 +707,11 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 
 #### M4. TLS and operations
 
-- [ ] rustls with the unbuffered API, ALPN `http/1.1` (leave room for `h2`), SNI with multiple certificates, session tickets.
+- [ ] TLS with rustls (`docs/adr/0011-rustls.md`), as a handler around the one of HTTP, so `rt-tokio` does not change:
+  - [x] HTTPS with one certificate, the unbuffered API, ALPN `http/1.1`: `Tls`, behind the feature `tls`.
+  - [ ] SNI with multiple certificates, session tickets.
+  - [ ] Benchmark: requests per second, and memory per idle connection, compared with no TLS.
+  - [ ] ALPN `h2`, once there is HTTP/2: `Tls` then has to choose between two handlers after the handshake.
 - [ ] Hooks for metrics and tracing; configuration for worker count, backlog, limits and timeouts.
 - [ ] Documentation and examples (hello world, JSON, upload, calling a database with sqlx).
 

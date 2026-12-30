@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# HTTPS. Not a default: it builds a crypto library written in C.
+tls = ["dep:rustls"]
+
 [dependencies]
 # Why: docs/adr/0006-percent-encoding.md
 form_urlencoded = "1"
@@ -21,6 +25,8 @@ matchit = "0.9"
 percent-encoding = "2"
 # Why: docs/adr/0010-pin-project-lite.md
 pin-project-lite = "0.2"
+# Why: docs/adr/0011-rustls.md
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # Why: docs/adr/0007-serde-json.md
 serde = "1"
 serde_json = "1"
@@ -36,7 +42,14 @@ path = "../examples/app.rs"
 name = "hello"
 path = "../examples/hello.rs"
 
+[[example]]
+name = "https"
+path = "../examples/https.rs"
+required-features = ["tls"]
+
 [dev-dependencies]
 linet-rt-tokio = { path = "../rt-tokio" }
+# Certificates for the tests of `tls`.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.55", features = ["macros", "rt", "signal", "sync", "time"] }

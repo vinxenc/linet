@@ -326,6 +326,23 @@ let http = Http1::with_config(config, App::new().into_handler());
 returns after the last connection or a timeout. [`examples/app.rs`](examples/app.rs) calls it on
 SIGTERM and Ctrl-C.
 
+## HTTPS
+
+Turn on the feature `tls` of `linet-http`, which needs a C compiler, and put the handler of each connection
+behind TLS:
+
+```rust,ignore
+let tls = Tls::from_pem_files("cert.pem", "key.pem")?; // once, for all workers
+run(listeners, move |listener| async move {
+    let http = Http1::new(app().into_handler());
+    serve(listener, Watermarks::default(), || tls.handler(http.handler())).await
+})
+```
+
+It speaks TLS 1.2 and 1.3. `Tls::new` takes a `ServerConfig` of [rustls](https://docs.rs/rustls/0.23) for other
+settings, e.g. certificates for clients. [`examples/https.rs`](examples/https.rs) is a complete server, with the command
+that makes a certificate for tests.
+
 ## Different from Express
 
 - `use` is a keyword in Rust, so it is `app.use_(middleware)`, and `app.use_path(prefix, router)`.
@@ -348,7 +365,10 @@ SIGTERM and Ctrl-C.
   - [x] Validation, and an example with JWT
   - [ ] Acceptance: [the Feed API](examples/feed-api) on this API. It passes the tests; errors still cost more CPU
         than the limit
-- [ ] **M4** TLS, hooks for metrics and tracing
+- [ ] **M4** TLS and operations
+  - [x] HTTPS with one certificate
+  - [ ] Several certificates (SNI), session tickets, benchmark
+  - [ ] Hooks for metrics and tracing
 - [ ] **M5** Hardening and release 0.1
 - [ ] **M6** Optional io_uring backend on Linux
 - [ ] After 0.1: WebSocket, SSE, HTTP/2, gRPC
