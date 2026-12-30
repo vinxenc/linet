@@ -92,18 +92,24 @@ impl Default for Config {
 /// When the server stops, a connection without a request is shut down at once. Else that happens
 /// after the answer to the request that has begun, which says so with `Connection: close`;
 /// requests behind that one, or still on the way, are not answered.
-pub struct Http1<F>(Rc<Shared<F>>);
+pub struct Http1<F, Fut>(Rc<Shared<F, Fut>>);
 
-struct Shared<F> {
+struct Shared<F, Fut> {
     respond: F,
     config: Config,
     /// The second that `date` was formatted for, and the result.
     date: Cell<(u64, DateText)>,
     /// Empty between calls; kept for its capacity. Taken out while in use.
     out: Cell<Vec<u8>>,
+    /// Empty, for the next request, so that most need no allocation of their own. Taken out
+    /// while in use: a handler that waits keeps it.
+    slot: Cell<Option<Slot<Fut>>>,
 }
 
-impl<F, Fut> Http1<F>
+/// A place for the future of one request.
+type Slot<Fut> = Pin<Box<Option<Fut>>>;
+
+impl<F, Fut> Http1<F, Fut>
 where
     F: Fn(Request) -> Fut + 'static,
     Fut: Future<Output = Response> + 'static,
@@ -122,6 +128,7 @@ where
             config,
             date: Cell::new((u64::MAX, [0; 29])), // no second yet
             out: Cell::default(),
+            slot: Cell::default(),
         }))
     }
 
@@ -137,7 +144,7 @@ where
     }
 }
 
-impl<F> Shared<F> {
+impl<F, Fut> Shared<F, Fut> {
     /// The current date, formatted only when the second changed.
     fn date(&self) -> DateText {
         // A clock set before 1970 is not worth failing for.
@@ -151,11 +158,27 @@ impl<F> Shared<F> {
         self.date.set((now, date));
         date
     }
+
+    /// Polls the future in `slot` once, and drops it if it is done. Gives the slot back if not.
+    fn poll(&self, mut slot: Slot<Fut>, waker: &Waker) -> Result<Fut::Output, Slot<Fut>>
+    where
+        Fut: Future,
+    {
+        let future = slot.as_mut().as_pin_mut().expect("the slot is in use");
+        match future.poll(&mut Context::from_waker(waker)) {
+            Poll::Ready(output) => {
+                slot.set(None);
+                self.slot.set(Some(slot));
+                Ok(output)
+            }
+            Poll::Pending => Err(slot),
+        }
+    }
 }
 
 /// The state of one connection between calls. Idle connections hold nothing else.
 struct Conn<F, Fut> {
-    shared: Rc<Shared<F>>,
+    shared: Rc<Shared<F, Fut>>,
     /// Bytes at the start of the input known to hold no complete head.
     scanned: u32,
     /// What the current timeout is for.
@@ -177,7 +200,7 @@ enum Current<Fut> {
 
 /// A request whose handler waits for something.
 struct Running<Fut> {
-    future: Pin<Box<Fut>>,
+    future: Slot<Fut>,
     /// The one that `future` was polled with last.
     waker: Waker,
     after: After,
@@ -280,6 +303,8 @@ enum Stop {
     Running,
     /// That was the last answer on this connection.
     Close,
+    /// That too, but this handler goes on with the connection, and with the rest of the input.
+    Upgrade(Box<dyn ConnectionHandler>),
 }
 
 /// Polls a future of the application once. Gives it back if it is not done, and else drops it.
@@ -428,9 +453,11 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
         // Most handlers never wait, so this saves them the waker.
-        // ponytail: one allocation per request, about 15 ns. A `Pin<Box<Option<Fut>>>` that the
-        // worker keeps and fills with `Pin::set` saves 9 of them, if that ever matters.
-        let first = caught(|| poll(Box::pin((self.shared.respond)(request)), Waker::noop()));
+        let first = caught(|| {
+            let mut slot = self.shared.slot.take().unwrap_or_else(|| Box::pin(None));
+            slot.set(Some((self.shared.respond)(request)));
+            self.shared.poll(slot, Waker::noop())
+        });
         match first {
             // Only the waker of the last poll counts: poll again with one that works.
             Some(Err(future)) => {
@@ -459,7 +486,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             waker,
             after,
         } = running;
-        match caught(|| poll(future, &waker)) {
+        match caught(|| self.shared.poll(future, &waker)) {
             Some(Err(future)) => {
                 self.current = Some(Box::new(Current::Running(Running {
                     future,
@@ -484,6 +511,9 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     ) -> Option<Stop> {
         let keep_alive = response.is_some() && after.keep_alive && !self.draining;
         let response = match response {
+            Some(response) if matches!(response.body, Body::Upgrade(_)) => {
+                return Some(switch_protocols(response, after, date, out));
+            }
             Some(response) if !response.status.is_informational() => response,
             // 1xx is not an answer: the client would go on waiting for one.
             other => {
@@ -572,6 +602,8 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             out.clear();
             match stop {
                 Stop::BatchFull => continue,
+                // No timeout: that is up to the new handler now.
+                Stop::Upgrade(handler) => return io.upgrade(handler),
                 // Also if the peer has finished sending: it may still read.
                 Stop::Running => {}
                 // Unless the peer sends nothing more, so that the rest never becomes a request,
@@ -622,6 +654,31 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     }
 }
 
+/// Writes the answer of [`Response::upgrade`].
+#[cold]
+fn switch_protocols(response: Response, after: After, date: &DateText, out: &mut Vec<u8>) -> Stop {
+    match response.body {
+        Body::Upgrade(handler) if response.status == StatusCode::SWITCHING_PROTOCOLS => {
+            let head = ResponseHead {
+                status: response.status,
+                date,
+                content_type: None,
+                framing: Framing::None,
+                connection: Some("Upgrade"),
+                headers: response.headers.as_slice(),
+            };
+            head.write_to(out);
+            Stop::Upgrade(handler)
+        }
+        body => {
+            caught(|| drop(body)); // of the application, like a stream
+            let status = StatusCode::INTERNAL_SERVER_ERROR;
+            refuse(out, status, date, after.is_head);
+            Stop::Close
+        }
+    }
+}
+
 /// Answers a request that cannot be served, as the last answer on its connection.
 fn refuse(out: &mut Vec<u8>, status: StatusCode, date: &DateText, is_head: bool) {
     let after = After {
@@ -656,6 +713,7 @@ fn write_response(
             _ if bodyless => Framing::None,
             Body::Full(body) => Framing::Length(body.len()),
             Body::Stream(_) if after.http10 => Framing::None,
+            Body::Upgrade(_) => Framing::None, // not here: see `switch_protocols`
             Body::Stream(_) => Framing::Chunked,
         },
         connection: match after.http10 {
@@ -724,7 +782,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
 /// Unit tests: a fake connection, so that every split and every full socket can be played.
 #[cfg(test)]
 mod tests {
-    use std::future::{Ready, pending, ready};
+    use std::future::{Ready, pending, poll_fn, ready};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
@@ -747,6 +805,7 @@ mod tests {
         /// What was given to `set_timeout` since a test last took it.
         timeout: Option<Duration>,
         wakes: Arc<Wakes>,
+        next: Option<Box<dyn ConnectionHandler>>,
     }
 
     /// Counts how often a waker was woken.
@@ -787,6 +846,10 @@ mod tests {
             self.wakes.clone().into()
         }
 
+        fn upgrade(&mut self, handler: Box<dyn ConnectionHandler>) {
+            self.next = Some(handler);
+        }
+
         fn shutdown(&mut self) {
             self.closing = true;
         }
@@ -806,6 +869,7 @@ mod tests {
             stopped: false,
             timeout: None,
             wakes: Arc::default(),
+            next: None,
         }
     }
 
@@ -964,6 +1028,74 @@ mod tests {
                 }
             }
             assert_eq!(serve_pieces(input.chunks(1)), whole, "byte by byte");
+        }
+    }
+
+    /// Takes over a connection; what it does is up to the backend.
+    struct Next;
+
+    impl ConnectionHandler for Next {
+        fn on_data(&mut self, _io: &mut dyn IoContext) {}
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+    }
+
+    #[test]
+    fn an_upgrade_leaves_the_rest_of_the_input_to_the_new_handler() {
+        for waits in [false, true] {
+            let http = Http1::new(move |req: Request| async move {
+                if waits {
+                    tokio::task::yield_now().await;
+                }
+                match req.target() {
+                    "/up" => {
+                        let mut response = Response::upgrade("echo", Box::new(Next));
+                        response.header("X-A", "b");
+                        response
+                    }
+                    target => Response::text(target.to_owned()),
+                }
+            });
+            let mut handler = http.handler();
+            let mut io = fake_io(usize::MAX);
+            // Not a request of ours, although it looks like one.
+            let rest = b"GET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
+            io.input =
+                b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /up HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+            io.input.extend_from_slice(rest);
+            handler.on_data(&mut io);
+            while io.wakes.0.swap(0, Ordering::Relaxed) > 0 {
+                handler.on_wake(&mut io);
+            }
+            assert!(io.next.is_some() && !io.closing);
+            assert_eq!(io.input, rest);
+            let output = String::from_utf8(io.output).unwrap();
+            let (_, upgrade) = output.split_once("\r\n\r\n/1").unwrap();
+            let lines = upgrade.split("\r\n").filter(|l| !l.starts_with("Date: "));
+            let expected = [
+                "HTTP/1.1 101 Switching Protocols",
+                "Connection: Upgrade",
+                "upgrade: echo",
+                "x-a: b",
+                "",
+                "",
+            ];
+            assert_eq!(lines.collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn a_wrong_status_does_not_upgrade() {
+        for status in [StatusCode::OK, StatusCode::CONTINUE] {
+            let http = Http1::new(move |_| {
+                let mut response = Response::upgrade("echo", Box::new(Next));
+                response.status = status;
+                ready(response)
+            });
+            let mut io = fake_io(usize::MAX);
+            io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+            http.handler().on_data(&mut io);
+            assert!(io.output.starts_with(b"HTTP/1.1 500 "));
+            assert!(io.next.is_none());
         }
     }
 
@@ -1451,6 +1583,40 @@ mod tests {
         handler.on_wake(&mut io);
         assert_eq!(bodies(&io), ["/1", "waited", "/2", "/3"]);
         assert!(io.closing);
+    }
+
+    #[test]
+    fn the_place_of_a_future_is_used_again() {
+        // `on_data` polls twice, the second time with a waker that works.
+        let http = Http1::new(|_| {
+            let mut polls = 0;
+            poll_fn(move |_| {
+                polls += 1;
+                if polls < 3 {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Response::text("done"))
+            })
+        });
+        let place = || {
+            let slot = http.0.slot.take()?;
+            assert!(slot.is_none(), "the future is dropped");
+            let address = &raw const *slot;
+            http.0.slot.set(Some(slot));
+            Some(address)
+        };
+        let mut handler = http.handler();
+        let mut io = fake_io(usize::MAX);
+        let mut used = Vec::new();
+        for _ in 0..2 {
+            io.input = get("/").into();
+            handler.on_data(&mut io);
+            assert_eq!(place(), None, "a handler that waits keeps it");
+            handler.on_wake(&mut io);
+            used.push(place().expect("it is free again"));
+        }
+        assert_eq!(bodies(&io), ["done"; 2]);
+        assert_eq!(used[0], used[1]);
     }
 
     #[test]

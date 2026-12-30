@@ -4,7 +4,7 @@ use std::net::Shutdown;
 use std::task::Waker;
 use std::time::Duration;
 
-use linet_io::{IoContext, MAX_INPUT, Readiness, Watermarks, WriteBuf};
+use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness, Watermarks, WriteBuf};
 
 /// The longest timeout, in ms: 24 days. The event loop compares times in 32 bits that start at 0
 /// again, so one half of them has to be the past.
@@ -27,8 +27,10 @@ impl Socket for mio::net::TcpStream {
 /// The event loop reports events with `set_ready`, then runs:
 ///
 /// ```text
-/// if conn.flush(wm) { handler.on_writable(&mut conn.io(wm, &[], &waker)) }
-/// while let Some(new) = conn.read(&mut rbuf) { handler.on_data(&mut conn.io(wm, new, &waker)) }
+/// if conn.flush(wm) { handler.on_writable(&mut conn.io(wm, &[], &waker, &mut next)) }
+/// while let Some(new) = conn.read(&mut rbuf) {
+///     handler.on_data(&mut conn.io(wm, new, &waker, &mut next))
+/// }
 /// while conn.discard(&mut rbuf) {}
 /// ```
 ///
@@ -190,13 +192,27 @@ impl<S: Socket> Conn<S> {
         restart.then(|| Duration::from_millis(self.timeout.into()))
     }
 
+    /// Forgets the timeout of a handler that has passed the connection on.
+    pub fn clear_timeout(&mut self) {
+        self.timeout = 0;
+        self.restart_timeout = false;
+    }
+
+    /// True if a handler that takes over the connection has something to see: bytes that the old
+    /// one left, or the end of the input, which `read` reports only once.
+    pub fn has_input(&self) -> bool {
+        !self.input.is_empty() || self.readiness.contains(Readiness::READ_CLOSED)
+    }
+
     /// The view of this connection to lend to a handler for one call. `new` is what `read`
-    /// returned just before, or empty. `waker` makes a waker for this connection.
+    /// returned just before, or empty. `waker` makes a waker for this connection. `next` gets the
+    /// handler that the connection is passed on to.
     pub fn io<'a>(
         &'a mut self,
         wm: Watermarks,
         new: &'a [u8],
         waker: &'a dyn Fn() -> Waker,
+        next: &'a mut Option<Box<dyn ConnectionHandler>>,
     ) -> ConnIo<'a, S> {
         debug_assert!(new.is_empty() || self.input.is_empty());
         ConnIo {
@@ -204,6 +220,7 @@ impl<S: Socket> Conn<S> {
             wm,
             new,
             waker,
+            next,
         }
     }
 
@@ -248,6 +265,7 @@ pub struct ConnIo<'a, S> {
     /// empty. What is left at the end moves there.
     new: &'a [u8],
     waker: &'a dyn Fn() -> Waker,
+    next: &'a mut Option<Box<dyn ConnectionHandler>>,
 }
 
 impl<S> Drop for ConnIo<'_, S> {
@@ -307,6 +325,10 @@ impl<S: Socket> IoContext for ConnIo<'_, S> {
 
     fn waker(&self) -> Waker {
         (self.waker)()
+    }
+
+    fn upgrade(&mut self, handler: Box<dyn ConnectionHandler>) {
+        *self.next = Some(handler);
     }
 
     fn shutdown(&mut self) {
@@ -429,7 +451,7 @@ mod tests {
     fn read(c: &mut Conn<FakeSock>, buf: &mut [u8]) -> bool {
         let new = c.read(buf);
         new.is_some_and(|new| {
-            drop(c.io(WM, new, &noop));
+            drop(c.io(WM, new, &noop, &mut None));
             true
         })
     }
@@ -442,9 +464,9 @@ mod tests {
         assert!(read(&mut c, &mut buf));
         assert!(read(&mut c, &mut buf));
         assert!(!read(&mut c, &mut buf));
-        assert_eq!(c.io(WM, &[], &noop).read_buf(), b"hello wo");
+        assert_eq!(c.io(WM, &[], &noop, &mut None).read_buf(), b"hello wo");
         assert!(
-            !c.io(WM, &[], &noop)
+            !c.io(WM, &[], &noop, &mut None)
                 .readiness()
                 .contains(Readiness::READABLE)
         );
@@ -459,7 +481,7 @@ mod tests {
         assert_eq!(c.sock.reads.len(), 1, "no system call without an event");
         c.set_ready(Readiness::READABLE);
         assert!(read(&mut c, &mut buf));
-        assert_eq!(c.io(WM, &[], &noop).read_buf(), b"onetwo");
+        assert_eq!(c.io(WM, &[], &noop, &mut None).read_buf(), b"onetwo");
     }
 
     #[test]
@@ -471,11 +493,11 @@ mod tests {
             assert!(read(&mut c, &mut buf));
         }
         assert!(
-            c.io(WM, &[], &noop)
+            c.io(WM, &[], &noop, &mut None)
                 .readiness()
                 .contains(Readiness::READ_CLOSED)
         );
-        assert_eq!(c.io(WM, &[], &noop).read_buf(), b"lastwords");
+        assert_eq!(c.io(WM, &[], &noop, &mut None).read_buf(), b"lastwords");
     }
 
     #[test]
@@ -483,7 +505,8 @@ mod tests {
         let mut c = conn([Ok(b"hello")], 0);
         let mut buf = [0; 16];
         let new = c.read(&mut buf).unwrap();
-        let mut io = c.io(WM, new, &noop);
+        let mut next = None;
+        let mut io = c.io(WM, new, &noop, &mut next);
         assert_eq!(io.read_buf(), b"hello");
         io.consume(2);
         assert_eq!(io.read_buf(), b"llo");
@@ -492,12 +515,12 @@ mod tests {
 
         let mut c = conn([Ok(b"hello")], 0);
         let new = c.read(&mut buf).unwrap();
-        c.io(WM, new, &noop).consume(100);
+        c.io(WM, new, &noop, &mut None).consume(100);
         assert_eq!(c.input.capacity(), 0, "never copied");
 
         let mut c = conn([Ok(b"hello")], 0);
         let new = c.read(&mut buf).unwrap();
-        c.io(WM, new, &noop).shutdown();
+        c.io(WM, new, &noop, &mut None).shutdown();
         assert_eq!(c.input.capacity(), 0, "nobody will read it");
     }
 
@@ -506,7 +529,7 @@ mod tests {
         let mut c = conn([Ok(b"")], 0);
         assert!(read(&mut c, &mut [0; 16]));
         assert!(
-            c.io(WM, &[], &noop)
+            c.io(WM, &[], &noop, &mut None)
                 .readiness()
                 .contains(Readiness::READ_CLOSED)
         );
@@ -522,7 +545,7 @@ mod tests {
         let mut buf = vec![0; MAX_INPUT];
         assert!(read(&mut c, &mut buf));
         assert!(!read(&mut c, &mut buf));
-        c.io(WM, &[], &noop).consume(1);
+        c.io(WM, &[], &noop, &mut None).consume(1);
         assert!(read(&mut c, &mut buf)); // room again, no new event needed
     }
 
@@ -530,16 +553,16 @@ mod tests {
     fn consume_keeps_the_rest_and_frees_an_empty_buffer() {
         let mut c = conn([Ok(b"hello")], 0);
         read(&mut c, &mut [0; 16]);
-        c.io(WM, &[], &noop).consume(2);
-        assert_eq!(c.io(WM, &[], &noop).read_buf(), b"llo");
-        c.io(WM, &[], &noop).consume(100);
+        c.io(WM, &[], &noop, &mut None).consume(2);
+        assert_eq!(c.io(WM, &[], &noop, &mut None).read_buf(), b"llo");
+        c.io(WM, &[], &noop, &mut None).consume(100);
         assert_eq!(c.input.capacity(), 0);
     }
 
     #[test]
     fn write_goes_out_directly_when_there_is_room() {
         let mut c = conn([], 100);
-        c.io(WM, &[], &noop).write(b"hello");
+        c.io(WM, &[], &noop, &mut None).write(b"hello");
         assert_eq!(c.sock.wire, b"hello");
         assert!(!c.wants_write());
     }
@@ -547,9 +570,9 @@ mod tests {
     #[test]
     fn refused_bytes_are_queued_in_order_and_flushed_on_writable() {
         let mut c = conn([], 2);
-        c.io(WM, &[], &noop).write(b"abc"); // "c" is queued
+        c.io(WM, &[], &noop, &mut None).write(b"abc"); // "c" is queued
         c.sock.room = 100;
-        c.io(WM, &[], &noop).write(b"de"); // must wait behind "c"
+        c.io(WM, &[], &noop, &mut None).write(b"de"); // must wait behind "c"
         assert_eq!(c.sock.wire, b"ab");
         assert!(c.wants_write());
 
@@ -566,7 +589,7 @@ mod tests {
         let mut c = conn([Ok(b"first"), Ok(b"secon")], 0);
         let mut buf = [0; 5]; // filled: there may be more
         assert!(read(&mut c, &mut buf));
-        c.io(WM, &[], &noop).write(&[7; 10]); // above high
+        c.io(WM, &[], &noop, &mut None).write(&[7; 10]); // above high
         assert!(!read(&mut c, &mut buf));
 
         c.sock.room = 4; // 6 left: still above low
@@ -578,15 +601,15 @@ mod tests {
         c.set_ready(Readiness::WRITABLE);
         assert!(c.flush(WM));
         assert!(read(&mut c, &mut buf)); // the edge-triggered trap: only WRITABLE was reported
-        assert_eq!(c.io(WM, &[], &noop).read_buf(), b"firstsecon");
+        assert_eq!(c.io(WM, &[], &noop, &mut None).read_buf(), b"firstsecon");
     }
 
     #[test]
     fn shutdown_sends_queued_output_then_waits_for_the_peer() {
         let mut c = conn([Ok(b"ignored"), Ok(b"")], 0);
         let mut buf = [0; 16];
-        c.io(WM, &[], &noop).write(b"bye");
-        c.io(WM, &[], &noop).shutdown();
+        c.io(WM, &[], &noop, &mut None).write(b"bye");
+        c.io(WM, &[], &noop, &mut None).shutdown();
         assert!(!read(&mut c, &mut buf)); // the handler sees no more input
         assert!(!c.discard(&mut buf)); // output first
         assert_eq!(c.sock.finished, 0);
@@ -598,7 +621,7 @@ mod tests {
 
         assert!(c.discard(&mut buf)); // "ignored" is thrown away
         assert!(c.is_lingering() && !c.is_finished());
-        assert!(c.io(WM, &[], &noop).read_buf().is_empty());
+        assert!(c.io(WM, &[], &noop, &mut None).read_buf().is_empty());
         c.set_hung_up();
         assert!(!c.discard(&mut buf)); // the peer is done
         assert!(c.is_finished() && !c.is_lingering());
@@ -609,7 +632,7 @@ mod tests {
     fn shutdown_after_the_peer_is_done_finishes_at_once() {
         let mut c = conn([Ok(b"")], 0);
         assert!(read(&mut c, &mut [0; 16]));
-        c.io(WM, &[], &noop).shutdown();
+        c.io(WM, &[], &noop, &mut None).shutdown();
         assert!(c.is_finished());
         assert!(!c.discard(&mut [0; 16]));
         assert_eq!(c.sock.finished, 0); // closing the socket says the same
@@ -619,7 +642,7 @@ mod tests {
     fn shutdown_on_a_dead_socket_does_not_linger() {
         let mut c = conn([], 0);
         c.sock.finish_fails = true;
-        c.io(WM, &[], &noop).shutdown();
+        c.io(WM, &[], &noop, &mut None).shutdown();
         assert!(!c.discard(&mut [0; 16]));
         assert!(c.is_finished());
     }
@@ -627,17 +650,17 @@ mod tests {
     #[test]
     fn stop_drops_queued_output_and_ignores_later_writes() {
         let mut c = conn([], 0);
-        c.io(WM, &[], &noop).write(b"lost");
-        c.io(WM, &[], &noop).stop();
+        c.io(WM, &[], &noop, &mut None).write(b"lost");
+        c.io(WM, &[], &noop, &mut None).stop();
         assert!(c.is_finished());
         assert!(
-            !c.io(WM, &[], &noop)
+            !c.io(WM, &[], &noop, &mut None)
                 .readiness()
                 .contains(Readiness::WRITABLE)
         ); // nor asks for more
         c.sock.room = 100;
         c.set_ready(Readiness::WRITABLE);
-        c.io(WM, &[], &noop).write(b"late");
+        c.io(WM, &[], &noop, &mut None).write(b"late");
         assert!(!c.wants_write());
         assert!(c.sock.wire.is_empty());
     }
@@ -646,7 +669,7 @@ mod tests {
     fn interrupted_write_is_retried() {
         let mut c = conn([], 100);
         c.sock.write_error = Some(ErrorKind::Interrupted);
-        c.io(WM, &[], &noop).write(b"hello");
+        c.io(WM, &[], &noop, &mut None).write(b"hello");
         assert_eq!(c.sock.wire, b"hello");
     }
 
@@ -658,11 +681,11 @@ mod tests {
 
         let mut c = conn([], 100);
         c.sock.write_error = Some(ErrorKind::BrokenPipe);
-        c.io(WM, &[], &noop).write(b"x");
+        c.io(WM, &[], &noop, &mut None).write(b"x");
         assert!(c.is_finished());
 
         let mut c = conn([], 0);
-        c.io(WM, &[], &noop).write(b"queued");
+        c.io(WM, &[], &noop, &mut None).write(b"queued");
         c.sock.write_error = Some(ErrorKind::BrokenPipe);
         c.set_ready(Readiness::WRITABLE);
         assert!(!c.flush(WM));
@@ -674,7 +697,8 @@ mod tests {
         let mut c = conn([], 2);
         assert_eq!(c.restarted_timeout(), None);
         let second = Duration::from_secs(1);
-        let mut io = c.io(WM, &[], &noop);
+        let mut next = None;
+        let mut io = c.io(WM, &[], &noop, &mut next);
         io.set_timeout(second);
         io.write(b"hello");
         drop(io);

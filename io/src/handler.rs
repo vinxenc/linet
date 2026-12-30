@@ -5,10 +5,12 @@ use crate::IoContext;
 /// The backend calls these methods and lends the connection's I/O for the duration of the
 /// call. It lives here, not in `http`, so a backend can call a handler without depending
 /// on any crate above it. The slab entry holds a `Box<dyn ConnectionHandler>`: switching
-/// protocol on a live connection means swapping that box.
+/// protocol on a live connection means swapping that box ([`IoContext::upgrade`]).
 pub trait ConnectionHandler {
-    /// The connection was accepted. Called once, first; `read_buf` is still empty. The place
-    /// to limit how long the client may stay silent, since `on_data` may never be called.
+    /// The connection was accepted, or another handler has passed it on. Called once, first. In
+    /// the second case `read_buf` may have bytes already: `on_data` is called for them after
+    /// this. The place to limit how long the client may stay silent, since `on_data` may never be
+    /// called.
     fn on_open(&mut self, _io: &mut dyn IoContext) {}
 
     /// New bytes are in `read_buf`, or the peer finished sending (`READ_CLOSED`, possibly
@@ -35,10 +37,12 @@ pub trait ConnectionHandler {
     /// most once, after `on_data` for bytes that were already here. More may be on the way: after
     /// `shutdown` nobody reads them, and the client has to send them again elsewhere. Calls for
     /// this connection go on as before, but not for long: what is still open after a while is cut
-    /// off, and so is a connection whose handler ignores this.
+    /// off, and so is a connection whose handler ignores this. A handler that takes over a
+    /// connection later is told too.
     fn on_drain(&mut self, _io: &mut dyn IoContext) {}
 
     /// The connection is gone, whichever side closed it. Called exactly once, last;
-    /// there is no I/O left to do. Skipped only if the whole event loop is dropped.
+    /// there is no I/O left to do. Skipped only if the whole event loop is dropped, or if the
+    /// handler has passed the connection on: then it is just dropped.
     fn on_close(&mut self) {}
 }

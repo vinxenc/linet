@@ -1,0 +1,21 @@
+[package]
+name = "feed-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+default-run = "feed-api"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+linet-http = { path = "../../http" }
+linet-io = { path = "../../io" }
+linet-rt-tokio = { path = "../../rt-tokio" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["macros", "rt", "time"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }

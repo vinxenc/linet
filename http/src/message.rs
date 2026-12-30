@@ -1,9 +1,12 @@
 use std::borrow::Cow;
 use std::range::Range;
 
-use linet_core::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, DATE, TRANSFER_ENCODING};
+use linet_core::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, DATE, TRANSFER_ENCODING, UPGRADE,
+};
 use linet_core::{HeaderName, HeaderValue, StatusCode};
 use linet_h1::Head;
+use linet_io::ConnectionHandler;
 
 use crate::{Body, BodyStream, BodyWriter, HttpError};
 
@@ -129,6 +132,21 @@ impl Request {
         named.map(|(_, value)| &self.head[*value])
     }
 
+    /// True if the client offers to go on with `protocol` on this connection, e.g. `websocket`:
+    /// only then may the answer be [`Response::upgrade`]. Never with HTTP/1.0, where a proxy may
+    /// have passed the offer on without understanding it.
+    pub fn wants_upgrade(&self, protocol: &str) -> bool {
+        let lists = |name, item: &str| {
+            let mut items = self.header_all(name).flat_map(|value| value.split(','));
+            // Not `trim`: that also takes other spaces than HTTP allows.
+            items.any(|i| i.trim_matches([' ', '\t']).eq_ignore_ascii_case(item))
+        };
+        // The version is right behind the target.
+        !self.head[self.target.end..].starts_with(b" HTTP/1.0")
+            && lists("connection", "upgrade")
+            && lists("upgrade", protocol)
+    }
+
     /// Empty if the request has none.
     pub fn body(&self) -> &[u8] {
         &self.body
@@ -138,7 +156,8 @@ impl Request {
 /// An answer. `Date`, `Connection` and the header about the length of the body are added when it is
 /// sent. Start from [`text`](Self::text) or [`stream`](Self::stream) and change what is different.
 pub struct Response {
-    /// The body is left out for 204 and 304. 1xx is no answer and becomes 500.
+    /// The body is left out for 204 and 304. 1xx is no answer and becomes 500, except for the 101
+    /// of [`upgrade`](Self::upgrade).
     pub status: StatusCode,
     /// Sent unless a `Content-Type` is added with [`header`](Self::header).
     pub content_type: &'static str,
@@ -180,6 +199,27 @@ impl Response {
             content_type: "application/octet-stream",
             body: Body::Stream(BodyStream::new(write)),
             headers: Headers::default(),
+        }
+    }
+
+    /// Status 101: the connection goes on with `protocol`, and `handler` takes it over as soon as
+    /// this is sent. It gets what the client has sent after the request, and the timeouts of
+    /// [`Config`](crate::Config) do not count for it.
+    ///
+    /// Only if [`Request::wants_upgrade`] is true for the same `protocol`: else the client takes
+    /// what `handler` sends for something else. Add what the protocol needs, such as
+    /// `Sec-WebSocket-Accept`, with [`header`](Self::header). Another status than 101 becomes 500.
+    ///
+    /// # Panics
+    /// If `protocol` cannot be the value of a header.
+    pub fn upgrade(protocol: &str, handler: Box<dyn ConnectionHandler>) -> Self {
+        let mut headers = Headers::default();
+        headers.add(UPGRADE.as_str(), protocol);
+        Self {
+            status: StatusCode::SWITCHING_PROTOCOLS,
+            content_type: "",
+            body: Body::Upgrade(handler),
+            headers,
         }
     }
 
@@ -327,6 +367,34 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(request.query(name).as_deref(), value, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn wants_upgrade() {
+        for (version, headers, expected) in [
+            ("1.1", "Connection: Upgrade\r\nUpgrade: WebSocket", true),
+            (
+                "1.1",
+                "Connection: keep-alive, upgrade\r\nUpgrade: h2c\r\nUpgrade: a,\t websocket",
+                true,
+            ),
+            ("1.0", "Connection: Upgrade\r\nUpgrade: websocket", false),
+            // A proxy that does not know the header would pass on just this one.
+            ("1.1", "Upgrade: websocket", false),
+            ("1.1", "Connection: Upgrade", false),
+            (
+                "1.1",
+                "Connection: Upgrade\r\nUpgrade: \u{a0}websocket",
+                false,
+            ),
+            ("1.1", "Connection: Upgrade\r\nUpgrade: websocket2", false),
+        ] {
+            let bytes = format!("GET / HTTP/{version}\r\nHost: a\r\n{headers}\r\n\r\n");
+            let mut room = [const { MaybeUninit::uninit() }; 8];
+            let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
+            let request = Request::new(&head, bytes.as_bytes(), b"");
+            assert_eq!(request.wants_upgrade("websocket"), expected, "{bytes}");
         }
     }
 

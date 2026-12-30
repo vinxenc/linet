@@ -1,8 +1,13 @@
 use std::any::Any;
 use std::future::ready;
+use std::mem;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, ready};
 
+use pin_project_lite::pin_project;
+
+use crate::message::Headers;
 use crate::{HttpError, Req, Res, Sent};
 
 pub(crate) type Answer = Pin<Box<dyn Future<Output = Result<Sent, HttpError>>>>;
@@ -88,10 +93,31 @@ where
     Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
 {
     let headers = res.headers.clone(); // no allocation if there are none
-    let result = step(res);
-    // ponytail: `Http1` puts this box into one of its own, so a request takes two
-    // allocations. It could take a boxed future as it is, if that ever matters.
-    Box::pin(async { result.await.into().map_err(|error| error.keep(headers)) })
+    let step = step(res);
+    Box::pin(Attempt { step, headers })
+}
+
+pin_project! {
+    /// The future of `attempt`. By hand, because an `async` block has room for `step` twice, and
+    /// copies the request one more time: a tenth of all instructions of a small request.
+    struct Attempt<Fut> {
+        #[pin]
+        step: Fut,
+        headers: Headers,
+    }
+}
+
+impl<Fut> Future for Attempt<Fut>
+where
+    Fut: Future<Output: Into<Result<Sent, HttpError>>>,
+{
+    type Output = Result<Sent, HttpError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context) -> Poll<Self::Output> {
+        let this = self.project();
+        let result = ready!(this.step.poll(context)).into();
+        Poll::Ready(result.map_err(|error| error.keep(mem::take(this.headers))))
+    }
 }
 
 /// Values that a middleware leaves for what comes after it, one of each type.
