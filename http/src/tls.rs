@@ -332,8 +332,11 @@ impl ConnectionHandler for TlsHandler {
     }
 
     fn on_wake(&mut self, io: &mut dyn IoContext) {
-        self.call(io, |inner, io| inner.on_wake(io)); // only the handler has a waker
-        self.pump(io);
+        // In the handshake it is from a handler that had the connection before this one.
+        if self.session.opened {
+            self.call(io, |inner, io| inner.on_wake(io));
+            self.pump(io);
+        }
     }
 
     fn on_timeout(&mut self, io: &mut dyn IoContext) {
@@ -835,6 +838,7 @@ mod tests {
         let mut pair = Pair::new();
         assert_eq!(pair.io.timeout, Some(HANDSHAKE_TIMEOUT));
         pair.server.on_writable(&mut pair.io);
+        pair.server.on_wake(&mut pair.io); // nor is this
         pair.server.on_timeout(&mut pair.io);
         assert!(pair.io.stopped);
         pair.assert_log(&[]);

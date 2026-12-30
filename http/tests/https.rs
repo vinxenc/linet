@@ -61,8 +61,10 @@ fn start() -> (SocketAddr, Arc<ClientConfig>) {
 
 fn connect(addr: SocketAddr, config: Arc<ClientConfig>) -> Client {
     let sock = TcpStream::connect(addr).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap(); // a stuck server fails the test instead of hanging it
+    // A stuck server fails the test instead of hanging it.
+    let limit = Some(Duration::from_secs(10));
+    sock.set_read_timeout(limit).unwrap();
+    sock.set_write_timeout(limit).unwrap();
     let conn = ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
     StreamOwned::new(conn, sock)
 }
