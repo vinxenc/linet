@@ -65,13 +65,23 @@ wait_healthy() {
     done
 }
 
+# cgroup ID: the directory of a container, which depends on the cgroup driver of Docker.
+cgroup() {
+    local dir
+    for dir in /cgroup/docker/"$1" /cgroup/system.slice/docker-"$1".scope; do
+        [ ! -r "$dir/cpu.stat" ] || { echo "$dir" && return; }
+    done
+    echo "no cgroup v2 of the container $1" >&2
+    return 1
+}
+
 # CPU time in µs of the server, Postgres and this container, the time in ns, and the memory of the server in bytes.
 cpu() {
-    local id
-    for id in "$SERVER_ID" "$PG_ID" "$(basename "$(</proc/self/cgroup)")"; do
-        awk '/^usage_usec/ { printf "%s ", $2 }' /cgroup/docker/"$id"/cpu.stat
+    local dir
+    for dir in "$server_cgroup" "$pg_cgroup" "/cgroup$(cut -d: -f3 /proc/self/cgroup)"; do
+        awk '/^usage_usec/ { printf "%s ", $2 }' "$dir/cpu.stat"
     done
-    echo "$(date +%s%N) $(awk '/^anon / { print $2 }' /cgroup/docker/"$SERVER_ID"/memory.stat)"
+    echo "$(date +%s%N) $(awk '/^anon / { print $2 }' "$server_cgroup/memory.stat")"
 }
 
 # line SERVER LOAD REQUESTS P50 P99 FAILED BEFORE AFTER: requests/s, µs of CPU per request of the server and of
@@ -113,6 +123,8 @@ scroll() {
 
 load() {
     local server=$1 requests p50 p99 failed before after load
+    server_cgroup=$(cgroup "$SERVER_ID")
+    pg_cgroup=$(cgroup "$PG_ID")
     wait_healthy "$server"
     ulimit -n 200000
     # As many requests as possible, for "posts" and "feed". 512 connections, because some servers collect queries for a few ms: with 64

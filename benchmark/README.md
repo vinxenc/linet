@@ -290,8 +290,8 @@ The machine and Docker are those of [helloworld](#helloworld); on battery.
 - **`GET /feed`:** most of the lead over the frameworks is the SQL, not the server. They send `LIMIT $1`, which
   Postgres plans again for each request; linet and the two by hand send `LIMIT 20`, as in the SPEC. `pgbench` alone
   gets 28 000 queries/s with `LIMIT 20` and 14 700 with `LIMIT $1`.
-- **p99:** with Postgres at its limit, linet has 44 ms for `GET /posts/:id`; c-epoll, also with Postgres near its limit, has 11. The time
-  is spent in Postgres, not in linet: see [below](#where-the-p99-comes-from). With the users the p99 varies too much between runs to
+- **p99:** with Postgres at its limit, linet has 44 ms for `GET /posts/:id`; c-epoll, also with Postgres near its limit, has 11. It
+  depends on how many connections share the CPUs of Postgres: see [below](#where-the-p99-comes-from). With the users the p99 varies too much between runs to
   rank the servers.
 
 linet with `LIMIT $1` too, to compare it with the frameworks (same day, 3 runs of linet alone; the unchanged linet, run again
@@ -360,7 +360,7 @@ by Postgres. Why its CPU time with the users is lower with the slower query is n
 
 ### Where the p99 comes from
 
-2026-12-30, with a copy of `examples/feed-api` that also measures the time of each query. `GET /posts/:id` with `wrk` as above, 2 CPUs for
+2026-12-30, with a copy of `examples/feed-api` that can choose the connection for a query in another way. `GET /posts/:id` with `wrk` as above, 2 CPUs for
 Postgres. "In turns" is how `db.rs` chooses the connection for a query; "least busy" is the one with the fewest queries on their way.
 One to five runs each, so read it as a rough picture:
 
@@ -373,9 +373,12 @@ One to five runs each, so read it as a rough picture:
 | 4, in turns | 6.7 – 7.2 / 12 – 14 | 0.9 / 2.6 |
 | 2, in turns | 7.0 – 7.2 / 9 – 13 | 0.9 / 1.7 |
 
-- In the slowest run the p99 of a request was 41.9 ms, and of its query alone 41.0. The event loop adds about 1 ms.
-- Each connection is a process of Postgres. If more of them have work than there are CPUs, the kernel lets them take turns of a few ms, and
-  all queries on a connection wait for its turn. With 1 CPU instead of 2 for Postgres, the p50 of "8, least busy" goes from 11 to 23 ms.
+- With only the number of connections changed, and the same requests/s, the p99 changes a lot. With 1 CPU for Postgres it is clearest:
+  28 700 requests/s with a p99 of 19 ms over 1 connection, 28 500 with 47 ms over 8 (1 run each).
+- That fits how Postgres works: each connection is a process. If more of them have work than there are CPUs, the kernel lets
+  them take turns, and all queries on a connection wait for its turn. The turns themselves were not measured.
+- How much of the time is spent in linet was not measured either. A timer around the query says little: it includes the time until
+  the event loop runs the handler again.
 - To choose the least busy connection is not better: it helps with 512 clients, but makes the p99 three times as long with 64, and
   twice as long with 32 connections. So `db.rs` stays as it is.
 - Fewer connections help only at the limit of Postgres. With 20 000 users, who also write, the p99 was 3.7 ms with 8 connections, 4.6
