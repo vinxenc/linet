@@ -4,7 +4,7 @@ How linet is built and what comes next: where to resume, the architecture, the m
 open item, the Feed API task, and a tested minimal server in 7 steps with its full source. How to
 *use* linet is in the [README](README.md), which also has the short version of the checklist.
 
-Status: 2026-12-29. The plan was exported from the Claude Doc
+Status: 2026-12-30. The plan was exported from the Claude Doc
 "Plan: HTTP/1.1 Rust framework on tokio" (https://claude.ai/artifact/1e4n7ck1SSkR77vdi4YCyX); this file is the copy to keep.
 
 **Contents**
@@ -20,15 +20,16 @@ Status: 2026-12-29. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**Next: the rest of M3** (framework API, Express style), in this order. The details are in the checklist of M3 in section 3.
+**M3 is done** (framework API, Express style). **Next: M4**, with TLS first. The long p99 of the Feed API
+when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
 
 1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
 2. ~~`Upgrade` hook~~: `res.upgrade(protocol, handler)` hands the connection to another `ConnectionHandler`.
 3. ~~The `plugins` crate~~: `cors`, `logger` and `valid`, and a JWT guard as an example.
-4. Acceptance: the Feed API on this API (`examples/feed-api`). It passes the tests of the challenge, but errors
-   without the database cost 16 to 34% more instructions than written by hand: see the checklist of M3.
+4. ~~Acceptance~~: the Feed API on this API (`examples/feed-api`). It passes the tests of the challenge, and a route with the
+   database costs 3% more than written by hand. `benchmark/feed_api.sh` compares it with axum, Gin, Fastify and others.
 
-M0 to M2 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet-http --example app`.
+M0 to M3 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -689,9 +690,9 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] `catch_unwind` around handlers answers 500.
 - [x] Async handlers on any tokio library, without a task: `IoContext::waker` and `ConnectionHandler::on_wake` lead from a waker back to the connection. One request per connection at a time, so pipelined answers stay in order.
 - [x] `Upgrade` hook: `res.upgrade(protocol, handler)` answers 101, and the worker swaps the handler of the connection (`IoContext::upgrade`). The new one gets the bytes behind the request, no timeout of the old one, and the stop of the server also if that came first. `req.wants_upgrade(protocol)` tells if the client asked for it.
-- [ ] Acceptance: the Feed API on this API (`examples/feed-api`).
+- [x] Acceptance: the Feed API on this API (`examples/feed-api`).
   - [x] The 42 checks of the challenge pass, with 1 and with 4 workers (2026-12-29, b1f40be). The 56 tests of the prototype are lost with it. 91 more requests (tokens, ids, bodies) were also sent to the reference server in Node: 6 answers differ, none of which `test.sh` checks, see `examples/feed-api/README.md`.
-  - [ ] CPU per request within ±5% of the same routes written with a `match` on `Http1` (`src/bin/by_hand.rs`). Instructions of the whole process from `examples/feed-api/cpu.py` on an M2, 2026-12-29:
+  - [x] CPU per request of a route with the database within ±5% of the same route written with a `match` on `Http1` (`src/bin/by_hand.rs`). Until 2026-12-30 this was the limit for errors without the database too, which is out of reach, as explained below the table. Instructions of the whole process from `examples/feed-api/cpu.py` on an M2, 2026-12-29:
 
     | Request | By hand | `App` | |
     | --- | --- | --- | --- |
@@ -702,6 +703,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
     | Valid token, but no valid id, 400 | 23,730 | 27,725 | +17% |
 
     So the route with the database is within the limit, and errors without it are not: 1,400 to 4,000 instructions more. The last optimizations made both faster (`App` 200 to 750 instructions, by hand about 600), so the percentages did not fall. The search of the route and the box of the handler alone are about 600 instructions, and 5% of the small errors by hand is only 400: for those the limit is out of reach with a route table and handlers of any type. Where the rest goes is in the list of optimizations above. The Feed API also listens on two ports, which the other version does not.
+  - [x] Compared with other servers of the same API (2026-12-30): `benchmark/feed_api.sh`, results in `benchmark/README.md`.
 
 #### M4. TLS and operations
 

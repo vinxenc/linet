@@ -26,7 +26,7 @@ bash million-users-challenge/test/run.sh path/to/linet/examples/feed-api
 | `DATABASE_URL`, `JWT_SECRET` | – | Needed |
 | `HOST`, `PORT`, `EXTRA_PORT` | `127.0.0.1`, 3000, 3001 | |
 | `WORKERS` | One per CPU | |
-| `DB_POOL` | 32 | Connections of all workers together, rounded up to the same number for each |
+| `DB_POOL` | 32 | Connections of all workers together, rounded up to the same number for each. Many more than Postgres has CPUs make the p99 longer once it is at its limit, see [the benchmark](../../benchmark/README.md#where-the-p99-comes-from) |
 
 CI does not run them, because it has no Postgres. Last result: 42 of 42, with 1 and with 4 workers (2026-12-29,
 challenge b1f40be).
