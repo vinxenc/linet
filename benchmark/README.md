@@ -272,6 +272,8 @@ The machine and Docker are those of [helloworld](#helloworld); on battery.
 - With `wrk`, requests/s is the limit of a server only if its CPU is near 100%. If Postgres is near 200% instead, the
   server could do more. If neither is, something else holds the server back, probably waiting for its connections to
   Postgres: tokio-by-hand for `/posts/:id`, and axum. Then the number does not say how fast the server itself is.
+- "Failed requests" is a number of requests, from `mload`. "Failed runs" is the number of `wrk` runs with any error; their
+  requests/s would count the errors too, so only trust it if this is 0.
 - tokio-by-hand and c-epoll sleep up to 2 ms to collect queries. That costs latency and saves CPU time.
 - CPU time is of the whole container, from its cgroup, with the kernel. Memory is without the kernel and files, while
   the users are connected.
