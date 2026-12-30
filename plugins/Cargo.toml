@@ -10,7 +10,7 @@ workspace = true
 [dependencies]
 linet-http = { path = "../http" }
 # Why: docs/adr/0009-validator.md
-validator = { version = "0.21", features = ["derive"] }
+validator = "0.21"
 
 [[example]]
 name = "auth"
@@ -23,3 +23,4 @@ linet-rt-tokio = { path = "../rt-tokio" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.55", features = ["macros", "rt", "time"] }
+validator = { version = "0.21", features = ["derive"] }

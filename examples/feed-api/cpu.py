@@ -8,6 +8,7 @@ at a time on one connection, median of 3 runs. A run without requests is subtrac
 """
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -19,7 +20,10 @@ import statistics
 import subprocess
 import time
 
-TARGET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../target/release")
+TARGET = os.path.join(
+    os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../target"),
+    "release",
+)
 SECRET = "million-users-challenge"
 PORT = 3930
 PIPELINE = 16
@@ -42,23 +46,42 @@ def connect():
     raise SystemExit("the server does not start")
 
 
+def read(stream, size):
+    data = stream.read(size)
+    if len(data) < size:
+        raise SystemExit("the server closed the connection")
+    return data
+
+
+def read_answer(stream):
+    head = b""
+    while not head.endswith(b"\r\n\r\n"):
+        head += read(stream, 1)
+    return head + read(stream, int(re.search(rb"(?i)\r\ncontent-length: (\d+)", head)[1]))
+
+
 def instructions(binary, request, count):
     server = subprocess.Popen(
         ["/usr/bin/time", "-l", os.path.join(TARGET, binary)],
         env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,  # a group of its own, to end all of it
     )
-    with connect() as client:
-        time.sleep(0.4)  # for the connection to Postgres
-        client.sendall(request)
-        answer = client.recv(65536)
-        for _ in range(count // PIPELINE):
-            client.sendall(request * PIPELINE)
-            left = len(answer) * PIPELINE
-            while left:
-                left -= len(client.recv(left))
-        child = int(subprocess.check_output(["pgrep", "-P", str(server.pid)]))
-        os.kill(child, signal.SIGTERM)
-        errors = server.communicate()[1]
+    try:
+        with connect() as client, client.makefile("rb") as stream:
+            time.sleep(0.4)  # for the connection to Postgres
+            client.sendall(request)
+            answer = read_answer(stream)
+            for _ in range(count // PIPELINE):
+                client.sendall(request * PIPELINE)
+                read(stream, len(answer) * PIPELINE)  # all have the same length
+            child = int(subprocess.check_output(["pgrep", "-P", str(server.pid)]))
+            os.kill(child, signal.SIGTERM)
+            errors = server.communicate()[1]
+    finally:
+        if server.poll() is None:
+            with contextlib.suppress(PermissionError):  # macOS, if it has just ended by itself
+                os.killpg(server.pid, signal.SIGKILL)
+            server.wait()
     return int(re.search(r"(\d+)\s+instructions retired", errors)[1]), answer[9:12].decode()
 
 

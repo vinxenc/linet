@@ -59,7 +59,8 @@ impl Default for Cors {
 ///
 /// # Panics
 /// If a text cannot be the value of a header. Also for `credentials` with [`Origins::Any`]:
-/// browsers refuse that, and every site could act in the name of the user if they did not.
+/// browsers refuse that, and every site could act in the name of the user if they did not. And for
+/// `credentials` with a `*` in the other lists, which means nothing to browsers then.
 pub fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpError> {
     assert!(
         !(config.credentials && matches!(config.origins, Origins::Any)),
@@ -72,6 +73,11 @@ pub fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpEr
         Origins::Any => &[][..],
         Origins::List(origins) => origins,
     };
+    let any = |text: &String| text.split(',').any(|item| item.trim() == "*");
+    assert!(
+        !(config.credentials && texts.into_iter().any(any)),
+        "credentials need lists without `*`"
+    );
     for text in texts.into_iter().chain(origins) {
         check.header("X-Check", text);
     }
@@ -211,7 +217,11 @@ mod tests {
             expose: "A\r\nB: c".into(),
             ..Cors::default()
         };
-        for config in [any, line_break] {
+        let any_header = Cors {
+            headers: "Content-Type, *".into(),
+            ..list(true)
+        };
+        for config in [any, line_break, any_header] {
             assert!(std::panic::catch_unwind(|| drop(cors::<()>(config))).is_err());
         }
     }

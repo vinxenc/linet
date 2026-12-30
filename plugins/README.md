@@ -9,6 +9,8 @@ pays nothing for it.
 | `logger(\|entry\| ...)` | Method, path, status and time of each request |
 | `valid(value)` | Checks the rules of `#[derive(Validate)]` from [validator](https://docs.rs/validator): 400 if one is broken |
 
+For `#[derive(Validate)]`, add `validator = { version = "0.21", features = ["derive"] }` to your own dependencies.
+
 ```rust
 use linet_http::App;
 use linet_plugins::{Cors, Origins, cors, logger, valid};

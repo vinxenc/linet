@@ -95,6 +95,10 @@ fn app(state: State) -> App<State> {
             eprintln!("{error:?}");
             "internal error".to_owned()
         };
+        let res = match error.status() {
+            401 => res.header("WWW-Authenticate", "Bearer"), // HTTP wants it with every 401
+            _ => res,
+        };
         res.status(error.status()).json(&json!({ "error": text }))
     });
     app.post("/login", login);
@@ -120,8 +124,10 @@ async fn login(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
 /// Lets only requests with a valid token through.
 fn guard(req: &mut Req<State>, res: Res) -> Result<Flow, HttpError> {
     let header = req.header("authorization").unwrap_or_default();
-    let token = header.strip_prefix("Bearer ");
-    let token = token.ok_or(HttpError::new(401, "a token is needed"))?;
+    let token = match header.split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("Bearer") => token,
+        _ => return Err(HttpError::new(401, "a token is needed")),
+    };
     // The algorithm is ours, never the one that the token names.
     let claims = decode::<Claims>(token, &req.state().decoding, &Validation::default());
     // Not why: that only helps somebody who tries tokens.

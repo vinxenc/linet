@@ -478,6 +478,9 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
         if next.is_none() && mem::take(&mut slot.draining) && conn.is_open() {
             handler.on_drain(&mut conn.io(self.wm, &[], &waker, &mut next));
         }
+        if !conn.is_open() {
+            next = None; // the old handler ends the connection, so it also gets the timeout
+        }
         let mut timeout = conn.restarted_timeout();
         if next.is_none() && mem::take(&mut slot.overdue) && timeout.is_none() {
             handler.on_timeout(&mut conn.io(self.wm, &[], &waker, &mut next));
@@ -947,39 +950,63 @@ mod tests {
     }
 
     /// Passes the connection on, but also ends it, after far more output than a socket takes.
-    struct Undecided;
+    struct Undecided {
+        sets_timeout: bool,
+        timed_out: Rc<Cell<bool>>,
+    }
 
     impl ConnectionHandler for Undecided {
         fn on_data(&mut self, io: &mut dyn IoContext) {
-            io.set_timeout(LONG);
+            if self.sets_timeout {
+                io.set_timeout(LONG);
+            }
             io.write(&vec![0; 20_000_000]);
             io.upgrade(Box::new(Farewell));
             io.shutdown();
         }
 
-        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {
+            self.timed_out.set(true);
+        }
     }
 
     #[tokio::test] // the timer needs a runtime
     async fn a_connection_that_ends_keeps_its_timeout_and_is_not_passed_on() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.write_all(b"x").unwrap(); // and never reads
-        let new_handler = || Box::new(Undecided) as Box<dyn ConnectionHandler>;
-        let (mut worker, mut poll) =
-            Worker::new(listener, Watermarks::default(), new_handler).unwrap();
-        let mut events = Events::with_capacity(EVENTS_CAP);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            assert!(Instant::now() < deadline, "the byte did not arrive");
-            worker.turn(&mut poll, &mut events).unwrap();
-            // In the same turn: a client that never reads may cause no other.
-            if let Some((_, slot)) = worker.conns.iter_mut().next()
-                && !slot.conn.is_open()
-            {
-                assert!(slot.conn.wants_write());
-                assert!(matches!(slot.timer, Timer::On { .. }));
-                break;
+        for sets_timeout in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let timed_out = Rc::new(Cell::new(false));
+            let new_handler = || {
+                let timed_out = timed_out.clone();
+                Box::new(Undecided {
+                    sets_timeout,
+                    timed_out,
+                }) as Box<dyn ConnectionHandler>
+            };
+            let (mut worker, mut poll) =
+                Worker::new(listener, Watermarks::default(), new_handler).unwrap();
+            let mut events = Events::with_capacity(EVENTS_CAP);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut accepted = false;
+            loop {
+                assert!(Instant::now() < deadline, "the byte did not arrive");
+                worker.turn(&mut poll, &mut events).unwrap();
+                let Some((_, slot)) = worker.conns.iter_mut().next() else {
+                    continue;
+                };
+                if !accepted {
+                    accepted = true;
+                    slot.overdue = true; // the timeout is over just before the byte is read
+                    client.write_all(b"x").unwrap(); // and never reads
+                }
+                // In the same turn: a client that never reads may cause no other.
+                if !slot.conn.is_open() {
+                    assert!(slot.conn.wants_write());
+                    // It has a new timeout, or was told that the old one is over.
+                    assert_eq!(matches!(slot.timer, Timer::On { .. }), sets_timeout);
+                    assert_eq!(timed_out.get(), !sets_timeout);
+                    break;
+                }
             }
         }
     }

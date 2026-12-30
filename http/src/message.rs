@@ -138,7 +138,8 @@ impl Request {
     pub fn wants_upgrade(&self, protocol: &str) -> bool {
         let lists = |name, item: &str| {
             let mut items = self.header_all(name).flat_map(|value| value.split(','));
-            items.any(|i| i.trim().eq_ignore_ascii_case(item))
+            // Not `trim`: that also takes other spaces than HTTP allows.
+            items.any(|i| i.trim_matches([' ', '\t']).eq_ignore_ascii_case(item))
         };
         // The version is right behind the target.
         !self.head[self.target.end..].starts_with(b" HTTP/1.0")
@@ -375,13 +376,18 @@ mod tests {
             ("1.1", "Connection: Upgrade\r\nUpgrade: WebSocket", true),
             (
                 "1.1",
-                "Connection: keep-alive, upgrade\r\nUpgrade: h2c\r\nUpgrade: a, websocket",
+                "Connection: keep-alive, upgrade\r\nUpgrade: h2c\r\nUpgrade: a,\t websocket",
                 true,
             ),
             ("1.0", "Connection: Upgrade\r\nUpgrade: websocket", false),
             // A proxy that does not know the header would pass on just this one.
             ("1.1", "Upgrade: websocket", false),
             ("1.1", "Connection: Upgrade", false),
+            (
+                "1.1",
+                "Connection: Upgrade\r\nUpgrade: \u{a0}websocket",
+                false,
+            ),
             ("1.1", "Connection: Upgrade\r\nUpgrade: websocket2", false),
         ] {
             let bytes = format!("GET / HTTP/{version}\r\nHost: a\r\n{headers}\r\n\r\n");
