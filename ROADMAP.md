@@ -20,8 +20,8 @@ Status: 2026-12-30. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**M3 is done** (framework API, Express style). **Next:** the p99 of the Feed API when Postgres is at its limit (44 ms, against 11 ms for the
-best server of the challenge, see `benchmark/README.md`), then M4.
+**M3 is done** (framework API, Express style). **Next: M4**, with TLS first. The long p99 of the Feed API
+when Postgres is at its limit comes from Postgres, not from linet: see `benchmark/README.md`.
 
 1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
 2. ~~`Upgrade` hook~~: `res.upgrade(protocol, handler)` hands the connection to another `ConnectionHandler`.

@@ -3,7 +3,7 @@ FROM golang:1.27-trixie AS go
 FROM node:22-trixie-slim AS node
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS dotnet
 
-FROM rust:slim
+FROM rust:slim-trixie
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl g++ gcc git jq libicu76 make openssl \
         postgresql-client wrk \

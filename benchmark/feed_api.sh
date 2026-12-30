@@ -40,7 +40,7 @@ fetch() {
     git -C $C checkout -q $CHALLENGE
     (cd $C/bench/mload && go build -o /build/mload .)
     mkdir -p /build/linet
-    cd /src && cp -r Cargo.toml Cargo.lock core examples http io plugins proto rt-tokio /build/linet/
+    cd /src && cp -R Cargo.toml Cargo.lock core examples http io plugins proto rt-tokio /build/linet/
 }
 
 # The servers in Rust with the same compiler and flags: those of the challenge (`target-cpu=native`).
@@ -90,6 +90,7 @@ scroll() {
     # Users that scroll the feed, half as long idle as in mload by default. One round takes 10 s on average, as
     # the ramp, so the load is even. CPU time from second 15 to 30, memory at the
     # end of that, latency of the whole run.
+    rm -f /tmp/mload.json
     while read -r out; do
         [[ $out == t=* ]] || continue
         ticks=$((ticks + 1))
@@ -101,6 +102,11 @@ scroll() {
         [ $ticks != 6 ] || after=$(cpu)
     done < <(/build/mload -target 127.0.0.1 -ports 3000,3001 -users "$users" -ramp 10s -hold 21s \
         -think-scale 0.5 -tokens $C/seed/tokens.json -out /tmp/mload.json)
+    # It writes the file at the end.
+    if [ ! -s /tmp/mload.json ] || ((ticks < 6)); then
+        echo "$server: mload failed with $users users" >&2
+        exit 1
+    fi
     line "$server" "$users" $requests "$(jq '.p50_ms * 1000' /tmp/mload.json)" "$(jq '.p99_ms * 1000' /tmp/mload.json)" \
         "$(jq .fails /tmp/mload.json)" "$before" "$after"
 }
@@ -112,7 +118,10 @@ load() {
     # As many requests as possible, for "posts" and "feed". 512 connections, because some servers collect queries for a few ms: with 64
     # they wait most of the time.
     for load in $LOADS; do
-        [[ $load == [pf]* ]] || { scroll "$server" "$load" && continue; }
+        if [[ $load != [pf]* ]]; then
+            scroll "$server" "$load"
+            continue
+        fi
         local wrk=(wrk -t1 -c512 --latency http://127.0.0.1:3000/feed)
         [ $load = feed ] || wrk=(wrk -t1 -c512 --latency -s /src/benchmark/feed-api/posts.lua http://127.0.0.1:3000)
         "${wrk[@]}" -d2s >/dev/null
@@ -167,7 +176,11 @@ for server in "${SERVERS[@]}"; do
     run_in $IMAGE $script build_one "$server" >"$results/build-$server" 2>&1 &
     pids+=($!)
 done
-until docker exec $PG pg_isready -q -h 127.0.0.1; do sleep 0.5; done
+deadline=$((SECONDS + 30))
+until docker exec $PG pg_isready -q -h 127.0.0.1; do
+    ((SECONDS < deadline)) || { docker logs $PG >&2 && exit 1; }
+    sleep 0.5
+done
 run_in --network container:$PG -e PGHOST=127.0.0.1 -e PGUSER=postgres -e PGPASSWORD=feed \
     $IMAGE bash $C/seed/make-seed.sh >&2
 for i in "${!pids[@]}"; do
@@ -201,6 +214,9 @@ for ((run = 0; run < RUNS; run++)); do
 done
 
 for load in $LOADS; do
+    # mload counts requests; of wrk only a run with an error is counted.
+    failed="Failed runs"
+    [[ $load == [pf]* ]] || failed="Failed requests"
     echo
     case $load in
     posts) echo "#### \`GET /posts/:id\`, as many as possible (wrk: 512 connections)" ;;
@@ -208,7 +224,7 @@ for load in $LOADS; do
     *) echo "#### $load users who scroll the feed" ;;
     esac
     echo
-    echo "| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Memory, with the connections of the users | Failed |"
+    echo "| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Memory, with the connections of the users | $failed |"
     echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     for server in "${SERVERS[@]}"; do
         column() { awk -v s="$server" -v l=$load -v c="$1" '$1 == s && $2 == l { print $c }' "$results/all" | sort -n; }

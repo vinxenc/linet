@@ -288,8 +288,9 @@ The machine and Docker are those of [helloworld](#helloworld); on battery.
 - **`GET /feed`:** most of the lead over the frameworks is the SQL, not the server. They send `LIMIT $1`, which
   Postgres plans again for each request; linet and the two by hand send `LIMIT 20`, as in the SPEC. `pgbench` alone
   gets 28 000 queries/s with `LIMIT 20` and 14 700 with `LIMIT $1`.
-- **p99:** with Postgres at its limit, linet has 44 ms for `GET /posts/:id` with a p50 of 6; c-epoll, also with Postgres near
-  its limit, has 11 and 6. The cause is not known. With the users the p99 varies too much between runs to rank the servers.
+- **p99:** with Postgres at its limit, linet has 44 ms for `GET /posts/:id`; c-epoll, also with Postgres near its limit, has 11. The time
+  is spent in Postgres, not in linet: see [below](#where-the-p99-comes-from). With the users the p99 varies too much between runs to
+  rank the servers.
 
 linet with `LIMIT $1` too, to compare it with the frameworks (same day, 3 runs of linet alone; the unchanged linet, run again
 after that, was within 4% of the tables):
@@ -309,7 +310,7 @@ by Postgres. Why its CPU time with the users is lower with the slower query is n
 
 #### 10000 users who scroll the feed
 
-| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Failed |
+| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Failed requests |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | linet | 2114 | 94.7 µs | 91.4 – 98.2 | 300 µs | 0.74 / 5.28 | 20% | 63% | 14% | 0 |
 | axum | 2115 | 121.3 µs | 119.6 – 122.4 | 319 µs | 0.81 / 3.88 | 26% | 68% | 10% | 0 |
@@ -321,7 +322,7 @@ by Postgres. Why its CPU time with the users is lower with the slower query is n
 
 #### `GET /posts/:id`, as many as possible (wrk: 512 connections)
 
-| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Failed |
+| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | linet | 70393 | 9.4 µs | 9.4 – 9.7 | 28 µs | 5.72 / 43.59 | 67% | 199% | 32% | 0 |
 | axum | 37629 | 22.9 µs | 22.4 – 22.9 | 45 µs | 13.40 / 18.57 | 85% | 171% | 24% | 0 |
@@ -333,7 +334,7 @@ by Postgres. Why its CPU time with the users is lower with the slower query is n
 
 #### `GET /feed`, as many as possible (wrk: 512 connections)
 
-| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Failed |
+| Server | Requests/s | Server CPU per request | min – max | Postgres CPU per request | p50 / p99 ms | Server CPU | Postgres CPU (of 200%) | Load CPU | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | linet | 34052 | 22.9 µs | 22.6 – 23.1 | 58 µs | 14.70 / 41.64 | 78% | 199% | 23% | 0 |
 | axum | 11524 | 50.2 µs | 49.9 – 50.6 | 159 µs | 43.76 / 55.30 | 58% | 183% | 10% | 0 |
@@ -354,3 +355,26 @@ by Postgres. Why its CPU time with the users is lower with the slower query is n
 | gin | 129.6 µs | 72.8 µs | 31% | 385 MiB | 761 MiB |
 | fastify | 182.4 µs | 99.6 µs | 42% | 99 MiB | 203 MiB |
 | aspnet | 253.5 µs | 100.1 µs | 42% | 147 MiB | 273 MiB |
+
+### Where the p99 comes from
+
+2026-12-30, with a copy of `examples/feed-api` that also measures the time of each query. `GET /posts/:id` with `wrk` as above, 2 CPUs for
+Postgres. "In turns" is how `db.rs` chooses the connection for a query; "least busy" is the one with the fewest queries on their way.
+One to five runs each, so read it as a rough picture:
+
+| Connections to Postgres | p50 / p99 ms, 512 clients | 64 clients |
+| --- | --- | --- |
+| 8, in turns | 5.9 – 7.4 / 16 – 42 | 0.9 / 3.1 |
+| 8, least busy | 10.8 / 13 – 14 | 0.3 / 9.3 |
+| 32, in turns | 7.0 / 24 – 25 | |
+| 32, least busy | 8.8 / 48 | |
+| 4, in turns | 6.7 – 7.2 / 12 – 14 | 0.9 / 2.6 |
+| 2, in turns | 7.0 – 7.2 / 9 – 13 | 0.9 / 1.7 |
+
+- In the slowest run the p99 of a request was 41.9 ms, and of its query alone 41.0. The event loop adds about 1 ms.
+- Each connection is a process of Postgres. If more of them have work than there are CPUs, the kernel lets them take turns of a few ms, and
+  all queries on a connection wait for its turn. With 1 CPU instead of 2 for Postgres, the p50 of "8, least busy" goes from 11 to 23 ms.
+- To choose the least busy connection is not better: it helps with 512 clients, but makes the p99 three times as long with 64, and
+  twice as long with 32 connections. So `db.rs` stays as it is.
+- Fewer connections help only at the limit of Postgres. With 20 000 users, who also write, the p99 was 3.7 ms with 8 connections, 4.6
+  with 4 and 6.3 with 2 (1 run each).
