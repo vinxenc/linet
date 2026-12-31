@@ -17,7 +17,8 @@ build() {
     cargo build --release --manifest-path /work/Cargo.toml -p linet-http --features tls --example https >&2
     cp /build/target/release/examples/https /build/target/release/linet-tls
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve \
-        -nodes -days 30 -subj /CN=localhost -keyout /build/key.pem -out /build/cert.pem
+        -nodes -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+        -addext basicConstraints=critical,CA:FALSE -keyout /build/key.pem -out /build/cert.pem
     cd /work/uws
     gcc -O3 -flto -DLIBUS_NO_SSL -I/uws/uSockets/src -c /uws/uSockets/src/*.c \
         /uws/uSockets/src/eventing/*.c /uws/uSockets/src/crypto/*.c
@@ -30,13 +31,16 @@ build() {
     echo "- uWebSockets $(git -C /uws describe --tags)"
 }
 
+# port NAME
+port() { if [ "$1" = linet-tls ]; then echo 8443; else echo 8080; fi; }
+
 # url NAME
-url() { if [ "$1" = linet-tls ]; then echo https://127.0.0.1:8443/; else echo http://127.0.0.1:8080/; fi; }
+url() { local s=; [ "$1" != linet-tls ] || s=s; echo "http$s://127.0.0.1:$(port "$1")/"; }
 
 # wait_ready NAME: in a client container, where process 1 is the server, until it listens.
 wait_ready() {
     local deadline=$((SECONDS + 10)) port
-    port=$(url "$1") port=${port##*:} port=${port%/}
+    port=$(port "$1")
     until (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
         if [ ! -d /proc/1 ] || ((SECONDS >= deadline)); then
             echo "$1 does not listen on port $port" >&2
@@ -63,7 +67,7 @@ print_versions() {
 }
 
 # start_server NAME CPUS GIB: on the first CPUs, without swap. Only linet reads IDLE_TIMEOUT;
-# the others have theirs in the source.
+# the others have theirs in the source, and linet-tls the default of 75 s.
 start_server() {
     local args=()
     [ "$1" != linet-tls ] || args=(/build/cert.pem /build/key.pem)

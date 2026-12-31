@@ -15,6 +15,9 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ntex = { version = "4", features = ["tokio"] }
+# For idle_client.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+socket2 = "0.6"
 tokio = { version = "1", features = ["net", "rt"] }
 
 [profile.release]

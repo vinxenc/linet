@@ -2,13 +2,49 @@
 //! goal is reached, then waits for a line on stdin. At the end it uses every connection again,
 //! to prove that the server kept them all.
 //!
-//! Usage: idle_client GOAL..., each higher than the one before
+//! Usage: idle_client PORT CERT GOAL..., each goal higher than the one before. CERT is the
+//! certificate (PEM) to trust for HTTPS, or empty for HTTP.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::Duration;
 
-fn request(sock: &mut TcpStream) -> io::Result<()> {
+use rustls::client::Resumption;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use socket2::{Domain, Socket, Type};
+
+trait Conn: Read + Write {}
+impl<T: Read + Write> Conn for T {}
+
+fn tls_config(cert: &str) -> io::Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    let cert = CertificateDer::from_pem_file(cert).map_err(io::Error::other)?;
+    roots.add(cert).map_err(io::Error::other)?;
+    let mut config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // Every connection is one of a new client, with a full handshake.
+    config.resumption = Resumption::disabled();
+    Ok(config.into())
+}
+
+/// The `n`th connection. Each 20000 have an address of their own: Linux needs milliseconds to find
+/// a free port once half of those of an address are taken.
+fn connect(port: u16, n: usize) -> io::Result<TcpStream> {
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    let from = SocketAddr::from(([127, 0, 0, 1 + (n / 20_000) as u8], 0));
+    sock.bind(&from.into())?;
+    sock.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into())?;
+    Ok(sock.into())
+}
+
+fn request(sock: &mut dyn Conn) -> io::Result<()> {
     sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
     let mut answer = Vec::new();
     while !answer.ends_with(b"Hello, World!") {
@@ -23,7 +59,13 @@ fn request(sock: &mut TcpStream) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let goals = std::env::args().skip(1).map(|goal| goal.parse());
+    let mut args = std::env::args().skip(1);
+    let (Some(port), Some(cert)) = (args.next(), args.next()) else {
+        return Err(io::Error::other("usage: idle_client PORT CERT GOAL..."));
+    };
+    let port: u16 = port.parse().map_err(io::Error::other)?;
+    let tls = (!cert.is_empty()).then(|| tls_config(&cert)).transpose()?;
+    let goals = args.map(|goal| goal.parse());
     let goals: Vec<usize> = goals.collect::<Result<_, _>>().map_err(io::Error::other)?;
     // Connections are never closed, so a lower goal would be reported with too many open.
     if !goals.is_sorted_by(|a, b| a < b) {
@@ -31,19 +73,27 @@ fn main() -> io::Result<()> {
             "each goal must be higher than the one before",
         ));
     }
-    let mut conns = Vec::new();
+    let mut conns: Vec<Box<dyn Conn>> = Vec::new();
     for goal in goals {
         while conns.len() < goal {
-            let mut sock = TcpStream::connect("127.0.0.1:8080")?;
+            let sock = connect(port, conns.len())?;
             sock.set_read_timeout(Some(Duration::from_secs(10)))?;
-            request(&mut sock)?;
+            let mut sock: Box<dyn Conn> = match &tls {
+                None => Box::new(sock),
+                Some(config) => {
+                    let name = ServerName::try_from("localhost").expect("a valid name");
+                    let conn = ClientConnection::new(config.clone(), name);
+                    Box::new(StreamOwned::new(conn.map_err(io::Error::other)?, sock))
+                }
+            };
+            request(&mut *sock)?;
             conns.push(sock);
         }
         println!("{goal}");
         io::stdin().read_line(&mut String::new())?;
     }
     for sock in &mut conns {
-        request(sock)?;
+        request(&mut **sock)?;
     }
     println!("all alive");
     Ok(())

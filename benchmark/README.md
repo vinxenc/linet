@@ -6,7 +6,7 @@ machine, the versions, and the CPU and memory limits of the server.
 | Benchmark | What it measures | Script |
 | --- | --- | --- |
 | [helloworld](#helloworld) | HTTP/1.1 overhead only: no routing, body or database. Also [with TLS](#with-and-without-tls) | `helloworld.sh` |
-| [idle-connections](#idle-connections) | Memory per silent keep-alive connection | `idle_connections.sh` |
+| [idle-connections](#idle-connections) | Memory per silent keep-alive connection, also [with TLS](#idle-connections-with-and-without-tls) | `idle_connections.sh` |
 | [feed-api](#feed-api) | A small API with routes, JSON, JWT and Postgres | `feed_api.sh` |
 
 ## helloworld
@@ -283,6 +283,37 @@ and before linet had timeouts, which add to it.
 | actix | 11297 B | 11297 – 11426 |
 | ntex | 13081 B | 13075 – 13498 |
 | uws | 255 B | 255 – 255 |
+
+### Idle connections with and without TLS
+
+```sh
+SERVERS="linet linet-tls" benchmark/idle_connections.sh
+```
+
+Results of 2026-12-31. A connection with TLS needs 3.9 KB, 3.7 KB more than one without. What takes them is
+not measured. Without TLS it is 207 B now, not 135 B as on 2026-12-24: since then linet got bodies, timeouts and
+async handlers.
+
+- linet b0cb4a1, with the client of the next commit
+- Linux 7.3.7-orbstack aarch64, rustc 1.100.1 (20ddd0171 2026-11-25), rustls 0.23.49, aws-lc-rs 1.20.0
+- Docker host: 4 CPUs, 8034 MiB in total
+- TLS 1.3, a full handshake for every connection
+- Median of 3 runs. The client then used one address for all connections, and Linux needed 2 ms for each
+  after about 32000. It uses several now; one run with that gave the same numbers in a fraction of the time.
+
+#### 1 CPU, 2 GiB RAM, 10000 idle connections, TLS
+
+| Server | Server memory per connection | min – max |
+| --- | --- | --- |
+| linet | 208 B | 208 – 208 |
+| linet-tls | 3929 B | 3929 – 3930 |
+
+#### 1 CPU, 2 GiB RAM, 50000 idle connections, TLS
+
+| Server | Server memory per connection | min – max |
+| --- | --- | --- |
+| linet | 207 B | 207 – 208 |
+| linet-tls | 3919 B | 3919 – 3920 |
 
 ## feed-api
 

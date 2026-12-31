@@ -4,6 +4,7 @@
 # Prints Markdown; the results belong in benchmark/README.md. Needs Docker.
 #
 #   benchmark/idle_connections.sh
+#   SERVERS="linet linet-tls" benchmark/idle_connections.sh
 #
 # The server runs in a container limited to 1 CPU and 2 GiB, the client in a second one that
 # shares its network. At the end every connection is used again, to prove that it was kept.
@@ -15,11 +16,12 @@ RUNS=${RUNS:-3} GOALS=${GOALS:-10000 50000} GIB=${GIB:-2}
 # In the client container, where process 1 is the server. Prints one line per goal:
 # server, connections, bytes of server memory (RSS) per connection.
 measure() {
-    local server=$1 rss rss0 goal
+    local server=$1 cert= rss rss0 goal
+    [ "$server" != linet-tls ] || cert=/build/cert.pem
     wait_ready "$server"
     # Not a coproc: the bash of macOS, which reads this file too, does not know it.
     mkfifo /tmp/to /tmp/from
-    /build/target/release/idle_client 1 $GOALS </tmp/to >/tmp/from &
+    /build/target/release/idle_client "$(port "$server")" "$cert" 1 $GOALS </tmp/to >/tmp/from &
     exec 5>/tmp/to 4</tmp/from
     for goal in 1 $GOALS; do
         read -r reached <&4

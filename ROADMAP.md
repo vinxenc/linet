@@ -21,8 +21,8 @@ Status: 2026-12-31. The plan was exported from the Claude Doc
 ## 1. Where to resume
 
 **M3 is done** (framework API, Express style). **M4 has begun**: HTTPS works with one certificate and session
-tickets (`linet_http::Tls`). TLS costs 17 to 29% of the requests per second. **Next:** the memory per idle
-connection with TLS (`idle_client` cannot speak it yet). The long p99 of the Feed API when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
+tickets (`linet_http::Tls`). TLS costs 17 to 29% of the requests per second, and
+3.7 KB per idle connection. **Next:** hooks for metrics and tracing, and the worker count and backlog as settings. The long p99 of the Feed API when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
 
 1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
 2. ~~`Upgrade` hook~~: `res.upgrade(protocol, handler)` hands the connection to another `ConnectionHandler`.
@@ -711,8 +711,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
   - [x] HTTPS with one certificate, the unbuffered API, ALPN `http/1.1`: `Tls`, behind the feature `tls`.
   - [x] Session tickets.
   - [ ] Several certificates (SNI), once an application needs them. Until then: `Tls::new` with a `cert_resolver`.
-  - [x] Benchmark: requests per second compared with no TLS, results in `benchmark/README.md`.
-  - [ ] Benchmark: memory per idle connection, compared with no TLS.
+  - [x] Benchmark: requests per second, and memory per idle connection, compared with no TLS. Results in `benchmark/README.md`.
   - [ ] ALPN `h2`, once there is HTTP/2: `Tls` then has to choose between two handlers after the handshake.
 - [ ] Hooks for metrics and tracing; configuration for worker count, backlog, limits and timeouts.
 - [ ] Documentation and examples (hello world, JSON, upload, calling a database with sqlx).
