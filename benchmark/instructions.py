@@ -64,7 +64,10 @@ def first_answer(client, request):
     client.sendall(request)
     answer = b""
     while True:
-        answer += client.recv(65536)
+        data = client.recv(65536)
+        if not data:
+            raise SystemExit("the server closed the connection")
+        answer += data
         head, end, body = answer.partition(b"\r\n\r\n")
         length = re.search(rb"(?i)\r\ncontent-length: (\d+)", head)
         if end and (len(body) >= int(length[1]) if length else body.endswith(b"0\r\n\r\n")):
@@ -102,12 +105,19 @@ def instructions(binary, request, together, new, count):
     return int(re.search(RESULT, errors)[1])
 
 
+def positive(text):
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("servers", nargs="+")
     args.add_argument("--only", help="loads that start with this path")
-    args.add_argument("--runs", type=int, default=3 if MAC else 1)
-    args.add_argument("--count", type=int, default=16_000 if MAC else 1_600)
+    args.add_argument("--runs", type=positive, default=3 if MAC else 1)
+    args.add_argument("--count", type=positive, default=16_000 if MAC else 1_600)
     args = args.parse_args()
     print("| Load |" + "".join(f" {server} |" for server in args.servers))
     print("| --- |" + " --- |" * len(args.servers))
@@ -115,6 +125,7 @@ def main():
         if args.only and name.split()[0] != args.only:
             continue
         count = args.count // 8 if new else args.count
+        count = max(1, count // together) * together  # only whole batches are sent
         results = {server: [] for server in args.servers}
         for _ in range(args.runs):
             for server, values in results.items():  # in turns, so that a drift hits all

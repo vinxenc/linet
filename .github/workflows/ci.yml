@@ -148,6 +148,7 @@ jobs:
 
       - name: Compare with the base
         run: |
+          set -o pipefail # else `tee` hides a failure
           servers=()
           for dir in base/benchmark benchmark; do
             # The base may be older than this benchmark.

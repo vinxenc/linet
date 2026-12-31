@@ -477,9 +477,15 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                     Current::Running(running) => {
                         self.shared.slot.set(Some(running.future));
                         let mut after = running.after;
-                        if let Some(upload) = running.upload {
-                            // Else the rest of the body would be taken for the next request.
-                            after.keep_alive &= matches!(upload.body.end(), Some(End::Complete));
+                        if let Some(upload) = running.upload
+                            && !matches!(upload.body.end(), Some(End::Complete))
+                        {
+                            // Else the rest of the body would be taken for the next request, or go
+                            // to the handler of an upgrade.
+                            after.keep_alive = false;
+                            let is_upgrade = |r: &mut Response| matches!(r.body, Body::Upgrade(_));
+                            let refused = done.take_if(is_upgrade);
+                            caught(|| drop(refused));
                         }
                         self.finish(done, after, io, &date, out)
                     }
@@ -547,26 +553,26 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 http10: head.http10,
                 keep_alive: head.keep_alive(),
             };
+            let mut request = Request::new(&head, head_bytes, &[]);
+            // Also if all of the body is here: the handler must not notice how the bytes arrive.
+            let is_upload = !matches!(body, Rest::Length(0))
+                && self.shared.is_upload.as_ref().is_some_and(|f| f(&request));
             // The usual case: all of the body is here, or there is none.
-            if let Rest::Length(length) = body
+            if !is_upload
+                && let Rest::Length(length) = body
                 && length <= max_body
                 && let Some(body) = rest.get(..length)
             {
                 pos += length;
-                let mut request = Request::new(&head, head_bytes, body);
-                // Else `Request::body` would work or not, depending on how the bytes arrive.
-                if length > 0 && self.shared.is_upload.as_ref().is_some_and(|f| f(&request)) {
-                    request.arriving = Some(Arriving::complete(mem::take(&mut request.body)));
-                }
+                request.body = body.to_vec();
                 if let Some(stop) = self.start(request, after, io, &date, out) {
                     return (pos, stop);
                 }
                 continue;
             }
-            let mut request = Request::new(&head, head_bytes, &[]);
             // If a part of the body is here, the client did not wait.
             let expects_continue = rest.is_empty() && head.expects_continue();
-            if self.shared.is_upload.as_ref().is_some_and(|f| f(&request)) {
+            if is_upload {
                 let arriving = Arriving::default();
                 let upload = Box::new(Upload {
                     body: arriving.clone(),
@@ -2560,5 +2566,60 @@ mod tests {
         assert_eq!(io.wakes.0.swap(0, Ordering::Relaxed), 1);
         handler.on_wake(&mut io);
         assert_eq!(io.output, CONTINUE);
+    }
+
+    #[test]
+    fn an_upload_that_comes_with_its_head_is_read_in_parts_too() {
+        let http = Http1::with_uploads(
+            Config::default(),
+            |_| true,
+            async |mut req: Request| {
+                let mut parts = Vec::new();
+                while let Ok(Some(part)) = req.read_body().await {
+                    parts.push(part.len());
+                }
+                Response::text(format!("{parts:?}"))
+            },
+        );
+        let body = "x".repeat(3 * LIMIT);
+        let length = body.len();
+        let request =
+            format!("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n{body}");
+        let (output, closed) = serve_with(http.handler(), [request.as_bytes()]);
+        assert!(output.ends_with(&format!("{:?}", [LIMIT; 3])), "{output}");
+        assert!(!closed);
+    }
+
+    #[test]
+    fn an_upload_cannot_upgrade_before_its_end() {
+        let http = Http1::with_uploads(
+            Config::default(),
+            |_| true,
+            async |mut req: Request| {
+                if req.target() == "/read" {
+                    while let Ok(Some(_)) = req.read_body().await {}
+                }
+                Response::upgrade("echo", echo_target())
+            },
+        );
+        for (target, body, status) in [("/read", "abcdef", 101), ("/", "abc", 500)] {
+            let (mut handler, mut io) = (http.handler(), fake_io(usize::MAX));
+            io.input = UPLOAD.replace("/a", target).into_bytes();
+            handler.on_data(&mut io);
+            if !io.closing && io.next.is_none() {
+                io.input.extend_from_slice(body.as_bytes());
+                handler.on_data(&mut io);
+            }
+            let output = String::from_utf8(io.output).unwrap();
+            assert!(
+                output.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{output}"
+            );
+            // Else the rest of the body would go to the new handler.
+            assert_eq!(
+                (io.next.is_some(), io.closing),
+                (status == 101, status != 101)
+            );
+        }
     }
 }

@@ -608,6 +608,7 @@ struct Refusal(&'static [u8]);
 
 impl ConnectionHandler for Refusal {
     fn on_open(&mut self, io: &mut dyn IoContext) {
+        io.set_timeout(LINGER); // for a client that does not even read this
         io.write(self.0);
         io.shutdown();
     }
@@ -1802,6 +1803,41 @@ mod tests {
         tokio::select! {
             result = server => panic!("server ended: {result:?}"),
             out = timeout(Duration::from_secs(10), clients) => out.expect("client is stuck"),
+        }
+    }
+
+    /// Refuses everyone with an answer that no socket takes at once, and counts who is gone.
+    struct Wordy(Rc<Cell<usize>>);
+
+    impl AcceptPolicy for Wordy {
+        fn on_accept(&mut self, _peer: SocketAddr, _stats: &WorkerStats) -> Admit {
+            static ANSWER: [u8; 32 << 20] = [0; 32 << 20];
+            Admit::Respond(&ANSWER)
+        }
+
+        fn on_close(&mut self, _stats: &WorkerStats) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_client_that_does_not_read_is_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (gone, echo) = (Rc::new(Cell::new(0)), Echo::default());
+        let new_handler = || Box::new(echo.clone()) as Box<dyn ConnectionHandler>;
+        let policy = Wordy(gone.clone());
+        let wm = Watermarks::default();
+        let server = serve_with(listener, wm, policy, new_handler, pending(), LINGER);
+        let client = async {
+            let _silent = Client::connect(addr).await.unwrap();
+            while gone.get() == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(LINGER * 8, client) => out.expect("still open"),
         }
     }
 }

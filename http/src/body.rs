@@ -144,14 +144,6 @@ pub(crate) enum End {
 }
 
 impl Arriving {
-    /// One that is here already.
-    pub(crate) fn complete(bytes: Vec<u8>) -> Self {
-        let body = ArrivingBody::default();
-        body.bytes.replace(bytes);
-        body.end.set(Some(End::Complete));
-        Self(Rc::new(body))
-    }
-
     /// The next bytes, `None` after the last ones.
     pub(crate) async fn read(&self) -> Result<Option<Vec<u8>>, HttpError> {
         poll_fn(|context| {

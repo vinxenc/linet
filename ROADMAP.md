@@ -58,7 +58,7 @@ M0 to M4 are done, except for the open items in their checklists. Try it: `cargo
   - 100 is sent when the handler asks for the body, not before. An answer before the end of the body closes the connection.
   - A client that stops sending is an error of `read_body` (408 or 400), so that the handler can clean up. If the connection is gone, the handler is dropped as always.
   - `body_timeout` is for each part. A limit for the whole body is up to the handler, as in `examples/upload.rs`: else a client that sends a byte now and then stays forever.
-- [x] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs): `benchmark/instructions.py`, results in `benchmark/README.md`. A CI job compares each pull request with its base (added 2026-12-31, first run pending).
+- [x] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs): `benchmark/instructions.py`, results in `benchmark/README.md`. A CI job compares each pull request with its base.
 
 **Optimizations to consider** (review of 2026-12-28; microbenchmarks on an Apple M2 without sockets, where one request takes about 170 ns). None is worth its code yet: measure with a real load first.
 
@@ -587,7 +587,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
 - [x] Add the route table to the `http` crate.
 - [ ] Add the `framework` crate, once there are feature flags to choose from: `App` is in `http` (other crates wait for their milestone).
-- [ ] CI on macOS, and Miri for `proto/h1` and `core`: the jobs are there (2026-12-31), the first run is pending. Both pass by hand.
+- [x] CI on macOS, and Miri for `proto/h1` and `core` (2026-12-31).
 - [ ] CI on Windows, once the event loop has a fallback for it.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
@@ -730,7 +730,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 
 - [ ] Nightly fuzzing in CI: `.github/workflows/fuzz.yml` (added 2026-12-31, first run pending) has an hour per target, and each night goes on with the corpus of the last one. 24 hours at a time need a machine of our own: GitHub stops a job after 6.
 - [x] Complete smuggling test suite: see "Correctness and security" below.
-- [ ] Sanitizer runs over the `unsafe` code: AddressSanitizer is a CI step (added 2026-12-31, first run pending), and passes by hand.
+- [x] Sanitizer runs over the `unsafe` code: AddressSanitizer is a CI step (2026-12-31).
 - [ ] Load test with 1M idle connections; a 24-hour soak with stable RSS and no leaks.
 - [ ] Release 0.1 (tokio backend only).
 
@@ -771,7 +771,7 @@ A milestone is done only when every item below passes on every backend that exis
 - [ ] Same machine and same sysctl (`somaxconn`, `tcp_rmem`/`tcp_wmem`, `ulimit -n`) for every run.
 - [ ] Fixed comparison set: hyper, actix, ntex (`tokio` and `neon-uring`), uWS C++.
 - [x] Results are stored in the repo (`benchmark/README.md`), with the date, versions and limits.
-- [ ] Instruction count per request with callgrind on DB-free routes in CI (`benchmark/instructions.py`); the reliable regression signal on shared machines. The job is there (2026-12-31), the first run is pending. The result is shown for each pull request, but does not fail one.
+- [x] Instruction count per request with callgrind on DB-free routes in CI (`benchmark/instructions.py`); the reliable regression signal on shared machines. The result is shown for each pull request, but does not fail one.
 - [ ] Time-based comparisons: median of at least 5 runs with rotated order, on dedicated hardware with Postgres on its own machine.
 
 #### Backend matrix

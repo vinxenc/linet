@@ -7,7 +7,7 @@
 //! ```
 
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, io, thread};
 
@@ -16,6 +16,7 @@ use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 const MAX_FILE: u64 = 10 * 1024 * 1024 * 1024;
@@ -35,11 +36,11 @@ fn path(req: &Req<PathBuf>) -> Result<PathBuf, HttpError> {
 
 /// Deletes the file, unless it is complete. Also if the client is gone: then the handler is dropped
 /// where it waits.
-struct Incomplete<'a>(Option<&'a Path>);
+struct Incomplete(Option<PathBuf>);
 
-impl Drop for Incomplete<'_> {
+impl Drop for Incomplete {
     fn drop(&mut self) {
-        if let Some(path) = self.0 {
+        if let Some(path) = &self.0 {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -47,12 +48,17 @@ impl Drop for Incomplete<'_> {
 
 async fn upload(mut req: Req<PathBuf>, res: Res) -> Result<Sent, HttpError> {
     let path = path(&req)?;
-    // Not `create`: nobody can replace the file of another one.
-    let mut file = File::create_new(&path).await.map_err(|e| match e.kind() {
+    // Both in one step: the client may leave while this waits for the disk.
+    let create = move || {
+        // Not `create`: nobody can replace the file of another one.
+        let file = std::fs::File::create_new(&path)?;
+        io::Result::Ok((File::from_std(file), Incomplete(Some(path))))
+    };
+    let created = spawn_blocking(create).await?;
+    let (mut file, mut incomplete) = created.map_err(|e| match e.kind() {
         ErrorKind::AlreadyExists => HttpError::new(409, "there is a file with this name"),
         _ => e.into(),
     })?;
-    let mut incomplete = Incomplete(Some(&path));
     let write = async {
         let mut size = 0;
         while let Some(part) = req.read_body().await? {
@@ -62,6 +68,7 @@ async fn upload(mut req: Req<PathBuf>, res: Res) -> Result<Sent, HttpError> {
             }
             file.write_all(&part).await?; // meanwhile, the client waits
         }
+        file.flush().await?; // `sync_all` does not report a failed write
         file.sync_all().await?;
         Ok(size)
     };
