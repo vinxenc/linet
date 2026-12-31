@@ -20,9 +20,9 @@ Status: 2026-12-31. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**M3 is done** (framework API, Express style). **M4 has begun**: HTTPS works with one certificate and session
-tickets (`linet_http::Tls`). TLS costs 17 to 29% of the requests per second, and
-3.7 KB per idle connection. **Next:** hooks for metrics and tracing, and the worker count and backlog as settings. The long p99 of the Feed API when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
+**M3 is done** (framework API, Express style), **and so is M4**, except for what waits for a need (several certificates) or
+for HTTP/2 (ALPN `h2`): HTTPS, hooks for metrics and connection limits, and examples. TLS costs 17 to 29% of the
+requests per second, and 3.7 KB per idle connection. **Next:** M5, hardening. The long p99 of the Feed API when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
 
 1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
 2. ~~`Upgrade` hook~~: `res.upgrade(protocol, handler)` hands the connection to another `ConnectionHandler`.
@@ -30,7 +30,7 @@ tickets (`linet_http::Tls`). TLS costs 17 to 29% of the requests per second, and
 4. ~~Acceptance~~: the Feed API on this API (`examples/feed-api`). It passes the tests of the challenge, and a route with the
    database costs 3% more than written by hand. `benchmark/feed_api.sh` compares it with axum, Gin, Fastify and others.
 
-M0 to M3 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet-http --example app`.
+M0 to M4 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet-http --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -40,8 +40,9 @@ M0 to M3 are done, except for the open items in their checklists. Try it: `cargo
 - [x] Keep-alive timeout, header read timeout from the first byte, and body read timeout from the end of the head (slowloris).
 - [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
 - [x] Graceful shutdown: `serve_until` stops accepting, drains with a deadline and closes idle connections. The application says when, e.g. on SIGTERM as in `examples/app.rs`.
-- [ ] `AcceptPolicy` hook, `WorkerStats`, handler poll hook — each measured to cost nothing when unused.
-- [ ] Check the Feed API prototype's `drive` for the edge-triggered trap of step 3 (read paused at `WRITE_HIGH`, then fully flushed).
+- [x] `AcceptPolicy` hook and `WorkerStats` (`serve_with`, 2026-12-31). Unused, they cost nothing: `hello` has 56,325 instructions per request before and 56,218 after, and 130,423 and 130,208 per new connection (`benchmark/instructions.py` on an M2, median of 5, ± 150).
+- [x] ~~A hook around each poll of a handler~~: not in the core. A middleware can already time each poll of what comes after it (`slow_polls` in `plugins`), and who does not add it pays nothing. It does not see the body of a stream.
+- [x] The edge-triggered trap of step 3 (read paused at `WRITE_HIGH`, then fully flushed): `Conn` remembers that the socket is readable, and `drive` flushes before it reads. Test: `backpressure_pauses_reading_and_resumes_without_a_new_read_event`.
 
 **Toward the framework**
 
@@ -51,14 +52,19 @@ M0 to M3 are done, except for the open items in their checklists. Try it: `cargo
 - [x] `App`, `Req` and `Res` in `linet-http`, not in a crate of their own. `App::into_handler` gives `Http1` its function.
 - [x] Middleware, with an inline fast path (`app.use_sync`): no async mutex / spawn / yield in the API layer.
 - [x] Later core mechanisms Express will need: streaming response bodies (`res.stream`), configurable body limit and header count (`Config`).
-- [ ] Request bodies that are read while they arrive: now one is collected in memory, up to `Config::max_body`.
-- [ ] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs).
+- [x] Request bodies that are read while they arrive (2026-12-31): `app.on_upload(method, path, handler)` and `req.read_body()`; `Http1::with_uploads` without an `App`.
+  - The route decides, before the body is there. All others work as before, and take no more instructions than before: 5,464 → 5,458 for `/` with callgrind, and the rest of `benchmark/instructions.py` alike.
+  - At most 32 KiB of a body are in memory. Then the input stays with the backend, and the client has to wait.
+  - 100 is sent when the handler asks for the body, not before, and not if a part of the body is already there. An answer before the end of the body closes the connection.
+  - A client that stops sending is an error of `read_body` (408 or 400), so that the handler can clean up. If the connection is gone, the handler is dropped as always.
+  - `body_timeout` is for each part. A limit for the whole body is up to the handler, as in `examples/upload.rs`: else a client that sends a byte now and then stays forever.
+- [x] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs): `benchmark/instructions.py`, results in `benchmark/README.md`. A CI job compares each pull request with its base.
 
 **Optimizations to consider** (review of 2026-12-28; microbenchmarks on an Apple M2 without sockets, where one request takes about 170 ns). None is worth its code yet: measure with a real load first.
 
-- [ ] Benchmark a handler that waits. `hello` is done at the first poll, so nothing measures the path of `on_wake`. Do this before the next two.
-- [ ] One waker per connection instead of one per request that waits (`Http1::start`): saves up to 22 ns, but the connection has to keep it.
-- [ ] Keep the box of a handler that is still waiting (`Http1::resume`), instead of a new one after every poll. Not measured on its own.
+- [x] Benchmark a handler that waits: `/wait` in `benchmark/instructions.py` (2026-12-31). To wait once costs 826 instructions (5,464 → 6,290 with callgrind, without the kernel). The next two could save only a part of that.
+- [x] ~~One waker per connection instead of one per request that waits~~ (`Http1::start`): would save up to 22 ns, but it needs 16 bytes in the state of every connection (now 24), also of the idle ones, and little memory for those matters more here.
+- [x] Keep the box of a handler that is still waiting, instead of a new one after every poll (2026-12-31, with the uploads, which poll a handler many times). For one that waits once: 6,290 → 6,217 instructions.
 - [x] Move a timer only when it fires too early, not at every request (`Timer` in the worker): saved 94 ns without pipelining. The deadline fits into the entry of the timer, so a connection needs no more space.
 - [x] One box per request with an `App` instead of two, and none for a plain function (2026-12-29): the worker keeps the place of a future that is done for the next request (`Shared::slot` in `Http1`). About 200 instructions less for each small request, and about 600 for the Feed API by hand, probably because its futures are larger.
 - [x] The future around each handler by hand instead of an `async` block (`Attempt`, `docs/adr/0010-pin-project-lite.md`, 2026-12-29): the block copied the request twice. 312 instructions less, a tenth of a small request.
@@ -207,7 +213,7 @@ mio does very little, and on Linux each call maps to one syscall (read from mio 
 
 **Notes from reading the source**
 
-- Closing an fd removes it from epoll by itself (as long as it was never `dup`-ed), so our `deregister` before drop is an extra `epoll_ctl(DEL)` per closed connection. Candidate to remove, measured with `bench/instructions.sh`.
+- Closing an fd removes it from epoll by itself (as long as it was never `dup`-ed), so our `deregister` before drop is an extra `epoll_ctl(DEL)` per closed connection. Candidate to remove, measured with `benchmark/instructions.py`.
 - Switching `WRITABLE` costs one `epoll_ctl(MOD)` per change. Keeping `EPOLLOUT` registered all the time cost 5–12% in M0, so keep switching it.
 - The listen backlog is set by us through socket2 (4096), not by mio’s default.
 
@@ -222,7 +228,7 @@ The core provides mechanisms and hooks; every policy lives in plugins, middlewar
 - Correct HTTP/1.1 handling and the connection lifecycle.
 - Resource limits that protect the process itself: header size, body size, pipelined-input cap, write backpressure, file-descriptor exhaustion (EMFILE/ENFILE). The values are configurable; the limits cannot be switched off.
 - Failure containment: `catch_unwind` around every poll of a handler (answer 500); a handler timeout that drops the handler, so that there is no late response; a header and body read timeout (slowloris); graceful shutdown on SIGTERM.
-- Hooks for plugins: `AcceptPolicy`, `WorkerStats`, a hook around each handler poll, and the middleware chain.
+- Hooks for plugins: `AcceptPolicy`, `WorkerStats`, and the middleware chain.
 - The per-worker state factory, and documented semantics for cancellation (a timed-out handler future is dropped) and shutdown order (drain requests, then drop worker state).
 - Running on tokio: handlers can use any tokio library and `tokio::task::spawn_blocking` as is.
 
@@ -230,38 +236,39 @@ The core provides mechanisms and hooks; every policy lives in plugins, middlewar
 
 | Concern | Where it lives | What the core provides |
 | --- | --- | --- |
-| Connection limits, accept rate | `AcceptPolicy` plugin | The hook, listener pause and resume, `WorkerStats` |
+| Connection limits, accept rate | `AcceptLimits` in `plugins` | The hook, listener pause and resume, `WorkerStats` |
 | CORS, access log | The `plugins` crate | The middleware chain with its synchronous fast path |
 | Request rate limiting, gzip, auth | Middleware of the application, or later a plugin | The same |
-| Metrics, slow-handler warnings | Plugin | The poll hook, `WorkerStats` |
+| Metrics, slow-handler warnings | `logger` and `slow_polls` in `plugins`, `examples/metrics.rs` | The middleware chain, `WorkerStats` |
 | Database pools, pipelining, transactions, reconnect, ORM | Application or a database crate | The per-worker factory, cancellation and shutdown semantics |
 | Whether to move CPU-heavy work off the worker thread | Application | Nothing extra: `tokio::task::spawn_blocking` works directly |
 | Validation | Middleware (`express::validate*`) | Typed `Req` helpers |
 
-**Hook sketch**
+**The hook for connections** (in `io`, so that every backend can have it and plugins do not depend on one)
 
 ```rust
-/// A plugin decides; the core only carries out the decision.
 pub trait AcceptPolicy {
-    fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit;
-    fn on_close(&mut self, _stats: &WorkerStats) {}
+    fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit { Admit::Accept }
+    fn on_close(&mut self, stats: &WorkerStats) {}
 }
 
 pub enum Admit {
     Accept,
-    Close,                  // close at once
-    Respond(Response),      // e.g. 503, then close
-    Pause(Duration),        // stop polling the listener, resume later
+    Close,                  // at once
+    Respond(&'static [u8]), // e.g. a whole 503, then close. Bytes: a backend knows nothing of HTTP
+    Pause(Duration),        // accept this one, then nobody for this long
 }
 
-// Default: accept everything (compiles to an empty branch). Users compose plugins:
-server.accept_policy(MaxConnections::new(50_000).then(AcceptRate::per_sec(2_000)));
+serve_with(listener, wm, AcceptLimits::new(50_000, 2_000), || http.handler(), stop, grace).await
 ```
+
+`serve` and `serve_until` use `()`, which accepts everyone and compiles to nothing. An application that needs two policies
+calls one from the other, as `examples/metrics.rs` does.
 
 **Rules against over-engineering** (for contributors and AI agents)
 
 - Do not add a policy to the core because one benchmark or one application needs it. Write it as a plugin or middleware first.
-- A new core feature must be a mechanism that policies can build on, must cost nothing when unused (check with `bench/instructions.sh`), and must not pull a database, compression, metrics or validation crate into the core.
+- A new core feature must be a mechanism that policies can build on, must cost nothing when unused (check with `benchmark/instructions.py`), and must not pull a database, compression, metrics or validation crate into the core.
 - No new dependency in a core crate without a written reason in `docs/adr/`.
 - Do not wrap tokio APIs that already work (`spawn_blocking`, timers, channels).
 - Prefer a hook plus an example over a built-in feature with many options.
@@ -292,7 +299,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 │   ├── pubsub/           # <name>-pubsub: topics, per-worker registry, cross-worker fan-out [later]
 │   ├── grpc/             # <name>-grpc: gRPC over h2, prost codegen             [later]
 │   └── framework/        # <name>: re-exports, feature flags [later; App is in http]
-├── examples/             # hello, json, upload, sqlx; later ws-chat, sse-feed, grpc-greeter
+├── examples/             # hello, app, upload, notes (sqlx), metrics and more; later ws-chat, sse-feed, grpc-greeter
 ├── tests/                # integration tests, smuggling suite; later Autobahn, h2spec
 ├── fuzz/                 # cargo-fuzz targets, one set per protocol crate
 ├── benches/              # criterion micro-benchmarks (parser, serializer)
@@ -565,7 +572,7 @@ On a shared VM, small differences measured by time are noise; instruction counts
 - [ ] Find the \~300 extra instructions per request from the core split (`callgrind_annotate`).
 - [ ] A dedicated deserializer for `params_as` that reads the parameter spans directly, instead of building a form string.
 - [x] `Res` headers and streaming.
-- [ ] Decide the order of `json()` and auth against the Node reference.
+- [x] ~~Decide the order of `json()` and auth~~: there is no `json()` middleware any more. A handler calls `req.json()`, so auth as a middleware always comes first.
 
 ### Milestone checklist
 
@@ -580,16 +587,18 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
 - [x] Add the route table to the `http` crate.
 - [ ] Add the `framework` crate, once there are feature flags to choose from: `App` is in `http` (other crates wait for their milestone).
-- [ ] CI on macOS and Windows, and Miri for `proto/h1`.
+- [x] CI on macOS, and Miri for `proto/h1` and `core` (2026-12-31).
+- [ ] CI on Windows, once the event loop has a fallback for it.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
 - [x] Define the `ConnectionHandler` trait in `io` now, even with only h1 behind it, so later protocols plug in without reworking the connection loop.
 - [x] Workers: N threads, each with a tokio `current_thread` runtime + `LocalSet`, one SO\_REUSEPORT listener per worker. The first worker to fail ends `run`, which does not stop the others.
 - [x] Event loop (Linux): move the feed prototype’s `server.rs` into `rt-tokio`. The worker owns a mio `Poll`, client sockets are registered through mio’s `Registry` (always edge-triggered), and only the poll fd goes to tokio via `AsyncFd`. One task per worker drains events.
-- [ ] Event loop (macOS): the same code, mio uses kqueue; run the tests there in CI. Event loop (Windows): fallback of one task per connection, as in `m0.rs`.
+- [x] Event loop (macOS): the same code, mio uses kqueue. The tests pass there.
+- [ ] Event loop (Windows): fallback of one task per connection, as in `m0.rs`. Until then, linet needs Linux or macOS.
 - [x] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved. Also caps the reads per connection (`READS_CAP`), so one client that never pauses cannot hold the thread.
 - [x] Connection slab with generations (`GenSlab` + `Handle` in `core`).
 - [x] The epoll token carries key + generation to reject stale events.
-- [ ] Re-entrancy handled the ntex way: take state out of a `Cell` and put it back; nested operations go into a queue processed in `tick()`.
+- [x] ~~Re-entrancy handled the ntex way~~: not needed. A handler gets `&mut dyn IoContext` for one call, so it cannot call into the loop again. What it asks for (another handler, a wake) is kept, and done after the call or in the next turn.
 - [x] Reads: one shared read buffer per worker, drained until a short read or `WouldBlock` (edge-triggered; after a hang-up, until the end of stream). Only unparsed leftovers are copied into a small per-connection buffer.
 - [x] Writes: write directly; allocate a buffer only after `WouldBlock`. Register `EPOLLOUT` only while output is queued.
 - [x] Read-side backpressure: stop reading above 64 KiB of queued output, resume below 16 KiB (thresholds configurable).
@@ -675,7 +684,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
   - Backpressure: the body is not polled while output is queued, and `write` waits if 16 KiB are left from earlier calls. Cork: what is written between two waits is one chunk.
   - An error or a panic closes the connection without the last chunk. HTTP/1.0 has no chunks: there the body ends with the connection.
   - `handler_timeout` ends with the `Sent`. A stream that writes nothing for `idle_timeout` is cut off.
-  - [ ] A `Content-Length` for a stream of a known length, once files are served.
+  - [x] A `Content-Length` for a stream of a known length: `res.stream_sized(length, ...)`. What is too much is left out, and a wrong length closes the connection.
 - [x] Errors: handlers and middleware return `Sent` or `Result<Sent, HttpError>`. `?` makes a 500 of any error, `HttpError::new(status, source)` another status. `app.on_error(|error, res| ...)` makes the answer, which keeps the headers that middleware had set, except for `Content-Type`. It gets no `Req`, because the handler has used it up. Without it, a 4xx shows its text to the client, a 5xx goes to stderr.
 - [x] Middleware chain with ownership passing (`Next::run`) and the synchronous fast path; for every request (`use_`, `use_sync`), also without a route, and for the routes of a `Router` that are added after it. Unlike in Express, one of the app also runs for routes that were added before it.
 - [x] `plugins` crate (`linet-plugins`, folder `plugins/`): optional middleware, not part of `http`. One crate with a module for each, using only the public API of `http`, so an application that does not depend on it pays nothing.
@@ -713,12 +722,15 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
   - [ ] Several certificates (SNI), once an application needs them. Until then: `Tls::new` with a `cert_resolver`.
   - [x] Benchmark: requests per second, and memory per idle connection, compared with no TLS. Results in `benchmark/README.md`.
   - [ ] ALPN `h2`, once there is HTTP/2: `Tls` then has to choose between two handlers after the handshake.
-- [ ] Hooks for metrics and tracing; configuration for worker count, backlog, limits and timeouts.
-- [ ] Documentation and examples (hello world, JSON, upload, calling a database with sqlx).
+- [x] Hooks for metrics and tracing: `AcceptPolicy`, `WorkerStats`, `logger`, `slow_polls` and `examples/metrics.rs`. A span for each request is a middleware of three lines: see `plugins/README.md`.
+- [x] Configuration: `bind` takes the number of workers, `bind_with` also the backlog, and `Config` the limits and timeouts.
+- [x] Documentation and examples: `hello`, `upload` (files), `notes` (JSON and a database with sqlx), `metrics`, and the README.
 
 #### M5. Hardening and release 0.1
 
-- [ ] Nightly fuzzing in CI, 24 hours per run; complete smuggling test suite; sanitizer runs over the `unsafe` code.
+- [ ] Nightly fuzzing in CI: `.github/workflows/fuzz.yml` (added 2026-12-31, first run pending) has an hour per target, and each night goes on with the corpus of the last one. 24 hours at a time need a machine of our own: GitHub stops a job after 6.
+- [x] Complete smuggling test suite: see "Correctness and security" below.
+- [x] Sanitizer runs over the `unsafe` code: AddressSanitizer is a CI step (2026-12-31).
 - [ ] Load test with 1M idle connections; a 24-hour soak with stable RSS and no leaks.
 - [ ] Release 0.1 (tokio backend only).
 
@@ -748,18 +760,18 @@ A milestone is done only when every item below passes on every backend that exis
 
 - [x] The key invariant: split the same request at every byte position and feed it piece by piece; the result must match feeding it whole.
 - [x] ~~Differential tests against `httparse`~~: it is the parser now.
-- [ ] Fuzzing with `cargo-fuzz`: one target for the parser, one for the whole read → parse → respond loop.
-- [ ] Smuggling suite: conflicting CL/TE, folded headers, oversized chunk sizes, unusual whitespace.
-- [ ] Lifecycle tests: client disconnects mid-request, half-closed peer, handler panic, graceful shutdown with requests in flight.
+- [x] Fuzzing with `cargo-fuzz`: `h1_head` and `h1_chunked` for the parsers, `h1_connection` for the whole loop (read → parse → respond). The last one checks that the answers depend neither on how the bytes arrive nor on whether the handler waits; 165,000 inputs in 45 s on 2026-12-31 found nothing, and a proptest does the same in CI.
+- [x] Smuggling suite, as unit tests: conflicting CL/TE (`finds_the_body`), folded headers and unusual whitespace (`smuggling_tricks_are_refused`), oversized chunk sizes (`invalid_bodies`, `the_limit_counts_all_chunks`), and that the connection closes after it (`refused_requests_close_the_connection`).
+- [x] Lifecycle tests: client disconnects mid-request (`a_handler_is_dropped_with_its_connection`, `vanished_client_is_closed`), half-closed peer (`a_client_that_finished_sending_still_gets_the_answer`), handler panic (`a_panic_ends_only_its_own_connection`), graceful shutdown with requests in flight (`a_stopping_server_finishes_its_requests_and_closes_the_rest`).
 
 #### Performance
 
-- [ ] Throughput: `wrk` or `oha`, plaintext, with pipelining (16) and without; record p50 and p99 latency.
+- [x] Throughput: `wrk`, plaintext, with pipelining (16) and without; p50 and p99 latency without it (`benchmark/helloworld.sh`; `wrk` measures them wrongly with pipelining).
 - [ ] Memory: 100k and 1M idle keep-alive connections, RSS divided by connection count. Report kernel memory (socket buffers) separately from userland.
 - [ ] Same machine and same sysctl (`somaxconn`, `tcp_rmem`/`tcp_wmem`, `ulimit -n`) for every run.
 - [ ] Fixed comparison set: hyper, actix, ntex (`tokio` and `neon-uring`), uWS C++.
-- [ ] Store every run's results in the repo (`benchmark/README.md`) to track trends per commit.
-- [ ] Instruction count per request with callgrind on DB-free routes in CI (`bench/instructions.sh`); the reliable regression signal on shared machines.
+- [x] Results are stored in the repo (`benchmark/README.md`), with the date, versions and limits.
+- [x] Instruction count per request with callgrind on DB-free routes in CI (`benchmark/instructions.py`); the reliable regression signal on shared machines. The result is shown for each pull request, but does not fail one.
 - [ ] Time-based comparisons: median of at least 5 runs with rotated order, on dedicated hardware with Postgres on its own machine.
 
 #### Backend matrix

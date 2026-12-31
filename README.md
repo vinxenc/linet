@@ -51,6 +51,10 @@ graceful stop:
 cargo run --release -p linet-http --example app
 ```
 
+More of them: [`hello`](examples/hello.rs), [`upload`](examples/upload.rs) (files), [`notes`](examples/notes/src/main.rs) (JSON and
+a database with sqlx), [`https`](examples/https.rs), [`auth`](examples/auth.rs) (CORS, validation, JWT) and
+[`metrics`](examples/metrics.rs) (Prometheus, limits for connections).
+
 ## Routes
 
 `get`, `post`, `put`, `patch`, `delete`, `all`, and `on(method, path, handler)` for other methods.
@@ -122,10 +126,38 @@ fn routes(app: &mut App) {
 }
 ```
 
+### Large bodies
+
+A body is in memory before the handler starts, up to `max_body`. For a larger one, `on_upload` starts the handler
+with the head of the request, and it reads the body while that arrives:
+
+```rust
+use linet_http::{App, Config};
+
+let mut app = App::new();
+app.on_upload("PUT", "/files/:name", async |mut req, res| {
+    let mut size = 0;
+    while let Some(part) = req.read_body().await? {
+        size += part.len(); // or write it to a file: meanwhile, the client waits
+    }
+    Ok(res.status(201).send(format!("{size} bytes")))
+});
+let http = app.into_http1(Config::default()); // in place of `Http1::new(app.into_handler())`
+```
+
+- `max_body` does not count: limit the size in the handler. `body_timeout` is for each part, and there is no limit for
+  the whole body: put a `tokio::time::timeout` around the loop, as the example below does.
+- `req.body()`, `req.json()` and `req.form_as()` panic there if there is a body, also in middleware.
+- A client that sends `Expect: 100-continue`, as curl does for large files, is told to go on when the handler reads the
+  body. So a handler or a middleware that refuses the request saves both sides the transfer.
+- An answer before the end of the body closes the connection.
+
+[`examples/upload.rs`](examples/upload.rs) stores files this way.
+
 ## Answering
 
 `res.status(code)` and `res.header(name, value)` prepare the answer; `res.send(text)`,
-`res.json(&value)`, `res.stream(...)`, `res.end()` and [`res.upgrade(...)`](#another-protocol) send it. These use up `res` and return a `Sent`,
+`res.json(&value)`, `res.stream(...)`, `res.stream_sized(...)`, `res.end()` and [`res.upgrade(...)`](#another-protocol) send it. These use up `res` and return a `Sent`,
 which the handler must return: one that sends nothing, or twice, does not compile.
 
 - `send` is plain text, not HTML. For HTML, set the `Content-Type` with `header`.
@@ -163,6 +195,7 @@ fn routes(app: &mut App) {
 - `handler_timeout` does not count for the body. But the connection is closed if nothing is written
   for `idle_timeout` (75 s), so send something now and then, as for server-sent events.
 - Writes in a row go out together. For `HEAD`, 204 and 304 the body does not run.
+- If you know the length, `res.stream_sized(length, ...)` tells the client, e.g. for a file.
 
 ## Errors
 
@@ -252,7 +285,8 @@ fn routes(app: &mut App) {
 ### CORS, a log and validation
 
 [`linet-plugins`](plugins/README.md) is a crate of its own, for those who need it: `cors(..)`, `logger(..)`, and
-`valid(req.json()?)?` for the rules of `#[derive(Validate)]`. Its
+`valid(req.json()?)?` for the rules of `#[derive(Validate)]`, and what [Metrics and
+limits for connections](#metrics-and-limits-for-connections) needs. Its
 [`examples/auth.rs`](examples/auth.rs) also has a guard that checks a JWT.
 
 ## Another protocol
@@ -308,7 +342,7 @@ The timeouts of HTTP end there: set one with `io.set_timeout`, or a silent clien
 | `max_headers` | 32 | 431 |
 | `max_body` | 1 MiB | 413 |
 | `head_timeout` | 10 s | 408 |
-| `body_timeout` | 30 s | 408 |
+| `body_timeout` | 30 s | 408. For an [upload](#large-bodies), for each part |
 | `handler_timeout` | 60 s | 503, and the handler is dropped where it waits |
 | `idle_timeout` | 75 s | The connection is closed, also in the middle of a stream |
 
@@ -325,6 +359,48 @@ let http = Http1::with_config(config, App::new().into_handler());
 `serve_until` is `serve` with an end: it stops accepting, answers the requests that have begun, and
 returns after the last connection or a timeout. [`examples/app.rs`](examples/app.rs) calls it on
 SIGTERM and Ctrl-C.
+
+`bind` takes the number of workers, and `bind_with` also the backlog: how many clients the kernel keeps
+waiting for each worker (4096, unless the system allows less).
+
+## Metrics and limits for connections
+
+`serve_with` is `serve_until` with an `AcceptPolicy`. It decides about each new client of a worker, and gets the
+number of connections (`WorkerStats`) when one starts or ends:
+
+```rust
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use linet_io::{AcceptPolicy, Admit, WorkerStats};
+
+struct Policy {
+    blocked: HashSet<IpAddr>,
+}
+
+impl AcceptPolicy for Policy {
+    fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit {
+        if self.blocked.contains(&peer.ip()) {
+            return Admit::Close;
+        }
+        match stats.open {
+            0..10_000 => Admit::Accept,
+            // This one is accepted, and the next ones wait in the kernel.
+            _ => Admit::Pause(Duration::from_millis(100)),
+        }
+    }
+
+    fn on_close(&mut self, stats: &WorkerStats) {
+        println!("{} are left", stats.open);
+    }
+}
+```
+
+`linet-plugins` has a ready one, `AcceptLimits`, and two middlewares: `logger` gives you the status and the time of each
+request, and `slow_polls` tells which handlers hold up the event loop. [`examples/metrics.rs`](examples/metrics.rs)
+makes numbers for Prometheus of them. For spans of `tracing`, see the
+[README of the plugins](plugins/README.md#metrics-and-tracing).
 
 ## HTTPS
 
@@ -364,13 +440,14 @@ It speaks TLS 1.2 and 1.3, and clients resume their sessions with tickets. `Tls:
   - [x] Plugins in a crate of their own: CORS and logger
   - [x] Validation, and an example with JWT
   - [x] Acceptance: [the Feed API](examples/feed-api) on this API
-- [ ] **M4** TLS and operations
+- [x] **M4** TLS and operations
   - [x] HTTPS with one certificate, session tickets
   - [x] Benchmark with and without TLS
-  - [ ] Hooks for metrics and tracing
+  - [x] Hooks for metrics and tracing, limits for connections
+  - [x] Examples: files, a database with sqlx, metrics
 - [ ] **M5** Hardening and release 0.1
 - [ ] **M6** Optional io_uring backend on Linux
 - [ ] After 0.1: WebSocket, SSE, HTTP/2, gRPC
 
-M0 to M3 still have a few open items. They, the design and the reasons are in
+M0 to M4 still have a few open items. They, the design and the reasons are in
 [ROADMAP.md](ROADMAP.md).

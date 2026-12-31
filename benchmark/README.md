@@ -5,9 +5,29 @@ machine, the versions, and the CPU and memory limits of the server.
 
 | Benchmark | What it measures | Script |
 | --- | --- | --- |
+| [Instructions](#instructions-per-request) | Instructions per request, for each layer | `instructions.py` |
 | [helloworld](#helloworld) | HTTP/1.1 overhead only: no routing, body or database. Also [with TLS](#with-and-without-tls) | `helloworld.sh` |
 | [idle-connections](#idle-connections) | Memory per silent keep-alive connection, also [with TLS](#idle-connections-with-and-without-tls) | `idle_connections.sh` |
 | [feed-api](#feed-api) | A small API with routes, JSON, JWT and Postgres | `feed_api.sh` |
+
+## Instructions per request
+
+`benchmark/instructions.py` counts instructions instead of time, so it finds small changes also on a laptop or in CI. Each load
+is a layer: `/wait` has a handler that is woken once, `/param` a decoded parameter, `/json` a body that is parsed and sent back, and
+`/stream` a chunked body. The server is `src/bin/routes.rs` with one worker. 2026-12-31, arm64:
+
+| Load | Linux, callgrind: without the kernel | macOS on an M2: with the kernel |
+| --- | --- | --- |
+| `/` | 5,458 | 56,721 |
+| `/`, 16 at a time | 2,557 | 6,784 |
+| `/`, a new connection each | 10,867 | 129,269 |
+| `/wait` | 6,217 | 67,019 |
+| `/param` | 6,839 | 58,143 |
+| `/json` | 12,935 | 66,994 |
+| `/stream` | 7,134 | 59,448 |
+
+On macOS the runs differ by less than 0.5%. Most of the work without pipelining is in the kernel. Compare only numbers of the same
+system and compiler.
 
 ## helloworld
 

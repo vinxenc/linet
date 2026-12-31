@@ -16,7 +16,7 @@ use linet_h1::{
 };
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
-use crate::body::Parts;
+use crate::body::{Arriving, End, LIMIT, Parts};
 use crate::{Body, BodyStream, Request, Response};
 
 /// The highest `Config::max_headers`: room for this many is on the stack.
@@ -37,13 +37,15 @@ pub struct Config {
     pub max_head: usize,
     /// A request with more headers is refused with 431. At most 128.
     pub max_headers: usize,
-    /// A request with a longer body is refused with 413. Each connection can hold this much.
+    /// A request with a longer body is refused with 413. Each connection can hold this much. Not for
+    /// an [upload](crate::App::on_upload), which has at most 32 KiB in memory at a time.
     pub max_body: usize,
     /// For the rest of a request head, from its first byte; for a new connection, also for the
     /// first byte. Then the answer is 408.
     pub head_timeout: Duration,
     /// For the whole body, from the end of the head. Then the answer is 408. Must be enough for
-    /// `max_body` on the slowest connection that should work.
+    /// `max_body` on the slowest connection that should work. For an upload, for each part of it:
+    /// then the handler gets an error with the status 408.
     pub body_timeout: Duration,
     /// How long a connection stays open without a request, or while the client takes nothing
     /// of an answer, or a streamed body writes nothing. While output is queued, only this one
@@ -79,7 +81,8 @@ impl Default for Config {
 /// Create it on the worker's thread and call [`handler`](Self::handler) for each connection:
 /// they share the function that answers, the current date and an output buffer.
 ///
-/// `respond` is called once the whole body is there. `CONNECT` is refused with 501.
+/// `respond` is called once the whole body is there, except for
+/// [uploads](Self::with_uploads). `CONNECT` is refused with 501.
 ///
 /// Its future runs on the worker's thread, inside the event loop: it need not be `Send`, and
 /// while it does not wait, no other connection of the worker goes on. A connection has one at a
@@ -94,8 +97,12 @@ impl Default for Config {
 /// requests behind that one, or still on the way, are not answered.
 pub struct Http1<F, Fut>(Rc<Shared<F, Fut>>);
 
+type IsUpload = Box<dyn Fn(&Request) -> bool>;
+
 struct Shared<F, Fut> {
     respond: F,
+    /// Whether `respond` is called for a request before its body is there.
+    is_upload: Option<IsUpload>,
     config: Config,
     /// The second that `date` was formatted for, and the result.
     date: Cell<(u64, DateText)>,
@@ -121,10 +128,31 @@ where
     /// # Panics
     /// If `max_head` is 0, or it or `max_headers` is higher than it can be.
     pub fn with_config(config: Config, respond: F) -> Self {
+        Self::build(config, None, respond)
+    }
+
+    /// If `is_upload` is true for a request, `respond` is called as soon as its head is there, and reads
+    /// the body with [`Request::read_body`] while it arrives. An [`App`](crate::App) decides that by its
+    /// routes: see [`App::on_upload`](crate::App::on_upload), also for what is different then.
+    ///
+    /// `is_upload` is not called for a request without a body.
+    ///
+    /// # Panics
+    /// As for [`with_config`](Self::with_config).
+    pub fn with_uploads(
+        config: Config,
+        is_upload: impl Fn(&Request) -> bool + 'static,
+        respond: F,
+    ) -> Self {
+        Self::build(config, Some(Box::new(is_upload)), respond)
+    }
+
+    fn build(config: Config, is_upload: Option<IsUpload>, respond: F) -> Self {
         assert!((1..=MAX_INPUT).contains(&config.max_head), "max_head");
         assert!(config.max_headers <= MAX_HEADERS, "max_headers");
         Self(Rc::new(Shared {
             respond,
+            is_upload,
             config,
             date: Cell::new((u64::MAX, [0; 29])), // no second yet
             out: Cell::default(),
@@ -159,19 +187,28 @@ impl<F, Fut> Shared<F, Fut> {
         date
     }
 
-    /// Polls the future in `slot` once, and drops it if it is done. Gives the slot back if not.
-    fn poll(&self, mut slot: Slot<Fut>, waker: &Waker) -> Result<Fut::Output, Slot<Fut>>
+    /// Polls the future in `slot` once, and drops it if it is done. `None` if it waits, and
+    /// `Some(None)` if it panicked.
+    fn poll(&self, slot: &mut Slot<Fut>, waker: &Waker) -> Option<Option<Fut::Output>>
     where
         Fut: Future,
     {
-        let future = slot.as_mut().as_pin_mut().expect("the slot is in use");
-        match future.poll(&mut Context::from_waker(waker)) {
-            Poll::Ready(output) => {
+        let polled = caught(|| {
+            let future = slot.as_mut().as_pin_mut().expect("the slot is in use");
+            let polled = future.poll(&mut Context::from_waker(waker));
+            if polled.is_ready() {
                 slot.set(None);
-                self.slot.set(Some(slot));
-                Ok(output)
             }
-            Poll::Pending => Err(slot),
+            polled
+        });
+        match polled {
+            Some(Poll::Pending) => None,
+            Some(Poll::Ready(output)) => Some(Some(output)),
+            None => {
+                // On its own: a panic in here during another one would end the process.
+                caught(|| slot.set(None));
+                Some(None)
+            }
         }
     }
 }
@@ -201,18 +238,36 @@ enum Current<Fut> {
 /// A request whose handler waits for something.
 struct Running<Fut> {
     future: Slot<Fut>,
-    /// The one that `future` was polled with last.
     waker: Waker,
     after: After,
+    /// Boxed, because few requests have one.
+    upload: Option<Box<Upload>>,
+}
+
+/// The body of a request whose handler runs already.
+struct Upload {
+    body: Arriving,
+    rest: Rest,
+    /// The client waits for a 100 before it sends the body.
+    expects_continue: bool,
 }
 
 /// An answer whose head is sent, or at least queued.
 struct Streaming {
     body: Parts,
     waker: Waker,
-    /// Else the body ends with the connection.
-    chunked: bool,
+    delimiter: Delimiter,
     keep_alive: bool,
+}
+
+/// How the client finds the end of a streamed body.
+#[derive(Clone, Copy)]
+enum Delimiter {
+    Chunks,
+    /// It was told the length. This much is missing.
+    Length(u64),
+    /// By the end of the connection.
+    Close,
 }
 
 /// What a connection needs to go on: something from the client, or from the application.
@@ -224,6 +279,8 @@ enum Waiting {
     Head,
     /// The rest of a body.
     Body,
+    /// The next part of a body that the handler reads while it arrives.
+    Part,
     /// To take the output that is queued.
     Reader,
     /// The answer of the handler.
@@ -249,32 +306,82 @@ struct After {
     keep_alive: bool,
 }
 
-/// How to find the end of a partial body.
+/// How to find the end of a body that is not here yet.
 enum Rest {
     /// This many bytes are missing.
     Length(usize),
     Chunked(Chunked),
 }
 
-impl Partial {
-    /// Adds the start of `input` to the body. Returns how many bytes are done with, and
-    /// whether the body is complete.
-    fn fill(&mut self, input: &[u8], max_body: usize) -> Result<(usize, bool), StatusCode> {
-        match &mut self.rest {
-            Rest::Length(missing) => {
+impl Rest {
+    /// Adds the start of `input` to `body`, up to `max` bytes in it if that is not known before.
+    /// Returns how many bytes are done with, and whether the body is complete.
+    fn fill(
+        &mut self,
+        input: &[u8],
+        body: &mut Vec<u8>,
+        max: usize,
+    ) -> Result<(usize, bool), StatusCode> {
+        match self {
+            Self::Length(missing) => {
                 let new = &input[..input.len().min(*missing)];
-                self.request.body.extend_from_slice(new);
+                body.extend_from_slice(new);
                 *missing -= new.len();
                 Ok((new.len(), *missing == 0))
             }
-            Rest::Chunked(chunked) => {
-                let result = chunked.decode(input, &mut self.request.body, max_body);
-                result.map_err(|e| match e {
-                    ChunkedError::Invalid => StatusCode::BAD_REQUEST,
-                    ChunkedError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-                })
+            Self::Chunked(chunked) => chunked.decode(input, body, max).map_err(|e| match e {
+                ChunkedError::Invalid => StatusCode::BAD_REQUEST,
+                ChunkedError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            }),
+        }
+    }
+}
+
+impl Upload {
+    /// Passes on what is in `input` from `pos` on, as far as there is room. `closed`: nothing comes
+    /// after it. True if the handler can go on because of that.
+    fn feed(&mut self, input: &[u8], pos: &mut usize, closed: bool, own: &Waker) -> bool {
+        let mut news = false;
+        while self.body.end().is_none() {
+            if !self.body.has_room() {
+                self.body.watch(own);
+                break;
+            }
+            let part = &input[*pos..];
+            // More than any line between two chunks, so this always leads on.
+            let part = &part[..part.len().min(LIMIT)];
+            let filled = self
+                .body
+                .fill(own, |body| self.rest.fill(part, body, usize::MAX));
+            let end = match filled {
+                Ok((used, done)) => {
+                    *pos += used;
+                    if used == 0 && !done && !closed {
+                        break;
+                    }
+                    self.expects_continue = false; // it did not wait
+                    match done {
+                        true => Some(End::Complete),
+                        false if used == 0 => Some(End::Broken(400, "the body is incomplete")),
+                        false => None,
+                    }
+                }
+                Err(status) => Some(End::Broken(status.as_u16(), "the body is not valid")),
+            };
+            news = true;
+            if let Some(end) = end {
+                self.body.finish(end, Some(own));
             }
         }
+        news
+    }
+}
+
+/// The handler is done, or gone. It may have left the body to a task or a stream.
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let end = End::Broken(400, "the request is over before the end of its body");
+        self.body.finish(end, None);
     }
 }
 
@@ -342,7 +449,8 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         while out.len() < BATCH {
             if let Some(mut current) = self.current.take() {
                 if let Current::Partial(partial) = &mut *current {
-                    match partial.fill(&input[pos..], max_body) {
+                    let Partial { request, rest, .. } = partial;
+                    match rest.fill(&input[pos..], &mut request.body, max_body) {
                         Ok((used, true)) => pos += used,
                         Ok((used, false)) => {
                             self.current = Some(current);
@@ -354,9 +462,33 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                         }
                     }
                 }
+                let mut done = None;
+                if let Current::Running(running) = &mut *current {
+                    match self.go_on(running, io, &mut pos, out) {
+                        Some(response) => done = response,
+                        None => {
+                            self.current = Some(current); // in the same box
+                            return (pos, Stop::Running);
+                        }
+                    }
+                }
                 let stop = match *current {
                     Current::Partial(p) => self.start(p.request, p.after, io, &date, out),
-                    Current::Running(running) => self.resume(running, io, &date, out),
+                    Current::Running(running) => {
+                        self.shared.slot.set(Some(running.future));
+                        let mut after = running.after;
+                        if let Some(upload) = running.upload
+                            && !matches!(upload.body.end(), Some(End::Complete))
+                        {
+                            // Else the rest of the body would be taken for the next request, or go
+                            // to the handler of an upgrade.
+                            after.keep_alive = false;
+                            let is_upgrade = |r: &mut Response| matches!(r.body, Body::Upgrade(_));
+                            let refused = done.take_if(is_upgrade);
+                            caught(|| drop(refused));
+                        }
+                        self.finish(done, after, io, &date, out)
+                    }
                     Current::Streaming(streaming) => self.stream(streaming, out),
                 };
                 if let Some(stop) = stop {
@@ -390,7 +522,9 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 Ok(Some(head)) => match head.body {
                     h1::Body::Chunked => Ok((head, Rest::Chunked(Chunked::default()))),
                     h1::Body::Length(n) => match usize::try_from(n) {
-                        Ok(length) if length <= max_body => Ok((head, Rest::Length(length))),
+                        Ok(length) if length <= max_body || self.shared.is_upload.is_some() => {
+                            Ok((head, Rest::Length(length)))
+                        }
                         _ => Err(StatusCode::PAYLOAD_TOO_LARGE),
                     },
                 },
@@ -419,23 +553,49 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 http10: head.http10,
                 keep_alive: head.keep_alive(),
             };
+            let mut request = Request::new(&head, head_bytes, &[]);
+            // Also if all of the body is here: the handler must not notice how the bytes arrive.
+            let is_upload = !matches!(body, Rest::Length(0))
+                && self.shared.is_upload.as_ref().is_some_and(|f| f(&request));
             // The usual case: all of the body is here, or there is none.
-            if let Rest::Length(length) = body
+            if !is_upload
+                && let Rest::Length(length) = body
+                && length <= max_body
                 && let Some(body) = rest.get(..length)
             {
                 pos += length;
-                let request = Request::new(&head, head_bytes, body);
+                request.body = body.to_vec();
                 if let Some(stop) = self.start(request, after, io, &date, out) {
                     return (pos, stop);
                 }
                 continue;
             }
-            // The head is accepted. If a part of the body is here, the client did not wait.
-            if rest.is_empty() && head.expects_continue() {
+            // If a part of the body is here, the client did not wait.
+            let expects_continue = rest.is_empty() && head.expects_continue();
+            if is_upload {
+                let arriving = Arriving::default();
+                let upload = Box::new(Upload {
+                    body: arriving.clone(),
+                    rest: body,
+                    expects_continue,
+                });
+                request.arriving = Some(arriving);
+                let stop = self.start_upload(request, upload, after, io, &date, out);
+                if let Some(stop) = stop {
+                    return (pos, stop);
+                }
+                continue;
+            }
+            if matches!(body, Rest::Length(length) if length > max_body) {
+                refuse(out, StatusCode::PAYLOAD_TOO_LARGE, &date, after.is_head);
+                return (pos, Stop::Close);
+            }
+            // The head is accepted.
+            if expects_continue {
                 out.extend_from_slice(CONTINUE);
             }
             self.current = Some(Box::new(Current::Partial(Partial {
-                request: Request::new(&head, head_bytes, &[]),
+                request,
                 after,
                 rest: body,
             })));
@@ -452,51 +612,101 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         date: &DateText,
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
+        let mut future = self.shared.slot.take().unwrap_or_else(|| Box::pin(None));
+        let started = caught(|| future.set(Some((self.shared.respond)(request))));
         // Most handlers never wait, so this saves them the waker.
-        let first = caught(|| {
-            let mut slot = self.shared.slot.take().unwrap_or_else(|| Box::pin(None));
-            slot.set(Some((self.shared.respond)(request)));
-            self.shared.poll(slot, Waker::noop())
-        });
-        match first {
+        let mut done = match started {
+            Some(()) => self.shared.poll(&mut future, Waker::noop()),
+            None => Some(None),
+        };
+        if done.is_none() {
             // Only the waker of the last poll counts: poll again with one that works.
-            Some(Err(future)) => {
-                let waker = io.waker();
-                let running = Running {
-                    future,
-                    waker,
-                    after,
-                };
-                self.resume(running, io, date, out)
+            let waker = io.waker();
+            done = self.shared.poll(&mut future, &waker);
+            if done.is_none() {
+                self.wait(future, waker, after, None);
+                return Some(Stop::Running);
             }
-            done => self.finish(done.and_then(Result::ok), after, io, date, out),
         }
+        let response = done.flatten();
+        self.shared.slot.set(Some(future));
+        self.finish(response, after, io, date, out)
     }
 
-    /// Goes on with a handler that had to wait. Returns the same as `start`.
-    fn resume(
+    /// Calls the handler for a request whose body is still arriving. Returns the same as `start`.
+    fn start_upload(
         &mut self,
-        running: Running<Fut>,
+        request: Request,
+        upload: Box<Upload>,
+        after: After,
         io: &dyn IoContext,
         date: &DateText,
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
-        let Running {
+        let mut future = self.shared.slot.take().unwrap_or_else(|| Box::pin(None));
+        if caught(|| future.set(Some((self.shared.respond)(request)))).is_none() {
+            let after = After {
+                keep_alive: false,
+                ..after
+            };
+            return self.finish(None, after, io, date, out);
+        }
+        self.wait(future, io.waker(), after, Some(upload));
+        None // the next step is to poll it, with what has arrived
+    }
+
+    /// Makes `future` the current request.
+    fn wait(&mut self, future: Slot<Fut>, waker: Waker, after: After, upload: Option<Box<Upload>>) {
+        self.current = Some(Box::new(Current::Running(Running {
             future,
             waker,
             after,
+            upload,
+        })));
+    }
+
+    /// Polls a handler that had to wait, and gives it what has arrived of its body. `None` if it
+    /// still waits, and `Some(None)` if it panicked.
+    fn go_on(
+        &self,
+        running: &mut Running<Fut>,
+        io: &dyn IoContext,
+        pos: &mut usize,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<Response>> {
+        let Running {
+            future,
+            waker,
+            upload,
+            ..
         } = running;
-        match caught(|| self.shared.poll(future, &waker)) {
-            Some(Err(future)) => {
-                self.current = Some(Box::new(Current::Running(Running {
-                    future,
-                    waker,
-                    after,
-                })));
-                Some(Stop::Running)
+        let closed = io.readiness().contains(Readiness::READ_CLOSED);
+        let mut feed = || {
+            let upload = upload.as_mut();
+            upload.is_some_and(|u| u.feed(io.read_buf(), pos, closed, waker))
+        };
+        feed();
+        loop {
+            if let Some(response) = self.shared.poll(future, waker) {
+                return Some(response);
             }
-            done => self.finish(done.and_then(Result::ok), after, io, date, out),
+            // It may have made room for more.
+            if !feed() {
+                break;
+            }
         }
+        if let Some(upload) = upload
+            && upload.body.end().is_none()
+        {
+            if !upload.body.is_wanted() {
+                // It may be read by a task of its own. Then the client is what we wait for.
+                upload.body.watch(waker);
+            } else if upload.expects_continue {
+                upload.expects_continue = false;
+                out.extend_from_slice(CONTINUE);
+            }
+        }
+        None
     }
 
     /// Writes the answer of a handler, or a 500 if it panicked. Then the connection ends, as it
@@ -521,9 +731,16 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 Response::error(StatusCode::INTERNAL_SERVER_ERROR)
             }
         };
-        // Chunks came with HTTP/1.1. Before, only the end of the connection can end a stream.
-        let chunked = !after.http10;
-        let keep_alive = keep_alive && (chunked || matches!(response.body, Body::Full(_)));
+        let delimiter = match &response.body {
+            Body::Stream(body) => match body.length() {
+                Some(length) => Delimiter::Length(length),
+                // Chunks came with HTTP/1.1.
+                None if after.http10 => Delimiter::Close,
+                None => Delimiter::Chunks,
+            },
+            _ => Delimiter::Chunks, // not used
+        };
+        let keep_alive = keep_alive && !matches!(delimiter, Delimiter::Close);
         let after = After {
             keep_alive,
             ..after
@@ -533,7 +750,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 let streaming = Streaming {
                     body: body.into_parts(),
                     waker: io.waker(),
-                    chunked,
+                    delimiter,
                     keep_alive,
                 };
                 self.stream(streaming, out)
@@ -545,30 +762,48 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     /// Goes on with the body of an answer. Returns the same as `start`.
     fn stream(&mut self, streaming: Streaming, out: &mut Vec<u8>) -> Option<Stop> {
         let Streaming {
-            body: Parts { future, written },
+            body,
             waker,
-            chunked,
+            mut delimiter,
             keep_alive,
         } = streaming;
+        let Parts {
+            future,
+            written,
+            length,
+        } = body;
         let polled = caught(|| poll(future, &waker));
-        let data = written.take();
-        if chunked {
-            write_chunk(&data, out);
-        } else {
-            out.extend_from_slice(&data);
+        let mut data = written.take();
+        let mut too_long = false;
+        match &mut delimiter {
+            Delimiter::Chunks => write_chunk(&data, out),
+            Delimiter::Length(missing) => {
+                // The client would take the rest for the next answer.
+                too_long = data.len() as u64 > *missing;
+                if too_long {
+                    data.truncate(*missing as usize);
+                }
+                *missing -= data.len() as u64;
+                out.extend_from_slice(&data);
+            }
+            Delimiter::Close => out.extend_from_slice(&data),
         }
         match polled {
-            Some(Err(future)) => {
+            Some(Err(future)) if !too_long => {
                 self.current = Some(Box::new(Current::Streaming(Streaming {
-                    body: Parts { future, written },
+                    body: Parts {
+                        future,
+                        written,
+                        length,
+                    },
                     waker,
-                    chunked,
+                    delimiter,
                     keep_alive,
                 })));
                 Some(Stop::Running)
             }
-            Some(Ok(Ok(()))) => {
-                if chunked {
+            Some(Ok(Ok(()))) if !too_long && !matches!(delimiter, Delimiter::Length(1..)) => {
+                if matches!(delimiter, Delimiter::Chunks) {
                     out.extend_from_slice(LAST_CHUNK);
                 }
                 (!keep_alive || self.draining).then_some(Stop::Close)
@@ -582,13 +817,18 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 Some(Stop::Close)
             }
             None => Some(Stop::Close),
+            wrong_length => {
+                eprintln!("a streamed body is not as long as announced");
+                caught(|| drop(wrong_length));
+                Some(Stop::Close)
+            }
         }
     }
 
     /// Answers what is in the read buffer for as long as the socket takes the output.
     fn run(&mut self, io: &mut dyn IoContext) {
         let mut out = self.shared.out.take();
-        let (mut answered, mut closing) = (false, false);
+        let (mut answered, mut fed, mut closing) = (false, false, false);
         // Hold back while output is queued: a small request can ask for a large response, so
         // a client that does not read could otherwise fill the memory. `on_writable` goes on.
         while io.readiness().contains(Readiness::WRITABLE) {
@@ -598,6 +838,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             let (used, stop) = self.answer(io, &mut out);
             io.consume(used);
             answered |= !out.is_empty();
+            fed |= used > 0;
             io.write(&out);
             out.clear();
             match stop {
@@ -620,13 +861,23 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         }
         let waiting = match self.current.as_deref() {
             _ if closing || !io.readiness().contains(Readiness::WRITABLE) => Waiting::Reader,
+            Some(Current::Running(Running {
+                upload: Some(upload),
+                ..
+            })) => {
+                answered |= fed; // each part has its own time
+                match upload.body.end() {
+                    None if upload.body.is_wanted() => Waiting::Part,
+                    _ => Waiting::Handler,
+                }
+            }
             Some(Current::Running(_)) => Waiting::Handler,
             Some(Current::Streaming(_)) => Waiting::Stream,
             Some(Current::Partial(_)) => Waiting::Body,
             None if self.is_idle(io) => Waiting::Request,
             None => Waiting::Head,
         };
-        // Bytes alone change nothing: a client that sends one now and then gets no extra time.
+        // Else bytes alone change nothing: a client that sends one now and then gets no extra time.
         if answered || waiting != self.waiting {
             self.wait_for(waiting, io);
         }
@@ -647,7 +898,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         self.waiting = waiting;
         io.set_timeout(match waiting {
             Waiting::Head => config.head_timeout,
-            Waiting::Body => config.body_timeout,
+            Waiting::Body | Waiting::Part => config.body_timeout,
             Waiting::Request | Waiting::Reader | Waiting::Stream => config.idle_timeout,
             Waiting::Handler => config.handler_timeout,
         });
@@ -711,7 +962,8 @@ fn write_response(
         content_type: (!has_type).then_some(response.content_type),
         framing: match &response.body {
             _ if bodyless => Framing::None,
-            Body::Full(body) => Framing::Length(body.len()),
+            Body::Full(body) => Framing::Length(body.len() as u64),
+            Body::Stream(body) if let Some(length) = body.length() => Framing::Length(length),
             Body::Stream(_) if after.http10 => Framing::None,
             Body::Upgrade(_) => Framing::None, // not here: see `switch_protocols`
             Body::Stream(_) => Framing::Chunked,
@@ -766,6 +1018,14 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
             }
             (Waiting::Handler, Some(Current::Running(running))) => {
                 (StatusCode::SERVICE_UNAVAILABLE, running.after.is_head)
+            }
+            // The handler may want to clean up, and it makes the answer.
+            (Waiting::Part, Some(Current::Running(running))) => {
+                if let Some(upload) = &running.upload {
+                    let end = End::Broken(408, "the client has stopped sending the body");
+                    upload.body.finish(end, Some(&running.waker));
+                }
+                return self.run(io);
             }
             // There is no request to answer, or no way to send an answer.
             _ => return io.stop(),
@@ -1999,5 +2259,372 @@ mod tests {
     #[test]
     fn an_idle_connection_stays_small() {
         assert!(size_of::<Conn<fn(Request) -> Ready<Response>, Ready<Response>>>() <= 24);
+    }
+
+    const UPLOAD: &str = "PUT /a HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n";
+
+    /// Every request is an upload. The handler waits for the gate before each part, and answers with
+    /// all parts, or with the status of the error.
+    fn uploads() -> (mpsc::UnboundedSender<()>, Box<dyn ConnectionHandler>) {
+        let (gate, gates) = mpsc::unbounded_channel::<()>();
+        let gates = Cell::new(Some(gates));
+        let config = Config {
+            max_body: 1, // does not count
+            body_timeout: BODY,
+            idle_timeout: IDLE,
+            handler_timeout: HANDLER,
+            ..Config::default()
+        };
+        let respond = move |mut req: Request| {
+            let gates = gates.take();
+            async move {
+                let Some(mut gates) = gates else {
+                    return Response::text("next");
+                };
+                let mut body = String::new();
+                loop {
+                    if gates.recv().await.is_none() {
+                        return Response::text("enough");
+                    }
+                    match req.read_body().await {
+                        Ok(Some(part)) => body += &format!("[{}]", part.escape_ascii()),
+                        Ok(None) => return Response::text(body),
+                        Err(error) => {
+                            let status = StatusCode::from_u16(error.status()).unwrap();
+                            return Response::error(status);
+                        }
+                    }
+                }
+            }
+        };
+        let http = Http1::with_uploads(config, |_| true, respond);
+        (gate, http.handler())
+    }
+
+    #[test]
+    fn an_upload_is_read_while_it_arrives() {
+        let (gate, mut handler) = uploads();
+        let mut io = fake_io(usize::MAX);
+        for _ in 0..4 {
+            gate.send(()).unwrap();
+        }
+        // The timeout that each piece starts, if any.
+        for (piece, timeout) in [
+            (UPLOAD, Some(BODY)),
+            ("ab", Some(BODY)),
+            ("", None),
+            ("c", Some(BODY)),
+            ("defGET /b HTTP/1.1\r\nHost: a\r\n\r\n", Some(IDLE)),
+        ] {
+            io.input.extend_from_slice(piece.as_bytes());
+            handler.on_data(&mut io);
+            assert_eq!(io.timeout.take(), timeout, "{piece:?}");
+        }
+        let output = String::from_utf8(io.output).unwrap();
+        assert!(
+            output.contains("\r\n\r\n[ab][c][def]HTTP/1.1 200 OK"),
+            "{output}"
+        );
+        assert!(output.ends_with("next") && !io.closing);
+    }
+
+    #[test]
+    fn a_slow_handler_makes_the_client_of_an_upload_wait() {
+        let (gate, mut handler) = uploads();
+        let mut io = fake_io(usize::MAX);
+        let head = format!(
+            "PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",
+            5 * LIMIT
+        );
+        io.input = head.into_bytes();
+        io.input.resize(io.input.len() + 5 * LIMIT, b'x');
+        handler.on_data(&mut io);
+        assert_eq!(io.input.len(), 4 * LIMIT);
+        assert_eq!(io.timeout.take(), Some(HANDLER)); // not the fault of the client
+        handler.on_data(&mut io);
+        assert_eq!((io.input.len(), io.timeout.take()), (4 * LIMIT, None));
+        gate.send(()).unwrap();
+        handler.on_wake(&mut io);
+        assert_eq!(io.input.len(), 3 * LIMIT);
+        assert_eq!(io.timeout.take(), Some(HANDLER)); // it goes on, so it has more time
+        for _ in 0..5 {
+            gate.send(()).unwrap();
+        }
+        handler.on_wake(&mut io);
+        assert!(io.input.is_empty() && !io.closing);
+        let output = String::from_utf8(io.output).unwrap();
+        let body = output.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(body.matches('x').count(), 5 * LIMIT);
+    }
+
+    #[test]
+    fn a_task_can_read_an_upload() {
+        let (parts, mut read) = mpsc::unbounded_channel();
+        let readers = Rc::new(Cell::new(None));
+        let given = readers.clone();
+        let respond = move |req: Request| {
+            given.set(Some(req)); // to somewhere else than the handler
+            pending::<Response>()
+        };
+        let http = Http1::with_uploads(Config::default(), |_| true, respond);
+        let (mut handler, mut io) = (http.handler(), fake_io(usize::MAX));
+        io.input = b"PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999\r\n\r\n".to_vec();
+        handler.on_data(&mut io);
+        let mut req = readers.take().unwrap();
+        let mut task = Box::pin(async move {
+            loop {
+                let part = req.read_body().await;
+                let done = part.is_err();
+                parts
+                    .send(part.map(|p| p.unwrap().len()).map_err(|e| e.status()))
+                    .unwrap();
+                if done {
+                    return;
+                }
+            }
+        });
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
+        let mut run = || task.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(run().is_pending());
+        // From now on the client is late, not the handler.
+        assert_eq!(io.wakes.0.swap(0, Ordering::Relaxed), 1);
+        handler.on_wake(&mut io);
+        assert_eq!(io.timeout, Some(Config::default().body_timeout));
+        io.input = vec![b'x'; 2 * LIMIT];
+        handler.on_data(&mut io);
+        assert_eq!(wakes.0.swap(0, Ordering::Relaxed), 1);
+        assert!(run().is_pending());
+        // It has made room, and the connection has to know.
+        assert_eq!(io.wakes.0.swap(0, Ordering::Relaxed), 1);
+        handler.on_wake(&mut io);
+        assert!(io.input.is_empty() && wakes.0.swap(0, Ordering::Relaxed) == 1);
+        assert!(run().is_pending());
+        drop(handler);
+        assert_eq!(wakes.0.swap(0, Ordering::Relaxed), 1);
+        assert!(run().is_ready());
+        for expected in [Ok(LIMIT), Ok(LIMIT), Err(400)] {
+            assert_eq!(read.try_recv().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn an_upload_that_breaks_off_is_an_error_for_the_handler() {
+        let chunked = "PUT / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for (head, piece, status) in [
+            (UPLOAD, "ab", 408),
+            (UPLOAD, "ab", 400),
+            (chunked, "3\r\nabcd", 400),
+        ] {
+            let (gate, mut handler) = uploads();
+            let mut io = fake_io(usize::MAX);
+            for _ in 0..3 {
+                gate.send(()).unwrap();
+            }
+            io.input = [head, piece].concat().into_bytes();
+            handler.on_data(&mut io);
+            if status == 408 {
+                assert!(io.output.is_empty());
+                handler.on_timeout(&mut io);
+            } else {
+                io.readiness |= Readiness::READ_CLOSED;
+                handler.on_data(&mut io);
+            }
+            let output = String::from_utf8(io.output).unwrap();
+            assert!(
+                output.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{output}"
+            );
+            assert!(output.contains("Connection: close") && io.closing);
+        }
+    }
+
+    #[test]
+    fn an_upload_is_asked_for_only_if_the_handler_wants_it() {
+        let head = UPLOAD.replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n");
+        for wanted in [true, false] {
+            let (gate, mut handler) = uploads();
+            let mut io = fake_io(usize::MAX);
+            io.input = head.clone().into_bytes();
+            handler.on_data(&mut io);
+            assert!(io.output.is_empty());
+            if wanted {
+                gate.send(()).unwrap();
+                handler.on_wake(&mut io);
+                assert_eq!(io.output, CONTINUE);
+                handler.on_wake(&mut io);
+                assert_eq!(io.output, CONTINUE, "only once");
+            }
+            io.output.clear();
+            drop(gate); // the handler answers without the rest
+            io.input.extend_from_slice(if wanted { b"a" } else { b"" });
+            handler.on_wake(&mut io);
+            let output = String::from_utf8(io.output).unwrap();
+            assert!(output.starts_with("HTTP/1.1 200 ") && output.ends_with("enough"));
+            // What comes next may be the body or a request: nobody can know.
+            assert!(output.contains("Connection: close") && io.closing);
+        }
+    }
+
+    #[test]
+    fn a_handler_of_an_upload_that_panics_or_streams_too_early() {
+        let http = Http1::with_uploads(
+            Config::default(),
+            |_| true,
+            |mut req: Request| {
+                assert_ne!(req.target(), "/panic", "a panic for the test");
+                ready(Response::stream(async move |body| {
+                    body.write("start").await;
+                    req.read_body().await?; // over, as the handler has answered
+                    body.write("end").await;
+                    Ok(())
+                }))
+            },
+        );
+        for (target, status, end) in [("/panic", 500, "Error"), ("/", 200, "start\r\n")] {
+            let (mut handler, mut io) = (http.handler(), fake_io(usize::MAX));
+            io.input = UPLOAD.replace("/a", target).into_bytes();
+            handler.on_data(&mut io);
+            let output = String::from_utf8(io.output).unwrap();
+            assert!(
+                output.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{output}"
+            );
+            assert!(output.ends_with(end) && io.closing, "{output}");
+        }
+    }
+
+    #[test]
+    fn a_stream_of_a_known_length() {
+        for (version, length, written, sent, closes) in [
+            ("1.1", 4, 4, 4, false),
+            ("1.1", 0, 0, 0, false),
+            ("1.1", 3, 4, 3, true), // the rest would be taken for the next answer
+            ("1.1", 5, 4, 4, true),
+            ("1.0", 4, 4, 4, false), // unlike one of unknown length
+        ] {
+            let http = Http1::new(move |_| {
+                ready(Response::stream_sized(length, async move |body| {
+                    for _ in 0..written {
+                        body.write("x").await;
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(())
+                }))
+            });
+            let request =
+                format!("GET / HTTP/{version}\r\nHost: a\r\nConnection: keep-alive\r\n\r\n");
+            let (output, closed) = serve_with(http.handler(), [request.as_bytes()]);
+            let (head, body) = output.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.contains(&format!("\r\nContent-Length: {length}")),
+                "{head}"
+            );
+            assert!(!head.contains("chunked"), "{head}");
+            assert_eq!(
+                (body, closed),
+                (&*"x".repeat(sent), closes),
+                "{length} {written}"
+            );
+            let head_request = request.replace("GET", "HEAD");
+            let (output, closed) = serve_with(http.handler(), [head_request.as_bytes()]);
+            assert!(output.contains(&format!("\r\nContent-Length: {length}")) && !closed);
+            assert!(output.ends_with("\r\n\r\n"));
+        }
+    }
+
+    #[test]
+    fn an_upload_is_the_same_if_it_comes_with_its_head() {
+        let http = Http1::with_uploads(
+            Config::default(),
+            |_| true,
+            |req: Request| {
+                ready(Response::text(req.body().len().to_string())) // panics: it needs `read_body`
+            },
+        );
+        let request = [UPLOAD, "abcdef"].concat();
+        let whole = serve_with(http.handler(), [request.as_bytes()]);
+        let (head, body) = request.split_at(UPLOAD.len());
+        let split = serve_with(http.handler(), [head.as_bytes(), body.as_bytes()]);
+        assert_eq!(whole, split);
+        assert!(whole.0.starts_with("HTTP/1.1 500 ") && whole.1);
+    }
+
+    #[test]
+    fn a_task_that_reads_an_upload_makes_the_client_send_it() {
+        let given = Rc::new(Cell::new(None));
+        let request = given.clone();
+        let respond = move |req: Request| {
+            request.set(Some(req));
+            pending::<Response>()
+        };
+        let http = Http1::with_uploads(Config::default(), |_| true, respond);
+        let (mut handler, mut io) = (http.handler(), fake_io(usize::MAX));
+        let expect = "\r\nExpect: 100-continue\r\n\r\n";
+        io.input = UPLOAD.replace("\r\n\r\n", expect).into_bytes();
+        handler.on_data(&mut io);
+        assert!(io.output.is_empty());
+        let mut req = given.take().unwrap();
+        let mut read = std::pin::pin!(req.read_body());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_eq!(io.wakes.0.swap(0, Ordering::Relaxed), 1);
+        handler.on_wake(&mut io);
+        assert_eq!(io.output, CONTINUE);
+    }
+
+    #[test]
+    fn an_upload_that_comes_with_its_head_is_read_in_parts_too() {
+        let http = Http1::with_uploads(
+            Config::default(),
+            |_| true,
+            async |mut req: Request| {
+                let mut parts = Vec::new();
+                while let Ok(Some(part)) = req.read_body().await {
+                    parts.push(part.len());
+                }
+                Response::text(format!("{parts:?}"))
+            },
+        );
+        let body = "x".repeat(3 * LIMIT);
+        let length = body.len();
+        let request =
+            format!("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n{body}");
+        let (output, closed) = serve_with(http.handler(), [request.as_bytes()]);
+        assert!(output.ends_with(&format!("{:?}", [LIMIT; 3])), "{output}");
+        assert!(!closed);
+    }
+
+    #[test]
+    fn an_upload_cannot_upgrade_before_its_end() {
+        let http = Http1::with_uploads(
+            Config::default(),
+            |_| true,
+            async |mut req: Request| {
+                if req.target() == "/read" {
+                    while let Ok(Some(_)) = req.read_body().await {}
+                }
+                Response::upgrade("echo", echo_target())
+            },
+        );
+        for (target, body, status) in [("/read", "abcdef", 101), ("/", "abc", 500)] {
+            let (mut handler, mut io) = (http.handler(), fake_io(usize::MAX));
+            io.input = UPLOAD.replace("/a", target).into_bytes();
+            handler.on_data(&mut io);
+            if !io.closing && io.next.is_none() {
+                io.input.extend_from_slice(body.as_bytes());
+                handler.on_data(&mut io);
+            }
+            let output = String::from_utf8(io.output).unwrap();
+            assert!(
+                output.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{output}"
+            );
+            // Else the rest of the body would go to the new handler.
+            assert_eq!(
+                (io.next.is_some(), io.closing),
+                (status == 101, status != 101)
+            );
+        }
     }
 }

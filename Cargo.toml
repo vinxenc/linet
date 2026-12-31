@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "examples/feed-api", "http", "io", "plugins", "proto/h1", "rt-tokio"]
+members = ["core", "examples/feed-api", "examples/notes", "http", "io", "plugins", "proto/h1", "rt-tokio"]
 exclude = ["fuzz", "benchmark"]
 
 [workspace.package]

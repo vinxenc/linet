@@ -29,7 +29,7 @@ pub enum Framing {
     /// The status does not allow a body, or it ends with the connection.
     None,
     /// Its length. In an answer to `HEAD`, of the body that `GET` would get.
-    Length(usize),
+    Length(u64),
     /// The body comes in chunks: see [`write_chunk`]. Not for an HTTP/1.0 client.
     Chunked,
 }

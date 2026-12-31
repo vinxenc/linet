@@ -47,9 +47,14 @@ name = "https"
 path = "../examples/https.rs"
 required-features = ["tls"]
 
+[[example]]
+name = "upload"
+path = "../examples/upload.rs"
+
 [dev-dependencies]
 linet-rt-tokio = { path = "../rt-tokio" }
+proptest = { version = "1", default-features = false, features = ["std"] }
 # Certificates for the tests of `tls`.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.55", features = ["macros", "rt", "signal", "sync", "time"] }
+tokio = { version = "1.55", features = ["fs", "io-util", "macros", "rt", "signal", "sync", "time"] }
