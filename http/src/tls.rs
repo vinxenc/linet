@@ -30,7 +30,8 @@ const OVERHEAD: usize = 256;
 
 /// The certificate and settings of an HTTPS server. Cheap to clone.
 ///
-/// Make one for all workers, not one each: they share the sessions that clients resume.
+/// Make one for all workers, not one each: they share the keys of the session tickets, so a client
+/// can resume its session with any of them.
 ///
 /// ```no_run
 /// use linet_http::{Http1, Response, Tls};
@@ -59,7 +60,10 @@ impl Tls {
         ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .and_then(|config| config.with_no_client_auth().with_single_cert(certs, key))
-            .and_then(Self::new)
+            .and_then(|mut config| {
+                config.ticketer = aws_lc_rs::Ticketer::new()?;
+                Self::new(config)
+            })
             .map_err(io::Error::other)
     }
 
@@ -67,6 +71,9 @@ impl Tls {
     ///
     /// Two of them are always replaced. ALPN offers only `http/1.1`. Early data is off, because an
     /// attacker can send it again.
+    ///
+    /// Session tickets are off in a new `ServerConfig`: `ticketer` turns them on. For several
+    /// certificates give it a `cert_resolver`, e.g. `ResolvesServerCertUsingSni` of rustls.
     ///
     /// # Errors
     /// If rustls does not accept the `max_fragment_size`.
@@ -445,8 +452,10 @@ mod tests {
     use std::io::{Read, Write};
     use std::rc::Rc;
 
+    use rustls::server::NoServerSessionStorage;
     use rustls::version::{TLS12, TLS13};
-    use rustls::{ClientConfig, ClientConnection, RootCertStore, SupportedProtocolVersion};
+    use rustls::{ClientConfig, ClientConnection, HandshakeKind};
+    use rustls::{RootCertStore, SupportedProtocolVersion};
 
     use super::*;
 
@@ -581,6 +590,20 @@ mod tests {
         }
     }
 
+    /// The settings of a client that trusts this certificate.
+    fn trusting(
+        cert: CertificateDer<'static>,
+        version: &'static SupportedProtocolVersion,
+    ) -> ClientConfig {
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
     /// A client and a server that has `Echo` behind TLS.
     struct Pair {
         client: ClientConnection,
@@ -599,28 +622,26 @@ mod tests {
             let cert = made.cert.der().clone();
             let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
             let provider = Arc::new(aws_lc_rs::default_provider());
-            let config = ServerConfig::builder_with_provider(provider.clone())
+            let config = ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.clone()], key)
                 .unwrap();
+            let tls = Tls::new(config).unwrap();
+            let mut config = trusting(cert, version);
+            config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
+            Self::connect(&tls, config.into(), hold)
+        }
+
+        fn connect(tls: &Tls, config: Arc<ClientConfig>, hold: bool) -> Self {
             let log = Log::default();
-            let mut server = Tls::new(config).unwrap().handler(Box::new(Echo {
+            let mut server = tls.handler(Box::new(Echo {
                 log: log.clone(),
                 hold,
             }));
-
-            let mut roots = RootCertStore::empty();
-            roots.add(cert).unwrap();
-            let mut config = ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[version])
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
             let name = "localhost".try_into().unwrap();
-            let client = ClientConnection::new(config.into(), name).unwrap();
+            let client = ClientConnection::new(config, name).unwrap();
             let mut io = FakeIo::default();
             server.on_open(&mut io);
             Self {
@@ -879,17 +900,30 @@ mod tests {
     }
 
     #[test]
-    fn files_that_cannot_be_used_are_an_error() {
+    fn sessions_are_resumed_by_tickets_and_bad_files_are_an_error() {
         let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
         let dir = std::env::temp_dir().join(format!("linet-tls-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert, made.cert.pem()).unwrap();
         std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
-        assert!(Tls::from_pem_files(&cert, &key).is_ok());
+        let mut tls = Tls::from_pem_files(&cert, &key).unwrap();
         assert!(Tls::from_pem_files(&key, &key).is_err(), "no certificate");
         assert!(Tls::from_pem_files(&cert, &cert).is_err(), "no key");
         assert!(Tls::from_pem_files(&cert, dir.join("none")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // The server keeps no session, so only a ticket can resume one.
+        let config = Arc::get_mut(&mut tls.config).unwrap();
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        for version in [&TLS12, &TLS13] {
+            let client = Arc::new(trusting(made.cert.der().clone(), version));
+            for kind in [HandshakeKind::Full, HandshakeKind::Resumed] {
+                let mut pair = Pair::connect(&tls, client.clone(), false);
+                pair.client.writer().write_all(b"hello").unwrap();
+                assert_eq!(pair.exchange(1).unwrap(), b"hello");
+                assert_eq!(pair.client.handshake_kind(), Some(kind), "{version:?}");
+            }
+        }
     }
 }

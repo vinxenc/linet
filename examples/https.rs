@@ -19,7 +19,7 @@ fn main() -> io::Result<()> {
     let (Some(cert), Some(key)) = (args.next(), args.next()) else {
         return Err(io::Error::other("usage: https <cert.pem> <key.pem>"));
     };
-    // Once for all workers: they share the sessions that clients resume.
+    // Once for all workers: a client can resume its session with any of them.
     let tls = Tls::from_pem_files(cert, key)?;
     let workers = thread::available_parallelism()?;
     let listeners = bind(([127, 0, 0, 1], 8443).into(), workers)?;

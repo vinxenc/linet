@@ -339,9 +339,9 @@ run(listeners, move |listener| async move {
 })
 ```
 
-It speaks TLS 1.2 and 1.3. `Tls::new` takes a `ServerConfig` of [rustls](https://docs.rs/rustls/0.23) for other
-settings, e.g. certificates for clients. [`examples/https.rs`](examples/https.rs) is a complete server, with the command
-that makes a certificate for tests.
+It speaks TLS 1.2 and 1.3, and clients resume their sessions with tickets. `Tls::new` takes a `ServerConfig` of
+[rustls](https://docs.rs/rustls/0.23) for other settings, e.g. certificates for clients.
+[`examples/https.rs`](examples/https.rs) is a complete server, with the command that makes a certificate for tests.
 
 ## Different from Express
 
@@ -357,21 +357,20 @@ that makes a certificate for tests.
 - [x] **M0** Event loop, workers, backpressure
 - [x] **M1** HTTP/1.1 parser, keep-alive, pipelining
 - [x] **M2** Request bodies, limits, timeouts
-- [ ] **M3** Framework API
+- [x] **M3** Framework API
   - [x] Routes, `Router`, typed requests, errors, middleware, graceful stop
   - [x] Streaming response bodies
   - [x] `Upgrade` hook, for WebSocket later
   - [x] Plugins in a crate of their own: CORS and logger
   - [x] Validation, and an example with JWT
-  - [ ] Acceptance: [the Feed API](examples/feed-api) on this API. It passes the tests; errors still cost more CPU
-        than the limit
+  - [x] Acceptance: [the Feed API](examples/feed-api) on this API
 - [ ] **M4** TLS and operations
-  - [x] HTTPS with one certificate
-  - [ ] Several certificates (SNI), session tickets, benchmark
+  - [x] HTTPS with one certificate, session tickets
+  - [ ] Benchmark with and without TLS
   - [ ] Hooks for metrics and tracing
 - [ ] **M5** Hardening and release 0.1
 - [ ] **M6** Optional io_uring backend on Linux
 - [ ] After 0.1: WebSocket, SSE, HTTP/2, gRPC
 
-M0 to M2 still have a few open items. They, the design and the reasons are in
+M0 to M3 still have a few open items. They, the design and the reasons are in
 [ROADMAP.md](ROADMAP.md).
