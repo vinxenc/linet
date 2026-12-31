@@ -55,7 +55,7 @@ M0 to M4 are done, except for the open items in their checklists. Try it: `cargo
 - [x] Request bodies that are read while they arrive (2026-12-31): `app.on_upload(method, path, handler)` and `req.read_body()`; `Http1::with_uploads` without an `App`.
   - The route decides, before the body is there. All others work as before, and take no more instructions than before: 5,464 → 5,458 for `/` with callgrind, and the rest of `benchmark/instructions.py` alike.
   - At most 32 KiB of a body are in memory. Then the input stays with the backend, and the client has to wait.
-  - 100 is sent when the handler asks for the body, not before. An answer before the end of the body closes the connection.
+  - 100 is sent when the handler asks for the body, not before, and not if a part of the body is already there. An answer before the end of the body closes the connection.
   - A client that stops sending is an error of `read_body` (408 or 400), so that the handler can clean up. If the connection is gone, the handler is dropped as always.
   - `body_timeout` is for each part. A limit for the whole body is up to the handler, as in `examples/upload.rs`: else a client that sends a byte now and then stays forever.
 - [x] Measure every layer with callgrind instruction counts (time-based CPU is noisy on shared VMs): `benchmark/instructions.py`, results in `benchmark/README.md`. A CI job compares each pull request with its base.

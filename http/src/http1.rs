@@ -696,13 +696,14 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             }
         }
         if let Some(upload) = upload
-            && upload.expects_continue
+            && upload.body.end().is_none()
         {
-            if upload.body.is_wanted() {
+            if !upload.body.is_wanted() {
+                // It may be read by a task of its own. Then the client is what we wait for.
+                upload.body.watch(waker);
+            } else if upload.expects_continue {
                 upload.expects_continue = false;
                 out.extend_from_slice(CONTINUE);
-            } else {
-                upload.body.watch(waker); // it may be read by a task of its own
             }
         }
         None
@@ -2386,6 +2387,10 @@ mod tests {
         let waker = Waker::from(wakes.clone());
         let mut run = || task.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(run().is_pending());
+        // From now on the client is late, not the handler.
+        assert_eq!(io.wakes.0.swap(0, Ordering::Relaxed), 1);
+        handler.on_wake(&mut io);
+        assert_eq!(io.timeout, Some(Config::default().body_timeout));
         io.input = vec![b'x'; 2 * LIMIT];
         handler.on_data(&mut io);
         assert_eq!(wakes.0.swap(0, Ordering::Relaxed), 1);
