@@ -5,7 +5,7 @@ machine, the versions, and the CPU and memory limits of the server.
 
 | Benchmark | What it measures | Script |
 | --- | --- | --- |
-| [helloworld](#helloworld) | HTTP/1.1 overhead only: no routing, body, database or TLS | `helloworld.sh` |
+| [helloworld](#helloworld) | HTTP/1.1 overhead only: no routing, body or database. Also [with TLS](#with-and-without-tls) | `helloworld.sh` |
 | [idle-connections](#idle-connections) | Memory per silent keep-alive connection | `idle_connections.sh` |
 | [feed-api](#feed-api) | A small API with routes, JSON, JWT and Postgres | `feed_api.sh` |
 
@@ -180,6 +180,55 @@ range of 5 runs of 2s in turns, 64 connections:
 | actix | 3767280 | 1600926 – 3950860 | – | 194% | 163% | 5 MiB | 0 |
 | ntex | 4721257 | 3542842 – 4775274 | – | 199% | 186% | 6 MiB | 0 |
 | uws | 7261267 | 3460106 – 7444129 | – | 191% | 372% | 3 MiB | 0 |
+
+### With and without TLS
+
+`linet` is `examples/hello.rs`, `linet-tls` is `examples/https.rs`: the same handler and build, behind `Tls`.
+
+```sh
+SERVERS="linet linet-tls" LIMITS=1:2 benchmark/helloworld.sh
+```
+
+Results of 2026-12-31, 1 CPU. The CPU time per request is the server CPU divided by the requests/s:
+
+| Load | Requests/s with TLS | CPU time per request |
+| --- | --- | --- |
+| `Host` only | -17% | 1.50 → 1.83 µs |
+| `Host` only, pipelining 16 | -29% | 0.19 → 0.26 µs |
+| 13 headers | -23% | 1.80 → 2.37 µs |
+
+- This is the cost of the records only. The 64 connections stay open, so handshakes, which cost far more
+  than a request, are not measured.
+- `wrk` encrypts too, with OpenSSL. It had CPU left (185% of 200% at most), so the server was the limit.
+- The p99 is not reliable here: that of `linet` was 122 and 135 µs on 2026-12-28, and now 320 and 1710 µs.
+  Nothing else in this section depends on it.
+
+- linet e4b0f62, with the scripts and `examples/https.rs` of the next commit
+- Linux 7.3.7-orbstack aarch64, rustc 1.100.1 (20ddd0171 2026-11-25), rustls 0.23.49, aws-lc-rs 1.20.0
+- TLS 1.3 with `TLS_AES_256_GCM_SHA384`, as `openssl s_client` in the same image negotiates it
+- Docker host: 4 CPUs, 8034 MiB in total; on battery; a Postgres of another project, almost idle, ran beside it
+- 64 connections, median of 5 runs of 2s after 1s of warm-up, order rotated
+
+#### 1 CPU, 2 GiB RAM, pipelining 1, TLS (wrk: 2 threads)
+
+| Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| linet | 645157 | 643466 – 656290 | 94 / 320 | 97% | 168% | 2 MiB | 0 |
+| linet-tls | 535389 | 520410 – 554056 | 113 / 713 | 98% | 185% | 4 MiB | 0 |
+
+#### 1 CPU, 2 GiB RAM, pipelining 16, TLS (wrk: 2 threads)
+
+| Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| linet | 5261341 | 5085859 – 5383188 | – | 99% | 186% | 2 MiB | 0 |
+| linet-tls | 3723854 | 3685557 – 3796690 | – | 98% | 178% | 4 MiB | 0 |
+
+#### 1 CPU, 2 GiB RAM, 13 headers, TLS (wrk: 2 threads)
+
+| Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| linet | 534191 | 512493 – 544856 | 114 / 1710 | 96% | 147% | 2 MiB | 0 |
+| linet-tls | 413205 | 393384 – 423299 | 148 / 243 | 98% | 168% | 4 MiB | 0 |
 
 ## idle-connections
 

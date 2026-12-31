@@ -3,6 +3,7 @@
 # Prints Markdown; the results belong in benchmark/README.md. Needs Docker.
 #
 #   benchmark/helloworld.sh
+#   SERVERS="linet linet-tls" LIMITS=1:2 benchmark/helloworld.sh
 #
 # Each server runs alone in a container limited to the CPUs and memory of LIMITS. wrk runs in
 # a second one, on other CPUs, and shares its network, so requests go over loopback.
@@ -21,9 +22,9 @@ load() {
     TIMEFORMAT='wrk-time %R %U %S'
     for load in $LOADS; do
         local wrk=(wrk -t"$threads" -c$CONNS --latency -s /src/benchmark/pipeline.lua)
-        "${wrk[@]}" -d1s http://127.0.0.1:8080/ -- $load >/dev/null # warm up
+        "${wrk[@]}" -d1s "$(url "$server")" -- $load >/dev/null # warm up
         before=$(awk '{ print $14 + $15 }' /proc/1/stat) start=$(date +%s%N)
-        { time "${wrk[@]}" -d"${SECS}s" http://127.0.0.1:8080/ -- $load; } >/tmp/out 2>&1
+        { time "${wrk[@]}" -d"${SECS}s" "$(url "$server")" -- $load; } >/tmp/out 2>&1
         awk -v server="$server" -v load=$load -v ns=$(($(date +%s%N) - start)) \
             -v ticks=$(($(awk '{ print $14 + $15 }' /proc/1/stat) - before)) \
             -v rss="$(awk '/VmHWM/ { print $2 }' /proc/1/status)" '
