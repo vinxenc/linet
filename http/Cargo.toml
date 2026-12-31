@@ -9,7 +9,7 @@ workspace = true
 
 [features]
 # HTTPS. Not a default: it builds a crypto library written in C.
-tls = ["dep:rustls"]
+tls = ["dep:rustls", "dep:rustls-webpki"]
 
 [dependencies]
 # Why: docs/adr/0006-percent-encoding.md
@@ -27,6 +27,8 @@ percent-encoding = "2"
 pin-project-lite = "0.2"
 # Why: docs/adr/0011-rustls.md
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# Why: docs/adr/0011-rustls.md. The version that rustls uses, so nothing more is built.
+rustls-webpki = { version = "0.103", optional = true, default-features = false }
 # Why: docs/adr/0007-serde-json.md
 serde = "1"
 serde_json = "1"

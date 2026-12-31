@@ -4,7 +4,7 @@ How linet is built and what comes next: where to resume, the architecture, the m
 open item, the Feed API task, and a tested minimal server in 7 steps with its full source. How to
 *use* linet is in the [README](README.md), which also has the short version of the checklist.
 
-Status: 2026-12-30. The plan was exported from the Claude Doc
+Status: 2026-12-31. The plan was exported from the Claude Doc
 "Plan: HTTP/1.1 Rust framework on tokio" (https://claude.ai/artifact/1e4n7ck1SSkR77vdi4YCyX); this file is the copy to keep.
 
 **Contents**
@@ -20,8 +20,8 @@ Status: 2026-12-30. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**M3 is done** (framework API, Express style). **M4 has begun**: HTTPS works with one certificate (`linet_http::Tls`). **Next:**
-several certificates (SNI) and session tickets, then a benchmark with and without TLS. The long p99 of the Feed API
+**M3 is done** (framework API, Express style). **M4 has begun**: HTTPS works, with several certificates (SNI) and session
+tickets (`linet_http::Tls`). **Next:** a benchmark with and without TLS. The long p99 of the Feed API
 when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
 
 1. ~~Streaming response bodies~~: `res.stream(...)` with backpressure.
@@ -709,7 +709,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 
 - [ ] TLS with rustls (`docs/adr/0011-rustls.md`), as a handler around the one of HTTP, so `rt-tokio` does not change:
   - [x] HTTPS with one certificate, the unbuffered API, ALPN `http/1.1`: `Tls`, behind the feature `tls`.
-  - [ ] SNI with multiple certificates, session tickets.
+  - [x] SNI with multiple certificates (`Tls::from_pem_pairs`), also wildcards; session tickets.
   - [ ] Benchmark: requests per second, and memory per idle connection, compared with no TLS.
   - [ ] ALPN `h2`, once there is HTTP/2: `Tls` then has to choose between two handlers after the handshake.
 - [ ] Hooks for metrics and tracing; configuration for worker count, backlog, limits and timeouts.
