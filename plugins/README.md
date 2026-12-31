@@ -1,12 +1,14 @@
 # linet-plugins
 
-Optional middleware for [linet](../README.md). An application that does not depend on this crate
+Optional middleware and connection limits for [linet](../README.md). An application that does not depend on this crate
 pays nothing for it.
 
 | | |
 | --- | --- |
 | `cors(Cors { .. })` | Lets pages of other sites use the server, and answers preflight requests |
 | `logger(\|entry\| ...)` | Method, path, status and time of each request |
+| `slow_polls(limit, \|slow\| ...)` | Finds handlers that hold up the event loop: they compute for long, or block |
+| `AcceptLimits::new(open, per_second)` | How many clients a worker has, and takes per second. For `serve_with` |
 | `valid(value)` | Checks the rules of `#[derive(Validate)]` from [validator](https://docs.rs/validator): 400 if one is broken |
 
 For `#[derive(Validate)]`, add `validator = { version = "0.21", features = ["derive"] }` to your own dependencies.
@@ -42,4 +44,20 @@ fn app() -> App {
 
 ```sh
 cargo run --release -p linet-plugins --example auth
+```
+
+## Metrics and tracing
+
+[`examples/metrics.rs`](../examples/metrics.rs) has numbers for Prometheus: `logger` counts the requests, and an
+`AcceptPolicy` the connections. A span of [tracing](https://docs.rs/tracing) for each request needs no plugin:
+
+```rust
+use linet_http::App;
+use tracing::Instrument;
+
+let mut app: App = App::new();
+app.use_(async |req, res, next| {
+    let span = tracing::info_span!("request", method = req.method(), path = req.path());
+    next.run(req, res).instrument(span).await
+});
 ```

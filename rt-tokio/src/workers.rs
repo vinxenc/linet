@@ -9,8 +9,8 @@ use socket2::{Domain, Socket, Type};
 use tokio::runtime;
 use tokio::task::LocalSet;
 
-/// Clients the kernel keeps waiting per listener. It may apply a lower limit of its own.
-const BACKLOG: i32 = 1024;
+/// The backlog of [`bind`]: what Linux allows by default.
+const BACKLOG: i32 = 4096;
 
 /// Opens one listener per worker, all on the same address.
 ///
@@ -21,22 +21,33 @@ const BACKLOG: i32 = 1024;
 /// The address is shared through `SO_REUSEPORT`, so starting the server twice as the same user
 /// is not an error: both processes then get a part of the clients.
 pub fn bind(addr: SocketAddr, workers: NonZeroUsize) -> io::Result<Vec<TcpListener>> {
-    let first = listen(addr)?;
+    bind_with(addr, workers, BACKLOG)
+}
+
+/// [`bind`] with another `backlog`: how many clients the kernel keeps waiting per listener until
+/// they are accepted. [`bind`] has 4096. The system may have a lower limit of its own:
+/// `net.core.somaxconn` on Linux, and 128 by default on macOS.
+pub fn bind_with(
+    addr: SocketAddr,
+    workers: NonZeroUsize,
+    backlog: i32,
+) -> io::Result<Vec<TcpListener>> {
+    let first = listen(addr, backlog)?;
     let addr = first.local_addr()?; // the real port, if `addr` left it open
     let mut listeners = vec![first];
     for _ in 1..workers.get() {
-        listeners.push(listen(addr)?);
+        listeners.push(listen(addr, backlog)?);
     }
     Ok(listeners)
 }
 
-fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+fn listen(addr: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     // As the standard library does: a restart need not wait for old connections to expire.
     sock.set_reuse_address(true)?;
     sock.set_reuse_port(true)?;
     sock.bind(&addr.into())?;
-    sock.listen(BACKLOG)?;
+    sock.listen(backlog)?;
     Ok(sock.into())
 }
 
@@ -87,6 +98,7 @@ where
 mod tests {
     use std::cell::Cell;
     use std::future::pending;
+    use std::net::TcpStream;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -114,6 +126,23 @@ mod tests {
         let other = TcpListener::bind(LOCALHOST).unwrap(); // without `SO_REUSEPORT`
         let err = bind(other.local_addr().unwrap(), NonZeroUsize::MIN).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn a_full_backlog_makes_clients_wait() {
+        let connects = |backlog| {
+            let addr = LOCALHOST.parse().unwrap();
+            let listeners = bind_with(addr, NonZeroUsize::MIN, backlog).unwrap();
+            let addr = listeners[0].local_addr().unwrap();
+            // Nobody accepts them, so each takes a place.
+            let clients: Vec<_> = (0..20)
+                .map_while(|_| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok())
+                .collect();
+            clients.len()
+        };
+        // macOS connects them all the same.
+        assert!(connects(1) < 20 || !cfg!(target_os = "linux"));
+        assert_eq!(connects(BACKLOG), 20);
     }
 
     #[test]

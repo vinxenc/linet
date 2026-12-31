@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::future::{pending, poll_fn};
 use std::io::{self, ErrorKind};
 use std::mem;
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +10,9 @@ use std::task::{Context, Poll as TaskPoll, Wake, Waker};
 use std::time::Duration;
 
 use linet_core::{GenSlab, Handle};
-use linet_io::{ConnectionHandler, Readiness, Watermarks};
+use linet_io::{
+    AcceptPolicy, Admit, ConnectionHandler, IoContext, Readiness, Watermarks, WorkerStats,
+};
 use mio::event::Event;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
@@ -90,12 +93,12 @@ impl Wake for ConnWaker {
     }
 }
 
-struct Worker<F> {
+struct Worker<P, F> {
     /// `None` once the server stops: then `run` ends with the last connection.
     listener: Option<TcpListener>,
     /// Clients may be waiting: `accept` has not answered `WouldBlock` since the last event.
     can_accept: bool,
-    /// Accepting failed; the entry of `LISTENER` in `timers` ends the pause.
+    /// Accepting failed, or `policy` wants a pause; the entry of `LISTENER` in `timers` ends it.
     accept_paused: bool,
     registry: Registry,
     conns: GenSlab<Slot>,
@@ -110,6 +113,8 @@ struct Worker<F> {
     start: Instant,
     rbuf: Box<[u8]>,
     wm: Watermarks,
+    stats: WorkerStats,
+    policy: P,
     new_handler: F,
 }
 
@@ -152,9 +157,29 @@ pub async fn serve_until<F>(
 where
     F: FnMut() -> Box<dyn ConnectionHandler>,
 {
+    serve_with(listener, wm, (), new_handler, stop, grace).await
+}
+
+/// Like [`serve_until`], with a `policy` that decides about each new client, and is told when a
+/// connection ends. For a server that never stops, `stop` is [`pending()`].
+///
+/// # Panics
+/// If called outside a tokio runtime with I/O and time enabled.
+pub async fn serve_with<P, F>(
+    listener: std::net::TcpListener,
+    wm: Watermarks,
+    policy: P,
+    new_handler: F,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> io::Result<()>
+where
+    P: AcceptPolicy,
+    F: FnMut() -> Box<dyn ConnectionHandler>,
+{
     // Panics now if the runtime has no timer, not at the first deadline hours later.
     drop(tokio::time::sleep(Duration::ZERO));
-    let (mut worker, poll) = Worker::new(listener, wm, new_handler)?;
+    let (mut worker, poll) = Worker::new(listener, wm, policy, new_handler)?;
     let mut poll = watch(poll)?;
     {
         let mut stop = pin!(stop);
@@ -183,11 +208,12 @@ fn watch(poll: Poll) -> io::Result<AsyncFd<Poll>> {
     Ok(fd)
 }
 
-impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
+impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
     /// A worker without connections, and the `Poll` that watches its listener.
     fn new(
         listener: std::net::TcpListener,
         wm: Watermarks,
+        policy: P,
         new_handler: F,
     ) -> io::Result<(Self, Poll)> {
         listener.set_nonblocking(true)?;
@@ -209,6 +235,8 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
             start: Instant::now(),
             rbuf: vec![0; READ_BUF].into(),
             wm,
+            stats: WorkerStats::default(),
+            policy,
             new_handler,
         };
         Ok((worker, poll))
@@ -368,7 +396,7 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                 return;
             };
             match listener.accept() {
-                Ok((sock, _)) => self.open(sock),
+                Ok((sock, peer)) => self.admit(sock, peer),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => self.can_accept = false,
                 // Only this client is gone; others may be waiting behind it.
                 Err(e)
@@ -378,21 +406,40 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                     ) => {}
                 // Out of file descriptors, usually. No event will come for the clients that
                 // are already waiting, so try again later.
-                Err(_) => {
-                    self.can_accept = false;
-                    self.accept_paused = true;
-                    let listener = Handle::from_token(LISTENER.0);
-                    self.timers.insert(listener, ACCEPT_RETRY);
-                }
+                Err(_) => self.pause_accept(ACCEPT_RETRY),
             }
         }
     }
 
-    fn open(&mut self, sock: TcpStream) {
+    fn pause_accept(&mut self, time: Duration) {
+        self.can_accept = false;
+        self.accept_paused = true;
+        // `DelayQueue` panics if it is too long.
+        let time = time.min(Duration::from_millis(MAX_TIMEOUT.into()));
+        self.timers.insert(Handle::from_token(LISTENER.0), time);
+    }
+
+    /// Does what `policy` decides about a new client.
+    fn admit(&mut self, sock: TcpStream, peer: SocketAddr) {
+        self.stats.accepted += 1;
+        let handler = match self.policy.on_accept(peer, &self.stats) {
+            Admit::Accept => (self.new_handler)(),
+            Admit::Close => return,
+            Admit::Respond(answer) => Box::new(Refusal(answer)),
+            Admit::Pause(time) => {
+                self.pause_accept(time);
+                (self.new_handler)()
+            }
+        };
+        self.open(sock, handler);
+    }
+
+    fn open(&mut self, sock: TcpStream, handler: Box<dyn ConnectionHandler>) {
+        self.stats.open += 1;
         let _ = sock.set_nodelay(true); // only a latency hint
         let handle = self.conns.insert(Slot {
             conn: Conn::new(sock),
-            handler: (self.new_handler)(),
+            handler,
             watching_write: false,
             queued: false,
             lingering: false,
@@ -549,7 +596,26 @@ impl<F: FnMut() -> Box<dyn ConnectionHandler>> Worker<F> {
                 self.timers.remove(entry);
             }
             slot.handler.on_close();
+            self.stats.open -= 1;
+            self.policy.on_close(&self.stats);
         }
+    }
+}
+
+/// Answers a client that `AcceptPolicy` does not want. Not just a write and a close: that could
+/// reset the connection before the client has read the answer.
+struct Refusal(&'static [u8]);
+
+impl ConnectionHandler for Refusal {
+    fn on_open(&mut self, io: &mut dyn IoContext) {
+        io.write(self.0);
+        io.shutdown();
+    }
+
+    fn on_data(&mut self, _io: &mut dyn IoContext) {} // never, after `shutdown`
+
+    fn on_timeout(&mut self, io: &mut dyn IoContext) {
+        io.stop();
     }
 }
 
@@ -613,12 +679,10 @@ fn readiness(event: &Event) -> Readiness {
 mod tests {
     use std::cell::Cell;
     use std::io::{Read, Write};
-    use std::net::SocketAddr;
     use std::rc::Rc;
     use std::task::Waker;
     use std::thread;
 
-    use linet_io::IoContext;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream as Client;
     use tokio::time::{Instant, sleep, timeout};
@@ -787,7 +851,7 @@ mod tests {
         client.set_read_timeout(Some(limit)).unwrap();
         let new_handler = || Box::new(Drained(0)) as Box<dyn ConnectionHandler>;
         let (mut worker, mut poll) =
-            Worker::new(listener, Watermarks::default(), new_handler).unwrap();
+            Worker::new(listener, Watermarks::default(), (), new_handler).unwrap();
         let mut events = Events::with_capacity(EVENTS_CAP);
         let deadline = Instant::now() + limit;
         while worker.conns.is_empty() {
@@ -984,7 +1048,7 @@ mod tests {
                 }) as Box<dyn ConnectionHandler>
             };
             let (mut worker, mut poll) =
-                Worker::new(listener, Watermarks::default(), new_handler).unwrap();
+                Worker::new(listener, Watermarks::default(), (), new_handler).unwrap();
             let mut events = Events::with_capacity(EVENTS_CAP);
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut accepted = false;
@@ -1028,7 +1092,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let new_handler = || Box::new(Echo::default()) as Box<dyn ConnectionHandler>;
         let (mut worker, mut poll) =
-            Worker::new(listener, Watermarks::default(), new_handler).unwrap();
+            Worker::new(listener, Watermarks::default(), (), new_handler).unwrap();
         worker.listener = None;
         worker.can_accept = true; // as `collect` does when the pause is over
         let mut events = Events::with_capacity(EVENTS_CAP);
@@ -1146,7 +1210,7 @@ mod tests {
             client // open until the end: a hang-up would be an event
         });
         let got = Rc::new(Cell::new(0));
-        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), || {
+        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), (), || {
             Box::new(Count(got.clone())) as Box<dyn ConnectionHandler>
         })
         .unwrap();
@@ -1171,7 +1235,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let accepted = Cell::new(0);
-        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), || {
+        let (mut worker, mut poll) = Worker::new(listener, Watermarks::default(), (), || {
             accepted.set(accepted.get() + 1);
             Box::new(Echo::default()) as Box<dyn ConnectionHandler>
         })
@@ -1218,11 +1282,11 @@ mod tests {
                 let (sock, _) = listener.accept().unwrap();
                 sock.set_nonblocking(true).unwrap();
                 let timed = Timed::default();
-                let (mut worker, _poll) = Worker::new(listener, Watermarks::default(), || {
+                let (mut worker, _poll) = Worker::new(listener, Watermarks::default(), (), || {
                     Box::new(timed.clone()) as Box<dyn ConnectionHandler>
                 })
                 .unwrap();
-                worker.open(TcpStream::from_std(sock));
+                worker.admit(TcpStream::from_std(sock), ([127, 0, 0, 1], 0).into());
                 let handle = Handle {
                     key: 0,
                     generation: 0,
@@ -1610,7 +1674,7 @@ mod tests {
     #[tokio::test]
     async fn waking_many_times_counts_once_until_the_worker_has_seen_it() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let (mut worker, _poll) = Worker::new(listener, Watermarks::default(), || {
+        let (mut worker, _poll) = Worker::new(listener, Watermarks::default(), (), || {
             Box::new(Echo::default()) as Box<dyn ConnectionHandler>
         })
         .unwrap();
@@ -1641,5 +1705,103 @@ mod tests {
             other.read_exact(&mut got).await.unwrap();
         })
         .await;
+    }
+
+    /// Refuses, closes or accepts by the number of the client. Keeps the last stats, and counts
+    /// the calls of `on_close`.
+    struct Picky(Rc<Cell<(WorkerStats, usize)>>);
+
+    impl AcceptPolicy for Picky {
+        fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit {
+            assert!(peer.ip().is_loopback());
+            self.0.set((*stats, self.0.get().1));
+            match stats.accepted {
+                1 => Admit::Accept,
+                2 => Admit::Close,
+                3 => Admit::Respond(b"full"),
+                _ => Admit::Pause(Duration::MAX),
+            }
+        }
+
+        fn on_close(&mut self, stats: &WorkerStats) {
+            self.0.set((*stats, self.0.get().1 + 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_decides_about_each_client() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, echo) = (Rc::new(Cell::default()), Echo::default());
+        let server = serve_with(
+            listener,
+            Watermarks::default(),
+            Picky(seen.clone()),
+            || Box::new(echo.clone()),
+            pending(),
+            Duration::ZERO,
+        );
+        let stats = |open, accepted, closed| (WorkerStats { open, accepted }, closed);
+        let clients = async {
+            let mut first = connect_and_echo(addr).await;
+            assert_eq!(seen.get(), stats(0, 1, 0));
+            let mut closed = Client::connect(addr).await.unwrap();
+            assert_eq!(closed.read(&mut [0; 8]).await.unwrap(), 0);
+            assert_eq!(seen.get(), stats(1, 2, 0)); // no `on_close` for it
+            let mut refused = Client::connect(addr).await.unwrap();
+            refused.write_all(b"a request").await.unwrap(); // must not reset the answer
+            assert_eq!(read_all(&mut refused).await, b"full");
+            drop(refused);
+            while seen.get() != stats(1, 3, 1) {
+                sleep(Duration::from_millis(1)).await;
+            }
+            // Accepted itself, but nobody after it. The open connections go on.
+            let _last = connect_and_echo(addr).await;
+            assert_eq!(seen.get(), stats(1, 4, 1));
+            let mut waiting = Client::connect(addr).await.unwrap();
+            waiting.write_all(b"x").await.unwrap();
+            let answer = timeout(Duration::from_millis(100), waiting.read_u8()).await;
+            assert!(answer.is_err(), "accepted during the pause");
+            echo_once(&mut first, b"after").await;
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), clients) => out.expect("client is stuck"),
+        }
+    }
+
+    /// Pauses after each client.
+    struct Slow(Duration);
+
+    impl AcceptPolicy for Slow {
+        fn on_accept(&mut self, _peer: SocketAddr, _stats: &WorkerStats) -> Admit {
+            Admit::Pause(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_that_wait_during_a_pause_are_accepted_after_it() {
+        const PAUSE: Duration = Duration::from_millis(50);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let echo = Echo::default();
+        let new_handler = || Box::new(echo.clone()) as Box<dyn ConnectionHandler>;
+        let wm = Watermarks::default();
+        let server = serve_with(listener, wm, Slow(PAUSE), new_handler, pending(), PAUSE);
+        let clients = async {
+            let start = Instant::now();
+            let mut clients = Vec::new();
+            for _ in 0..3 {
+                clients.push(Client::connect(addr).await.unwrap()); // no event after the pause
+            }
+            for c in &mut clients {
+                echo_once(c, b"hi").await;
+            }
+            assert!(start.elapsed() >= PAUSE * 2);
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), clients) => out.expect("client is stuck"),
+        }
     }
 }

@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 linet-http = { path = "../http" }
+linet-io = { path = "../io" }
 # Why: docs/adr/0009-validator.md
 validator = "0.21"
 
@@ -16,11 +17,16 @@ validator = "0.21"
 name = "auth"
 path = "../examples/auth.rs"
 
+[[example]]
+name = "metrics"
+path = "../examples/metrics.rs"
+
 [dev-dependencies]
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
-linet-io = { path = "../io" }
 linet-rt-tokio = { path = "../rt-tokio" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.55", features = ["macros", "rt", "time"] }
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt", "time"] }
+# For the README: a span for each request.
+tracing = "0.1"
 validator = { version = "0.21", features = ["derive"] }
