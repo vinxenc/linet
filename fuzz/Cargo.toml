@@ -13,6 +13,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 linet-h1 = { path = "../proto/h1" }
+linet-http = { path = "../http" }
+linet-io = { path = "../io" }
+tokio = { version = "1.55", features = ["rt"] }
 
 [[bin]]
 name = "h1_head"
@@ -24,6 +27,13 @@ bench = false
 [[bin]]
 name = "h1_chunked"
 path = "fuzz_targets/h1_chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h1_connection"
+path = "fuzz_targets/h1_connection.rs"
 test = false
 doc = false
 bench = false

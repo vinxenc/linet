@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::message::{FORM, Headers};
 use crate::middleware::{Answer, Endpoint, Layer, endpoint, layer, stack, sync_layer};
 use crate::route_table::ALL;
-use crate::{Body, BodyWriter, Flow, HttpError, Locals, Next, Request, Response, RouteTable};
+use crate::{
+    Body, BodyWriter, Config, Flow, Http1, HttpError, Locals, Next, Request, Response, RouteTable,
+};
 
 /// An application in the style of Express: handlers by method and path, and the state they
 /// share. Create one per worker, so that the state needs no lock.
@@ -42,11 +44,16 @@ use crate::{Body, BodyWriter, Flow, HttpError, Locals, Next, Request, Response, 
 /// A handler returns the [`Sent`] of its answer, or a `Result` with it: see [`HttpError`].
 pub struct App<S = ()> {
     state: S,
-    routes: RouteTable<Endpoint<S>>,
+    routes: RouteTable<Route<S>>,
+    /// At least one route is for an upload.
+    uploads: bool,
     /// In front of all routes.
     layers: Vec<Layer<S>>,
     on_error: Box<dyn Fn(HttpError, Res) -> Sent>,
 }
+
+/// The handler of a route with its middleware, and whether it reads the body while that arrives.
+type Route<S> = (Endpoint<S>, bool);
 
 impl App {
     pub fn new() -> Self {
@@ -97,6 +104,7 @@ impl<S: 'static> App<S> {
         Self {
             state,
             routes: RouteTable::default(),
+            uploads: false,
             layers: Vec::new(),
             on_error: Box::new(HttpError::answer),
         }
@@ -152,8 +160,9 @@ impl<S: 'static> App<S> {
     /// # Panics
     /// If a path is not valid with the prefix, or conflicts with an earlier one for its method.
     pub fn use_path(&mut self, prefix: &str, router: Router<S>) {
-        for (method, path, endpoint) in router.routes {
-            self.routes.add(&method, &join(prefix, &path), endpoint);
+        for (method, path, route) in router.routes {
+            self.uploads |= route.1;
+            self.routes.add(&method, &join(prefix, &path), route);
         }
     }
 
@@ -196,31 +205,99 @@ impl<S: 'static> App<S> {
         H: Fn(Req<S>, Res) -> Fut + 'static,
         Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
     {
-        self.routes.add(method, path, endpoint(handler));
+        self.routes.add(method, path, (endpoint(handler), false));
+    }
+
+    /// [`on`](Self::on) for a handler that reads the body while it arrives, with [`Req::read_body`].
+    /// So a large body need not fit into memory, and a request can be refused before its body is sent.
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// app.on_upload("PUT", "/size", async |mut req, res| {
+    ///     let mut size = 0;
+    ///     while let Some(part) = req.read_body().await? {
+    ///         size += part.len();
+    ///         if size > 1_000_000_000 {
+    ///             return Ok(res.status(413).send("too long"));
+    ///         }
+    ///     }
+    ///     Ok(res.send(size.to_string()))
+    /// });
+    /// let http = app.into_http1(linet_http::Config::default());
+    /// ```
+    ///
+    /// - The app needs [`into_http1`](Self::into_http1) instead of [`into_handler`](Self::into_handler).
+    /// - [`Config::max_body`] does not count: the handler has to limit what it takes.
+    /// - Middleware runs before the body is there too. It and the handler cannot use [`Request::body`],
+    ///   nor what needs it, such as [`Req::json`]: that panics.
+    /// - [`Config::body_timeout`] is for each part, not for the whole body, and
+    ///   [`Config::handler_timeout`] starts again with each part. So a slow client can take as long as it
+    ///   likes, unless the handler has a limit of its own, e.g. `tokio::time::timeout`.
+    /// - An answer before the end of the body closes the connection after it.
+    ///
+    /// # Panics
+    /// As for `on`.
+    pub fn on_upload<H, Fut>(&mut self, method: &str, path: &str, handler: H)
+    where
+        H: Fn(Req<S>, Res) -> Fut + 'static,
+        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+    {
+        self.uploads = true;
+        self.routes.add(method, path, (endpoint(handler), true));
+    }
+
+    /// HTTP/1.1 for this app. Also with routes for uploads, which [`Http1::new`] cannot see.
+    pub fn into_http1(
+        self,
+        config: Config,
+    ) -> Http1<impl Fn(Request) -> Responding<S>, Responding<S>> {
+        let uploads = self.uploads;
+        let (app, respond) = self.responder();
+        if !uploads {
+            return Http1::with_config(config, respond);
+        }
+        let is_upload = move |request: &Request| {
+            let route = app.routes.find(request.method(), request.path());
+            route.is_some_and(|((_, upload), _)| *upload)
+        };
+        Http1::with_uploads(config, is_upload, respond)
     }
 
     /// The function that [`Http1`](crate::Http1) calls for each request.
-    pub fn into_handler(mut self) -> impl Fn(Request) -> Responding<S> {
+    ///
+    /// # Panics
+    /// If the app has a route for an [upload](Self::on_upload): that needs
+    /// [`into_http1`](Self::into_http1).
+    pub fn into_handler(self) -> impl Fn(Request) -> Responding<S> {
+        assert!(!self.uploads, "an app with uploads needs `into_http1`");
+        self.responder().1
+    }
+
+    fn responder(mut self) -> (Rc<Self>, impl Fn(Request) -> Responding<S>) {
         let first = stack(&mem::take(&mut self.layers), Rc::new(route));
         let app = Rc::new(self);
-        move |request| {
-            let req = Req {
-                request,
-                app: app.clone(),
-                locals: Locals::default(),
-            };
-            Responding {
-                answer: first(req, Res::new(Headers::default())),
-                app: app.clone(),
+        let respond = {
+            let app = app.clone();
+            move |request| {
+                let req = Req {
+                    request,
+                    app: app.clone(),
+                    locals: Locals::default(),
+                };
+                Responding {
+                    answer: first(req, Res::new(Headers::default())),
+                    app: app.clone(),
+                }
             }
-        }
+        };
+        (app, respond)
     }
 }
 
 /// Calls the handler for a request, with the middleware of its own.
 fn route<S>(req: Req<S>, res: Res) -> Answer {
     let found = req.app.routes.find(req.method(), req.path());
-    match found.map(|(endpoint, _)| endpoint.clone()) {
+    match found.map(|((endpoint, _), _)| endpoint.clone()) {
         Some(endpoint) => endpoint(req, res),
         None => Box::pin(ready(Ok(res.status(404).send("Not Found")))),
     }
@@ -280,7 +357,7 @@ impl<S> Future for Responding<S> {
 /// If its handlers use the state of the app, name its type: `Router::<State>::new()`.
 pub struct Router<S = ()> {
     /// Method, path, and the handler with its middleware.
-    routes: Vec<(String, String, Endpoint<S>)>,
+    routes: Vec<(String, String, Route<S>)>,
     layers: Vec<Layer<S>>,
 }
 
@@ -322,8 +399,8 @@ impl<S: 'static> Router<S> {
     /// # Panics
     /// If `prefix` does not start with `/`.
     pub fn use_path(&mut self, prefix: &str, router: Self) {
-        for (method, path, endpoint) in router.routes {
-            self.add(&method, join(prefix, &path), endpoint);
+        for (method, path, route) in router.routes {
+            self.add(&method, join(prefix, &path), route);
         }
     }
 
@@ -340,12 +417,24 @@ impl<S: 'static> Router<S> {
         H: Fn(Req<S>, Res) -> Fut + 'static,
         Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
     {
-        self.add(method, join("", path), endpoint(handler));
+        self.add(method, join("", path), (endpoint(handler), false));
     }
 
-    fn add(&mut self, method: &str, path: String, endpoint: Endpoint<S>) {
-        let endpoint = stack(&self.layers, endpoint);
-        self.routes.push((method.to_owned(), path, endpoint));
+    /// [`App::on_upload`] for a route of this router.
+    ///
+    /// # Panics
+    /// As for [`on`](Self::on).
+    pub fn on_upload<H, Fut>(&mut self, method: &str, path: &str, handler: H)
+    where
+        H: Fn(Req<S>, Res) -> Fut + 'static,
+        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+    {
+        self.add(method, join("", path), (endpoint(handler), true));
+    }
+
+    fn add(&mut self, method: &str, path: String, (endpoint, upload): Route<S>) {
+        let route = (stack(&self.layers, endpoint), upload);
+        self.routes.push((method.to_owned(), path, route));
     }
 }
 
@@ -466,6 +555,14 @@ impl<S> Req<S> {
         let form =
             form.ok_or_else(|| HttpError::new(415, format!("the Content-Type must be {FORM}")))?;
         from_form(form, "form")
+    }
+
+    /// The next part of the body: see [`Request::read_body`].
+    ///
+    /// # Errors
+    /// 408 or 400 if the rest will not come.
+    pub async fn read_body(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        self.request.read_body().await
     }
 
     pub fn state(&self) -> &S {
@@ -598,6 +695,19 @@ impl Res {
             status: self.status,
             headers: self.headers,
             ..Response::stream(write)
+        })
+    }
+
+    /// [`stream`](Self::stream) with a `Content-Length`: see [`Response::stream_sized`]. `write` must write
+    /// exactly `length` bytes.
+    pub fn stream_sized<F>(self, length: u64, write: F) -> Sent
+    where
+        F: AsyncFnOnce(&mut BodyWriter) -> Result<(), HttpError> + 'static,
+    {
+        Sent(Response {
+            status: self.status,
+            headers: self.headers,
+            ..Response::stream_sized(length, write)
         })
     }
 
@@ -1364,5 +1474,36 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(answer(&app, "GET", "/").1, expected);
         }
+    }
+
+    #[test]
+    fn only_routes_for_uploads_get_a_request_without_its_body() {
+        let mut app = App::new();
+        app.post("/a", async |req, res| {
+            res.send(req.body().len().to_string())
+        });
+        let mut router = Router::new();
+        router.on_upload("POST", "/:id", async |mut req, res| {
+            let part = req.read_body().await?.unwrap_or_default();
+            Ok(res.send(format!("{:?} {}", req.param("id"), part.len())))
+        });
+        let mut outer = Router::new();
+        outer.use_path("/c", router);
+        app.use_path("/b", outer);
+        let (app, respond) = app.responder();
+        let uploads = |method, path| app.routes.find(method, path).is_some_and(|(r, _)| r.1);
+        assert!(uploads("POST", "/b/c/1") && app.uploads);
+        assert!(!uploads("POST", "/a") && !uploads("GET", "/b/c/1") && !uploads("POST", "/d"));
+        // One that has come as a whole.
+        let (_, text) = answer(&respond, "POST", "/b/c/1");
+        assert_eq!(text, "text/plain: Some(\"1\") 4");
+    }
+
+    #[test]
+    #[should_panic(expected = "needs `into_http1`")]
+    fn an_app_with_uploads_is_no_plain_function() {
+        let mut app = App::new();
+        app.on_upload("PUT", "/", async |_, res| res.end());
+        let _ = app.into_handler();
     }
 }

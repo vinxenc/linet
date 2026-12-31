@@ -499,3 +499,68 @@ fn an_upgraded_connection_speaks_another_protocol() {
     client.read_to_string(&mut answer).unwrap();
     assert!(answer.ends_with("\r\n\r\nALL"), "{answer}");
 }
+
+#[test]
+fn uploads_larger_than_any_limit_arrive_whole() {
+    const PART: usize = 1_000_000;
+    let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    thread::spawn(move || {
+        run(listeners, |listener| async move {
+            let mut app = App::new();
+            app.on_upload("PUT", "/sum", async |mut req, res| {
+                let (mut size, mut sum, mut largest) = (0, 0, 0);
+                while let Some(part) = req.read_body().await? {
+                    size += part.len();
+                    sum += part.iter().map(|&b| u64::from(b)).sum::<u64>();
+                    largest = part.len().max(largest);
+                    // Slower than the client, and not in the way of the event loop.
+                    tokio::task::spawn_blocking(|| ()).await?;
+                }
+                assert!(largest <= 32 * 1024);
+                Ok(res.send(format!("{size} {sum}")))
+            });
+            app.post("/", async |req, res| res.send(req.body().len().to_string()));
+            let http = app.into_http1(Config::default());
+            serve(listener, Watermarks::default(), || http.handler()).await
+        })
+    });
+    let part: Vec<u8> = (0..PART).map(|i| (i % 251) as u8).collect();
+    let sum: u64 = 20 * part.iter().map(|&b| u64::from(b)).sum::<u64>();
+    let mut client = connect(addr);
+    let head = "PUT /sum HTTP/1.1\r\nHost: a\r\n";
+    for chunked in [false, true] {
+        let framing = match chunked {
+            true => "Transfer-Encoding: chunked".to_owned(),
+            false => format!("Content-Length: {}", 20 * PART),
+        };
+        write!(client, "{head}{framing}\r\n\r\n").unwrap();
+        for _ in 0..20 {
+            if chunked {
+                write!(client, "{PART:x}\r\n").unwrap();
+            }
+            client.write_all(&part).unwrap();
+            if chunked {
+                client.write_all(b"\r\n").unwrap();
+            }
+        }
+        if chunked {
+            client.write_all(b"0\r\n\r\n").unwrap();
+        }
+        let (_, body) = read_response(&mut client); // on the same connection
+        assert_eq!(body, format!("{} {sum}", 20 * PART));
+    }
+    // The other routes are as before.
+    write!(
+        client,
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc"
+    )
+    .unwrap();
+    assert_eq!(read_response(&mut client).1, "3");
+    write!(
+        client,
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n"
+    )
+    .unwrap();
+    assert!(read_response(&mut client).0.starts_with("HTTP/1.1 413 "));
+}

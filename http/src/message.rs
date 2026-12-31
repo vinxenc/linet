@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::mem;
 use std::range::Range;
 
 use linet_core::header::{
@@ -8,6 +9,7 @@ use linet_core::{HeaderName, HeaderValue, StatusCode};
 use linet_h1::Head;
 use linet_io::ConnectionHandler;
 
+use crate::body::Arriving;
 use crate::{Body, BodyStream, BodyWriter, HttpError};
 
 /// The type of the body that an HTML form sends, unless it has files.
@@ -19,7 +21,8 @@ fn find<'a>(form: &'a [u8], name: &str) -> Option<Cow<'a, str>> {
     pairs.find(|(key, _)| key == name).map(|(_, value)| value)
 }
 
-/// A complete request. It owns its bytes, so a handler can keep it for as long as it needs.
+/// A request. It owns its bytes, so a handler can keep it for as long as it needs. It is complete,
+/// except for a handler that reads the body while it arrives: see [`read_body`](Self::read_body).
 pub struct Request {
     /// The bytes of the head as they came. The ranges are places in it.
     pub(crate) head: Vec<u8>,
@@ -29,6 +32,8 @@ pub struct Request {
     /// is read takes as long as parsing it.
     headers: Vec<(Range<usize>, Range<usize>)>,
     pub(crate) body: Vec<u8>,
+    /// In place of `body`, if the handler reads it while it arrives.
+    pub(crate) arriving: Option<Arriving>,
 }
 
 impl Request {
@@ -45,6 +50,7 @@ impl Request {
                 .collect(),
             head: bytes.to_vec(),
             body: body.to_vec(),
+            arriving: None,
         }
     }
 
@@ -148,8 +154,27 @@ impl Request {
     }
 
     /// Empty if the request has none.
+    ///
+    /// # Panics
+    /// If the body is still arriving, as for a route of [`App::on_upload`](crate::App::on_upload):
+    /// that needs [`read_body`](Self::read_body).
     pub fn body(&self) -> &[u8] {
+        assert!(self.arriving.is_none(), "the body is still arriving");
         &self.body
+    }
+
+    /// The next part of the body, `None` after the last one. Waits until the client has sent more,
+    /// if this is the request of an [upload](crate::App::on_upload). For all others, the only part
+    /// is the whole body, and [`body`](Self::body) is empty after that.
+    ///
+    /// # Errors
+    /// If the rest will not come: 408 if the client sends nothing for too long, 400 if it stops in
+    /// the middle or the chunks are not valid.
+    pub async fn read_body(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        match &self.arriving {
+            Some(arriving) => arriving.read().await,
+            None => Ok(Some(mem::take(&mut self.body)).filter(|body| !body.is_empty())),
+        }
     }
 }
 
@@ -197,8 +222,23 @@ impl Response {
         Self {
             status: StatusCode::OK,
             content_type: "application/octet-stream",
-            body: Body::Stream(BodyStream::new(write)),
+            body: Body::Stream(BodyStream::new(None, write)),
             headers: Headers::default(),
+        }
+    }
+
+    /// [`stream`](Self::stream) with a `Content-Length`, so that the client knows how much is still to
+    /// come, and also an HTTP/1.0 client sees if something is missing.
+    ///
+    /// `write` must write exactly `length` bytes. If it wants to write more, those are left out; in that
+    /// case and if it writes less, the connection is closed.
+    pub fn stream_sized<F>(length: u64, write: F) -> Self
+    where
+        F: AsyncFnOnce(&mut BodyWriter) -> Result<(), HttpError> + 'static,
+    {
+        Self {
+            body: Body::Stream(BodyStream::new(Some(length), write)),
+            ..Self::stream(async |_| Ok(()))
         }
     }
 
