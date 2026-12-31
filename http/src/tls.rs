@@ -4,7 +4,6 @@
 //! queue, its timeouts and the slow close work as without TLS. This is the only file that calls
 //! rustls: version 0.24 replaces the API used here. See `docs/adr/0011-rustls.md`.
 
-use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::path::Path;
@@ -17,8 +16,7 @@ use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert, UnbufferedServerConnection};
-use rustls::sign::CertifiedKey;
+use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{
     ConnectionState, EncodeError, EncryptError, InsufficientSizeError, UnbufferedStatus,
 };
@@ -30,7 +28,7 @@ const CHUNK: usize = 64 * 1024;
 /// Room for what TLS adds to a `CHUNK`. Only a guess: rustls says if it needs more.
 const OVERHEAD: usize = 256;
 
-/// The certificates and settings of an HTTPS server. Cheap to clone.
+/// The certificate and settings of an HTTPS server. Cheap to clone.
 ///
 /// Make one for all workers, not one each: they share the keys of the session tickets, so a client
 /// can resume its session with any of them.
@@ -54,38 +52,19 @@ pub struct Tls {
 impl Tls {
     /// Reads the certificate, followed by those that lead to its root, and its private key.
     pub fn from_pem_files(cert: impl AsRef<Path>, key: impl AsRef<Path>) -> io::Result<Self> {
-        Self::from_pem_pairs([(cert, key)])
-    }
-
-    /// Like [`from_pem_files`](Self::from_pem_files), for several certificates, each with its key.
-    ///
-    /// A client gets the one for the name that it asks for (SNI). The names are those in the
-    /// certificates (`subjectAltName`). An exact name wins over a wildcard like `*.example.com`, and
-    /// for the same name the first certificate wins. The first of all is also for clients that ask
-    /// for another name or for none.
-    ///
-    /// ```no_run
-    /// # use linet_http::Tls;
-    /// let tls = Tls::from_pem_pairs([
-    ///     ("example.com.pem", "example.com.key"),
-    ///     ("example.org.pem", "example.org.key"),
-    /// ])?;
-    /// # std::io::Result::Ok(())
-    /// ```
-    pub fn from_pem_pairs<C: AsRef<Path>, K: AsRef<Path>>(
-        files: impl IntoIterator<Item = (C, K)>,
-    ) -> io::Result<Self> {
-        let provider = aws_lc_rs::default_provider();
-        let read = |(cert, key): (C, K)| {
-            let (cert, key) = (cert.as_ref(), key.as_ref());
-            let certs = CertificateDer::pem_file_iter(cert)
-                .and_then(Iterator::collect)
-                .map_err(|e| in_file(cert, e))?;
-            let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| in_file(key, e))?;
-            CertifiedKey::from_der(certs, key_der, &provider).map_err(|e| in_file(cert, e))
-        };
-        let certs = files.into_iter().map(read).collect::<io::Result<_>>()?;
-        Self::new(config(certs)?).map_err(io::Error::other)
+        let certs = CertificateDer::pem_file_iter(cert)
+            .and_then(Iterator::collect)
+            .map_err(io::Error::other)?;
+        let key = PrivateKeyDer::from_pem_file(key).map_err(io::Error::other)?;
+        // The provider by name: the default of the process may be missing, or not clear.
+        ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .and_then(|config| config.with_no_client_auth().with_single_cert(certs, key))
+            .and_then(|mut config| {
+                config.ticketer = aws_lc_rs::Ticketer::new()?;
+                Self::new(config)
+            })
+            .map_err(io::Error::other)
     }
 
     /// For settings of your own, made with [`rustls`](crate::rustls).
@@ -93,8 +72,8 @@ impl Tls {
     /// Two of them are always replaced. ALPN offers only `http/1.1`. Early data is off, because an
     /// attacker can send it again.
     ///
-    /// Session tickets are off in a new `ServerConfig`: `ticketer` turns them on. Without them the
-    /// server remembers only the last sessions, 256 if `session_storage` does not say otherwise.
+    /// Session tickets are off in a new `ServerConfig`: `ticketer` turns them on. For several
+    /// certificates give it a `cert_resolver`, e.g. `ResolvesServerCertUsingSni` of rustls.
     ///
     /// # Errors
     /// If rustls does not accept the `max_fragment_size`.
@@ -128,64 +107,6 @@ impl Tls {
                 failed: false,
             },
         })
-    }
-}
-
-fn in_file(path: &Path, error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(format!("{}: {error}", path.display()))
-}
-
-/// The settings for these certificates, with session tickets.
-fn config(certs: Vec<CertifiedKey>) -> io::Result<ServerConfig> {
-    // The provider by name: the default of the process may be missing, or not clear.
-    let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(ByName::new(certs)?));
-    config.ticketer = aws_lc_rs::Ticketer::new().map_err(io::Error::other)?;
-    Ok(config)
-}
-
-/// Finds the certificate for the name that a client asks for.
-#[derive(Debug)]
-struct ByName {
-    /// Names in lower case, also wildcards as they are in the certificate: `*.example.com`.
-    names: HashMap<String, Arc<CertifiedKey>>,
-    first: Arc<CertifiedKey>,
-}
-
-impl ByName {
-    fn new(certs: Vec<CertifiedKey>) -> io::Result<Self> {
-        let certs: Vec<_> = certs.into_iter().map(Arc::new).collect();
-        let none = || io::Error::other("at least one certificate is needed");
-        let first = certs.first().ok_or_else(none)?.clone();
-        let mut names = HashMap::new();
-        for cert in &certs {
-            let der = cert.end_entity_cert().map_err(io::Error::other)?;
-            let parsed = webpki::EndEntityCert::try_from(der).map_err(io::Error::other)?;
-            // Only to choose one. If it is valid for the name is for the client to check.
-            for name in parsed.valid_dns_names() {
-                let name = name.to_ascii_lowercase();
-                names.entry(name).or_insert_with(|| cert.clone());
-            }
-        }
-        Ok(Self { names, first })
-    }
-
-    fn find(&self, name: &str) -> Option<&Arc<CertifiedKey>> {
-        self.names.get(name).or_else(|| {
-            let (_, parent) = name.split_once('.')?; // a wildcard is for exactly one label
-            self.names.get(&format!("*.{parent}"))
-        })
-    }
-}
-
-impl ResolvesServerCert for ByName {
-    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        // rustls has the name in lower case.
-        let found = hello.server_name().and_then(|name| self.find(name));
-        Some(found.unwrap_or(&self.first).clone())
     }
 }
 
@@ -669,24 +590,13 @@ mod tests {
         }
     }
 
-    /// A certificate for these names, signed by itself.
-    fn certified(names: &[&str]) -> CertifiedKey {
-        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
-        let made = rcgen::generate_simple_self_signed(names).unwrap();
-        let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
-        let cert = made.cert.der().clone();
-        CertifiedKey::from_der(vec![cert], key, &aws_lc_rs::default_provider()).unwrap()
-    }
-
-    /// The settings of a client that trusts these certificates.
+    /// The settings of a client that trusts this certificate.
     fn trusting(
-        certs: &[CertifiedKey],
+        cert: CertificateDer<'static>,
         version: &'static SupportedProtocolVersion,
     ) -> ClientConfig {
         let mut roots = RootCertStore::empty();
-        for cert in certs {
-            roots.add(cert.cert[0].clone()).unwrap();
-        }
+        roots.add(cert).unwrap();
         ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[version])
             .unwrap()
@@ -708,21 +618,30 @@ mod tests {
         }
 
         fn with(version: &'static SupportedProtocolVersion, alpn: &[&[u8]], hold: bool) -> Self {
-            let certs = vec![certified(&["localhost"])];
-            let mut client = trusting(&certs, version);
-            client.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
-            let tls = Tls::new(config(certs).unwrap()).unwrap();
-            Self::connect(&tls, &client.into(), "localhost", hold)
+            let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+            let cert = made.cert.der().clone();
+            let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
+            let provider = Arc::new(aws_lc_rs::default_provider());
+            let config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .unwrap();
+            let tls = Tls::new(config).unwrap();
+            let mut config = trusting(cert, version);
+            config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
+            Self::connect(&tls, config.into(), hold)
         }
 
-        fn connect(tls: &Tls, client: &Arc<ClientConfig>, name: &str, hold: bool) -> Self {
+        fn connect(tls: &Tls, config: Arc<ClientConfig>, hold: bool) -> Self {
             let log = Log::default();
             let mut server = tls.handler(Box::new(Echo {
                 log: log.clone(),
                 hold,
             }));
-            let name = name.to_owned().try_into().unwrap();
-            let client = ClientConnection::new(client.clone(), name).unwrap();
+            let name = "localhost".try_into().unwrap();
+            let client = ClientConnection::new(config, name).unwrap();
             let mut io = FakeIo::default();
             server.on_open(&mut io);
             Self {
@@ -981,76 +900,30 @@ mod tests {
     }
 
     #[test]
-    fn a_client_gets_the_certificate_for_the_name_it_asks_for() {
-        let names: [&[&str]; 4] = [
-            &["first.test"],
-            &["*.example.com"],
-            &["Shop.Example.com", "example.org"],
-            &["example.org"], // never used: the one before has the name too
-        ];
-        let certs = names.map(certified).to_vec();
-        let mut client = trusting(&certs, &TLS13);
-        client.resumption = rustls::client::Resumption::disabled();
-        let mut no_sni = client.clone();
-        no_sni.enable_sni = false;
-        let (client, no_sni) = (Arc::new(client), Arc::new(no_sni));
-        let tls = Tls::new(config(certs.clone()).unwrap()).unwrap();
-
-        for (client, name, index) in [
-            (&client, "first.test", 0),
-            (&client, "www.example.com", 1),
-            (&client, "shop.example.com", 2), // not the wildcard, which comes first
-            (&client, "SHOP.example.com", 2),
-            (&client, "example.org", 2),
-            (&no_sni, "first.test", 0),
-        ] {
-            let mut pair = Pair::connect(&tls, client, name, false);
-            assert_eq!(pair.send(b"hello"), b"hello", "{name}");
-            let got = pair.client.peer_certificates().unwrap();
-            assert_eq!(got, certs[index].cert, "{name}");
-        }
-        // The client refuses the first certificate, which it gets for all other names.
-        for name in ["other.test", "example.com", "a.b.example.com", "com"] {
-            let mut pair = Pair::connect(&tls, &client, name, false);
-            let error = pair.exchange(usize::MAX).unwrap_err();
-            assert!(error.to_string().contains("first.test"), "{name}: {error}");
-        }
-        assert!(config(Vec::new()).is_err(), "no certificate at all");
-    }
-
-    #[test]
-    fn a_ticket_resumes_a_session_that_the_server_has_not_kept() {
-        for version in [&TLS12, &TLS13] {
-            let certs = vec![certified(&["localhost"])];
-            let client = trusting(&certs, version).into();
-            let mut config = config(certs).unwrap();
-            config.session_storage = Arc::new(NoServerSessionStorage {});
-            let tls = Tls::new(config).unwrap();
-            for kind in [HandshakeKind::Full, HandshakeKind::Resumed] {
-                let mut pair = Pair::connect(&tls, &client, "localhost", false);
-                pair.client.writer().write_all(b"hello").unwrap();
-                assert_eq!(pair.exchange(1).unwrap(), b"hello");
-                assert_eq!(pair.client.handshake_kind(), Some(kind), "{version:?}");
-                pair.assert_log(&["open"]);
-            }
-        }
-    }
-
-    #[test]
-    fn files_that_cannot_be_used_are_an_error() {
+    fn sessions_are_resumed_by_tickets_and_bad_files_are_an_error() {
         let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
         let dir = std::env::temp_dir().join(format!("linet-tls-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert, made.cert.pem()).unwrap();
         std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
-        assert!(Tls::from_pem_files(&cert, &key).is_ok());
+        let mut tls = Tls::from_pem_files(&cert, &key).unwrap();
         assert!(Tls::from_pem_files(&key, &key).is_err(), "no certificate");
         assert!(Tls::from_pem_files(&cert, &cert).is_err(), "no key");
-        let error = Tls::from_pem_files(&cert, dir.join("none")).unwrap_err();
-        assert!(error.to_string().contains("none"), "{error}");
-        assert!(Tls::from_pem_pairs([(&cert, &key), (&cert, &key)]).is_ok());
-        assert!(Tls::from_pem_pairs([(&cert, &key), (&key, &key)]).is_err());
+        assert!(Tls::from_pem_files(&cert, dir.join("none")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // The server keeps no session, so only a ticket can resume one.
+        let config = Arc::get_mut(&mut tls.config).unwrap();
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        for version in [&TLS12, &TLS13] {
+            let client = Arc::new(trusting(made.cert.der().clone(), version));
+            for kind in [HandshakeKind::Full, HandshakeKind::Resumed] {
+                let mut pair = Pair::connect(&tls, client.clone(), false);
+                pair.client.writer().write_all(b"hello").unwrap();
+                assert_eq!(pair.exchange(1).unwrap(), b"hello");
+                assert_eq!(pair.client.handshake_kind(), Some(kind), "{version:?}");
+            }
+        }
     }
 }

@@ -339,9 +339,6 @@ run(listeners, move |listener| async move {
 })
 ```
 
-For several certificates there is `Tls::from_pem_pairs([("a.pem", "a.key"), ("b.pem", "b.key")])`. A client gets the one
-for the name it asks for (SNI), also by a wildcard, and else the first. The names are those in the certificates.
-
 It speaks TLS 1.2 and 1.3, and clients resume their sessions with tickets. `Tls::new` takes a `ServerConfig` of
 [rustls](https://docs.rs/rustls/0.23) for other settings, e.g. certificates for clients.
 [`examples/https.rs`](examples/https.rs) is a complete server, with the command that makes a certificate for tests.
@@ -368,8 +365,7 @@ It speaks TLS 1.2 and 1.3, and clients resume their sessions with tickets. `Tls:
   - [x] Validation, and an example with JWT
   - [x] Acceptance: [the Feed API](examples/feed-api) on this API
 - [ ] **M4** TLS and operations
-  - [x] HTTPS with one certificate
-  - [x] Several certificates (SNI), session tickets
+  - [x] HTTPS with one certificate, session tickets
   - [ ] Benchmark with and without TLS
   - [ ] Hooks for metrics and tracing
 - [ ] **M5** Hardening and release 0.1

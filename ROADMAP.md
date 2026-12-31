@@ -20,7 +20,7 @@ Status: 2026-12-31. The plan was exported from the Claude Doc
 
 ## 1. Where to resume
 
-**M3 is done** (framework API, Express style). **M4 has begun**: HTTPS works, with several certificates (SNI) and session
+**M3 is done** (framework API, Express style). **M4 has begun**: HTTPS works with one certificate and session
 tickets (`linet_http::Tls`). **Next:** a benchmark with and without TLS. The long p99 of the Feed API
 when Postgres is at its limit depends on how many connections share its CPUs, so `db.rs` stays as it is: see `benchmark/README.md`.
 
@@ -709,7 +709,8 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 
 - [ ] TLS with rustls (`docs/adr/0011-rustls.md`), as a handler around the one of HTTP, so `rt-tokio` does not change:
   - [x] HTTPS with one certificate, the unbuffered API, ALPN `http/1.1`: `Tls`, behind the feature `tls`.
-  - [x] SNI with multiple certificates (`Tls::from_pem_pairs`), also wildcards; session tickets.
+  - [x] Session tickets.
+  - [ ] Several certificates (SNI), once an application needs them. Until then: `Tls::new` with a `cert_resolver`.
   - [ ] Benchmark: requests per second, and memory per idle connection, compared with no TLS.
   - [ ] ALPN `h2`, once there is HTTP/2: `Tls` then has to choose between two handlers after the handshake.
 - [ ] Hooks for metrics and tracing; configuration for worker count, backlog, limits and timeouts.
