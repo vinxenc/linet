@@ -10,7 +10,7 @@
 
 use std::{env, io, thread};
 
-use linet_http::{App, Http1, Tls};
+use linet_http::{Http1, Response, Tls};
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
 
@@ -25,9 +25,7 @@ fn main() -> io::Result<()> {
     let listeners = bind(([127, 0, 0, 1], 8443).into(), workers)?;
     println!("listening on https://localhost:8443 with {workers} workers");
     run(listeners, move |listener| async move {
-        let mut app = App::new();
-        app.get("/", async |_, res| res.send("Hello, World!"));
-        let http = Http1::new(app.into_handler());
+        let http = Http1::new(async |_| Response::text("Hello, World!"));
         serve(listener, Watermarks::default(), || {
             tls.handler(http.handler())
         })

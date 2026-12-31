@@ -2,7 +2,7 @@
 
 A fast HTTP/1.1 server framework for Rust on tokio, with an API in the style of Express. Each core
 runs one worker, and one task per worker handles all of its connections, so an idle connection
-costs about 135 bytes instead of a task. [benchmark/README.md](benchmark/README.md) compares it with
+costs about 210 bytes (3.9 KB with TLS) instead of a task. [benchmark/README.md](benchmark/README.md) compares it with
 hyper, actix-web, ntex and uWebSockets.
 
 **Status:** in development, not on crates.io, and the API may still change. See the
@@ -366,7 +366,7 @@ It speaks TLS 1.2 and 1.3, and clients resume their sessions with tickets. `Tls:
   - [x] Acceptance: [the Feed API](examples/feed-api) on this API
 - [ ] **M4** TLS and operations
   - [x] HTTPS with one certificate, session tickets
-  - [ ] Benchmark with and without TLS
+  - [x] Benchmark with and without TLS
   - [ ] Hooks for metrics and tracing
 - [ ] **M5** Hardening and release 0.1
 - [ ] **M6** Optional io_uring backend on Linux
