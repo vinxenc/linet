@@ -56,3 +56,103 @@ jobs:
 
       - name: Examples in the docs and the README
         run: cargo test --workspace --all-features --doc --locked
+
+  # kqueue instead of epoll, and other rules for sockets.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Unit and integration tests
+        run: cargo test --workspace --all-features --tests --locked
+
+  # What the jobs above leave out: undefined behaviour, and the crates outside the workspace.
+  extra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            benchmark
+            fuzz
+
+      - name: Miri
+        run: cargo miri test -p linet-core -p linet-h1 --lib --locked
+
+      # Around the `unsafe` code of `rt-tokio`, which Miri cannot run: it needs a kernel.
+      - name: Tests with AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo test -p linet-rt-tokio -p linet-http --tests --locked --target x86_64-unknown-linux-gnu
+
+      - name: Build the benchmarks
+        run: cargo check --manifest-path benchmark/Cargo.toml --locked
+
+      - name: Build the fuzz targets
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked
+
+  # Shown in the summary of the run. Not a check: some changes are worth their instructions.
+  instructions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            benchmark
+            base/benchmark
+
+      - name: Install valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
+      - name: Compare with the base
+        run: |
+          servers=()
+          for dir in base/benchmark benchmark; do
+            # The base may be older than this benchmark.
+            [ -f $dir/src/bin/routes.rs ] || continue
+            cargo build --release --locked --manifest-path $dir/Cargo.toml --bin routes
+            servers+=("$dir/target/release/routes")
+          done
+          python3 benchmark/instructions.py "${servers[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

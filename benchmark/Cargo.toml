@@ -8,6 +8,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+linet-http = { path = "../http" }
+linet-io = { path = "../io" }
 linet-rt-tokio = { path = "../rt-tokio" }
 
 actix-web = { version = "4", default-features = false }
@@ -17,6 +19,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 ntex = { version = "4", features = ["tokio"] }
 # For idle_client.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde_json = "1" # for routes
 socket2 = "0.6"
 tokio = { version = "1", features = ["net", "rt"] }
 
