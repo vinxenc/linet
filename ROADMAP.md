@@ -30,7 +30,7 @@ requests per second, and 3.7 KB per idle connection. **Next:** M5, hardening. Th
 4. ~~Acceptance~~: the Feed API on this API (`examples/feed-api`). It passes the tests of the challenge, and a route with the
    database costs 3% more than written by hand. `benchmark/feed_api.sh` compares it with axum, Gin, Fastify and others.
 
-M0 to M4 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet-http --example app`.
+M0 to M4 are done, except for the open items in their checklists. Try it: `cargo run --release -p linet --example app`.
 
 **Core mechanisms still missing** (from the express-opt review)
 
@@ -39,7 +39,7 @@ M0 to M4 are done, except for the open items in their checklists. Try it: `cargo
 - [x] Handler timeout: the handler is dropped and the answer is 503 (`Config::handler_timeout`).
 - [x] Keep-alive timeout, header read timeout from the first byte, and body read timeout from the end of the head (slowloris).
 - [x] EMFILE/ENFILE on `accept`: retry from a timer (edge-triggered listener may not signal again).
-- [x] Graceful shutdown: `serve_until` stops accepting, drains with a deadline and closes idle connections. The application says when, e.g. on SIGTERM as in `examples/app.rs`.
+- [x] Graceful shutdown: `serve_until` stops accepting, drains with a deadline and closes idle connections. The application says when, e.g. on SIGTERM as `linet::listen` does.
 - [x] `AcceptPolicy` hook and `WorkerStats` (`serve_with`, 2026-12-31). Unused, they cost nothing: `hello` has 56,325 instructions per request before and 56,218 after, and 130,423 and 130,208 per new connection (`benchmark/instructions.py` on an M2, median of 5, ± 150).
 - [x] ~~A hook around each poll of a handler~~: not in the core. A middleware can already time each poll of what comes after it (`slow_polls` in `plugins`), and who does not add it pays nothing. It does not see the body of a stream.
 - [x] The edge-triggered trap of step 3 (read paused at `WRITE_HIGH`, then fully flushed): `Conn` remembers that the socket is readable, and `drive` flushes before it reads. Test: `backpressure_pauses_reading_and_resumes_without_a_new_read_event`.
@@ -298,7 +298,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 │   ├── plugins/          # <name>-plugins: optional middleware, a module each: cors, logger   [M3]
 │   ├── pubsub/           # <name>-pubsub: topics, per-worker registry, cross-worker fan-out [later]
 │   ├── grpc/             # <name>-grpc: gRPC over h2, prost codegen             [later]
-│   └── framework/        # <name>: re-exports, feature flags [later; App is in http]
+│   └── framework/        # <name>: `listen` and `Server`, re-exports, feature flags; App is in http
 ├── examples/             # hello, app, upload, notes (sqlx), metrics and more; later ws-chat, sse-feed, grpc-greeter
 ├── tests/                # integration tests, smuggling suite; later Autobahn, h2spec
 ├── fuzz/                 # cargo-fuzz targets, one set per protocol crate
@@ -586,7 +586,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` and `serve_until` (the event loop of one worker), `bind` and `run` (several workers).
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
 - [x] Add the route table to the `http` crate.
-- [ ] Add the `framework` crate, once there are feature flags to choose from: `App` is in `http` (other crates wait for their milestone).
+- [x] Add the `framework` crate (`linet`, 2026-12-31): the only one an application needs. `linet::listen(port, app)` and `Server` start the workers, stop on SIGINT and SIGTERM, and take TLS; the rest is re-exported. `App` stays in `http`.
 - [x] CI on macOS, and Miri for `proto/h1` and `core` (2026-12-31).
 - [ ] CI on Windows, once the event loop has a fallback for it.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
@@ -642,7 +642,7 @@ let server = express(|w: &mut WorkerCtx| async move {      // runs once per work
     app.use_path("/admin", admin());                          // like app.use("/admin", router)
     Ok(app)
 });
-server.workers(n).listen(3000);
+server.workers(n).listen(3000);                           // built as `Server::new().workers(n).listen(addr, async || app)`
 
 fn admin() -> Router<Db> {                                    // like express.Router()
     let mut admin = Router::new();
@@ -695,6 +695,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] Validation: `valid(req.json()?)?` in `plugins`, for any type with `#[derive(validator::Validate)]`, and the same for `query_as`, `params_as` and `form_as`. See `docs/adr/0009-validator.md`. Instead of the middleware of the prototype (`validate::<T>()` and `req.valid::<T>()`), for the same reason as `req.json()` instead of `json()`: a handler checks the value where it uses it, and a route cannot have middleware of its own without a `Router`. `map_err` does what `.on_invalid(...)` did. No `de::js_id`: the challenge wants only digits now.
 - [x] 204 and 304 semantics (no body, no `Content-Length`; `HEAD` done in M1).
 - [x] A 404 of your own for unknown paths: `app.all("/*rest", handler)` and `app.all("/", handler)`. Every other route wins over them. No API of its own. Not for `OPTIONS *`, which has no path: middleware can answer that.
+- [x] Handlers and middleware are `AsyncFn` (2026-12-31), so `async move |req, res|` can use variables from outside. One that captures nothing costs what it did before; one that does, about 50 instructions more per request, and so does each such middleware (callgrind: `/` 5,453 → 5,504, 16 at a time 2,567 → 2,617). What returns a middleware must say `impl AsyncFn(..)`: Rust does not take an `impl Fn(..) -> Future` for one.
 - [x] Graceful shutdown (`linet_rt_tokio::serve_until`): stops accepting, answers the requests that have begun with `Connection: close`, and ends after the last connection or a timeout. A client that does not close its side holds it up for at most 5 s. Pipelined requests behind the one that has begun, and those still on the way, are not answered.
 - [x] `catch_unwind` around handlers answers 500.
 - [x] Async handlers on any tokio library, without a task: `IoContext::waker` and `ConnectionHandler::on_wake` lead from a waker back to the connection. One request per connection at a time, so pipelined answers stay in order.

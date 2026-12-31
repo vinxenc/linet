@@ -1,0 +1,41 @@
+[package]
+name = "linet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# HTTPS. Not a default: it builds a crypto library written in C.
+tls = ["linet-http/tls"]
+
+[dependencies]
+linet-http = { path = "../http" }
+linet-io = { path = "../io" }
+linet-rt-tokio = { path = "../rt-tokio" }
+tokio = { version = "1.55", features = ["macros", "rt", "signal", "sync"] }
+
+# In one folder with those of the other crates.
+[[example]]
+name = "app"
+path = "../examples/app.rs"
+
+[[example]]
+name = "hello"
+path = "../examples/hello.rs"
+
+[[example]]
+name = "https"
+path = "../examples/https.rs"
+required-features = ["tls"]
+
+[[example]]
+name = "upload"
+path = "../examples/upload.rs"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["fs", "io-util", "time"] }

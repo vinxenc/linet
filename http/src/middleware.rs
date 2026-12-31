@@ -45,24 +45,45 @@ pub(crate) fn stack<S>(layers: &[Layer<S>], endpoint: Endpoint<S>) -> Endpoint<S
     layers.fold(endpoint, |next, layer| layer(next))
 }
 
-pub(crate) fn endpoint<S, H, Fut>(handler: H) -> Endpoint<S>
-where
-    H: Fn(Req<S>, Res) -> Fut + 'static,
-    Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
-{
-    Rc::new(move |req, res| attempt(res, |res| handler(req, res)))
-}
-
-pub(crate) fn layer<S, M, Fut>(middleware: M) -> Layer<S>
+pub(crate) fn endpoint<S, H, O>(handler: H) -> Endpoint<S>
 where
     S: 'static,
-    M: Fn(Req<S>, Res, Next<S>) -> Fut + 'static,
-    Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+    H: AsyncFn(Req<S>, Res) -> O + 'static,
+    O: Into<Result<Sent, HttpError>> + 'static,
 {
+    if size_of::<H>() == 0 {
+        // It captures nothing, as most do. So this allocates and leaks nothing, and the future can
+        // borrow it: 50 instructions less than below, a fiftieth of a small request.
+        let handler: &'static H = Box::leak(Box::new(handler));
+        return Rc::new(move |req, res| attempt(res, |res| handler(req, res)));
+    }
+    let handler = Rc::new(handler);
+    Rc::new(move |req, res| {
+        let handler = handler.clone();
+        attempt(res, |res| async move { handler(req, res).await })
+    })
+}
+
+pub(crate) fn layer<S, M, O>(middleware: M) -> Layer<S>
+where
+    S: 'static,
+    M: AsyncFn(Req<S>, Res, Next<S>) -> O + 'static,
+    O: Into<Result<Sent, HttpError>> + 'static,
+{
+    if size_of::<M>() == 0 {
+        // As in `endpoint`.
+        let middleware: &'static M = Box::leak(Box::new(middleware));
+        return Box::new(move |next| {
+            Rc::new(move |req, res| attempt(res, |res| middleware(req, res, Next(next.clone()))))
+        });
+    }
     let middleware = Rc::new(middleware);
     Box::new(move |next| {
         let middleware = middleware.clone();
-        Rc::new(move |req, res| attempt(res, |res| middleware(req, res, Next(next.clone()))))
+        Rc::new(move |req, res| {
+            let (middleware, next) = (middleware.clone(), Next(next.clone()));
+            attempt(res, |res| async move { middleware(req, res, next).await })
+        })
     })
 }
 

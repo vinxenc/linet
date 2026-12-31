@@ -9,16 +9,14 @@
 //! ```
 
 use std::cell::RefCell;
+use std::env;
 use std::error::Error;
-use std::{env, thread};
 
 use jsonwebtoken::{
     DecodingKey, EncodingKey, Header, Validation, decode, encode, get_current_timestamp,
 };
-use linet_http::{App, Flow, Http1, HttpError, Req, Res, Router, Sent};
-use linet_io::Watermarks;
+use linet::{App, Flow, HttpError, Req, Res, Router, Sent, Server};
 use linet_plugins::{Cors, Origins, cors, logger, valid};
-use linet_rt_tokio::{bind, run, serve};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use validator::Validate;
@@ -65,17 +63,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let secret = env::var("JWT_SECRET").map_err(|e| format!("JWT_SECRET: {e}"))?;
     let encoding = EncodingKey::from_secret(secret.as_bytes())?;
     let decoding = DecodingKey::from_secret(secret.as_bytes())?;
-    let workers = thread::available_parallelism()?;
-    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
-    println!("listening on http://127.0.0.1:8080 with {workers} workers");
-    run(listeners, move |listener| async move {
-        let state = State {
+    println!("listening on http://127.0.0.1:8080");
+    Server::new().listen("127.0.0.1:8080", async move || {
+        app(State {
             encoding,
             decoding,
             posts: RefCell::default(),
-        };
-        let http = Http1::new(app(state).into_handler());
-        serve(listener, Watermarks::default(), || http.handler()).await
+        })
     })?;
     Ok(())
 }

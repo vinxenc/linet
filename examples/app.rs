@@ -1,7 +1,7 @@
 //! Routes, parameters, state, errors, middleware and a graceful stop, with one worker per core:
 //!
 //! ```sh
-//! cargo run --release -p linet-http --example app
+//! cargo run --release -p linet --example app
 //! curl -i 'http://127.0.0.1:8080/hello/Ann?greeting=Good+morning'
 //! curl -i -X DELETE http://127.0.0.1:8080/count -H 'Authorization: Bearer secret'
 //! curl -N http://127.0.0.1:8080/stream
@@ -10,34 +10,13 @@
 
 use std::cell::Cell;
 use std::time::Duration;
-use std::{io, thread};
 
-use linet_http::{App, Flow, Http1, HttpError, Router};
-use linet_io::Watermarks;
-use linet_rt_tokio::{bind, run, serve_until};
+use linet::{App, Flow, HttpError, Router};
 use serde_json::json;
-use tokio::runtime;
-use tokio::signal::ctrl_c;
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
 
-/// For open requests after a signal. Less than the 10 s after which `docker stop` kills.
-const GRACE: Duration = Duration::from_secs(8);
-
-fn main() -> io::Result<()> {
-    let workers = thread::available_parallelism()?;
-    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
-    println!("listening on http://127.0.0.1:8080 with {workers} workers");
-    // One place waits for the signal, and the channel keeps it for workers that start later.
-    let (stop, mut stopping) = watch::channel(false);
-    let rt = runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    thread::spawn(move || {
-        rt.block_on(shutdown_signal());
-        stop.send_replace(true);
-    });
-    run(listeners, move |listener| async move {
+fn main() -> std::io::Result<()> {
+    println!("listening on port 8080");
+    linet::listen(8080, async || {
         // Runs once per worker, so the state needs no lock. Each worker counts on its own.
         let mut app = App::with_state(Cell::new(0));
         app.on_error(|error, res| {
@@ -80,21 +59,8 @@ fn main() -> io::Result<()> {
             })
         });
         app.use_path("/count", count());
-        let http = Http1::new(app.into_handler());
-        // An error means that the thread above panicked: then stop too.
-        let stop = async { drop(stopping.wait_for(|&stop| stop).await) };
-        let wm = Watermarks::default();
-        serve_until(listener, wm, || http.handler(), stop, GRACE).await
+        app
     })
-}
-
-/// Ctrl-C, or SIGTERM as from `kill` and `docker stop`.
-async fn shutdown_signal() {
-    let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM can be handled");
-    tokio::select! {
-        _ = terminate.recv() => {}
-        result = ctrl_c() => result.expect("Ctrl-C can be handled"),
-    }
 }
 
 /// Routes for `/count`, as they could be in a module of their own.

@@ -1,7 +1,7 @@
 //! Files that clients send and get back, of any size, with little memory:
 //!
 //! ```sh
-//! cargo run --release -p linet-http --example upload
+//! cargo run --release -p linet --example upload
 //! curl -i -T film.mp4 http://127.0.0.1:8080/files/film.mp4
 //! curl -o copy.mp4 http://127.0.0.1:8080/files/film.mp4
 //! ```
@@ -9,11 +9,9 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
-use std::{env, io, thread};
+use std::{env, io};
 
-use linet_http::{App, Config, HttpError, Req, Res, Sent};
-use linet_io::Watermarks;
-use linet_rt_tokio::{bind, run, serve};
+use linet::{App, HttpError, Req, Res, Sent, Server};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::spawn_blocking;
@@ -104,14 +102,12 @@ async fn download(req: Req<PathBuf>, res: Res) -> Result<Sent, HttpError> {
 fn main() -> io::Result<()> {
     let folder = env::temp_dir().join("linet-uploads");
     std::fs::create_dir_all(&folder)?;
-    let workers = thread::available_parallelism()?;
-    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
     println!("listening on http://127.0.0.1:8080, files are in {folder:?}");
-    run(listeners, |listener| async move {
+    // Only for this machine: everybody else could fill the disk.
+    Server::new().listen("127.0.0.1:8080", async move || {
         let mut app = App::with_state(folder);
         app.on_upload("PUT", "/files/:name", upload);
         app.get("/files/:name", download);
-        let http = app.into_http1(Config::default());
-        serve(listener, Watermarks::default(), || http.handler()).await
+        app
     })
 }

@@ -40,7 +40,7 @@ fetch() {
     git -C $C checkout -q $CHALLENGE
     (cd $C/bench/mload && go build -o /build/mload .)
     mkdir -p /build/linet
-    cd /src && cp -R Cargo.toml Cargo.lock core examples http io plugins proto rt-tokio /build/linet/
+    cd /src && cp -R Cargo.toml Cargo.lock core examples framework http io plugins proto rt-tokio /build/linet/
 }
 
 # The servers in Rust with the same compiler and flags: those of the challenge (`target-cpu=native`).

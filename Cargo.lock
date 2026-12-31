@@ -1057,6 +1057,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "linet"
+version = "0.1.0"
+dependencies = [
+ "linet-http",
+ "linet-io",
+ "linet-rt-tokio",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "linet-core"
 version = "0.1.0"
 dependencies = [
@@ -1104,6 +1116,7 @@ name = "linet-plugins"
 version = "0.1.0"
 dependencies = [
  "jsonwebtoken",
+ "linet",
  "linet-http",
  "linet-io",
  "linet-rt-tokio",
@@ -1201,9 +1214,7 @@ dependencies = [
 name = "notes"
 version = "0.1.0"
 dependencies = [
- "linet-http",
- "linet-io",
- "linet-rt-tokio",
+ "linet",
  "serde",
  "serde_json",
  "sqlx",
