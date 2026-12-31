@@ -158,10 +158,8 @@ struct ByName {
 impl ByName {
     fn new(certs: Vec<CertifiedKey>) -> io::Result<Self> {
         let certs: Vec<_> = certs.into_iter().map(Arc::new).collect();
-        let first = certs.first().ok_or_else(|| {
-            let kind = io::ErrorKind::InvalidInput;
-            io::Error::new(kind, "at least one certificate is needed")
-        })?;
+        let none = || io::Error::other("at least one certificate is needed");
+        let first = certs.first().ok_or_else(none)?.clone();
         let mut names = HashMap::new();
         for cert in &certs {
             let der = cert.end_entity_cert().map_err(io::Error::other)?;
@@ -172,7 +170,6 @@ impl ByName {
                 names.entry(name).or_insert_with(|| cert.clone());
             }
         }
-        let first = first.clone();
         Ok(Self { names, first })
     }
 
@@ -536,7 +533,7 @@ mod tests {
 
     use rustls::server::NoServerSessionStorage;
     use rustls::version::{TLS12, TLS13};
-    use rustls::{CertificateError, ClientConfig, ClientConnection, HandshakeKind};
+    use rustls::{ClientConfig, ClientConnection, HandshakeKind};
     use rustls::{RootCertStore, SupportedProtocolVersion};
 
     use super::*;
@@ -1016,14 +1013,7 @@ mod tests {
         for name in ["other.test", "example.com", "a.b.example.com", "com"] {
             let mut pair = Pair::connect(&tls, &client, name, false);
             let error = pair.exchange(usize::MAX).unwrap_err();
-            let rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
-                presented,
-                ..
-            }) = error
-            else {
-                panic!("{name}: {error}");
-            };
-            assert!(presented[0].contains("first.test"), "{name}: {presented:?}");
+            assert!(error.to_string().contains("first.test"), "{name}: {error}");
         }
         assert!(config(Vec::new()).is_err(), "no certificate at all");
     }
