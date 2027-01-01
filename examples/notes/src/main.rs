@@ -35,11 +35,6 @@ struct Page {
     limit: Option<u32>,
 }
 
-#[derive(Deserialize)]
-struct Id {
-    id: i64,
-}
-
 fn app(db: SqlitePool) -> App<SqlitePool> {
     let mut app = App::with_state(db);
     // `sqlx::query_as`, not the macro `query_as!`: that needs the database to compile.
@@ -64,7 +59,7 @@ fn app(db: SqlitePool) -> App<SqlitePool> {
         Ok(res.status(201).json(&note))
     });
     app.get("/notes/:id", async |req, res| {
-        let Id { id } = req.params_as()?;
+        let id: i64 = req.param_as("id")?;
         let note: Option<Note> = sqlx::query_as("SELECT id, text FROM notes WHERE id = ?")
             .bind(id)
             .fetch_optional(req.state())
@@ -73,7 +68,7 @@ fn app(db: SqlitePool) -> App<SqlitePool> {
         Ok(res.json(&note))
     });
     app.delete("/notes/:id", async |req, res| {
-        let Id { id } = req.params_as()?;
+        let id: i64 = req.param_as("id")?;
         let done = sqlx::query("DELETE FROM notes WHERE id = ?")
             .bind(id)
             .execute(req.state())
@@ -84,15 +79,11 @@ fn app(db: SqlitePool) -> App<SqlitePool> {
         Ok(res.status(204).end())
     });
     app.on_error(|error, res| {
-        let status = error.status();
-        if status >= 500 {
+        if error.status() >= 500 {
             eprintln!("{error:?}"); // may tell too much, so not for the client
-            return res
-                .status(status)
-                .json(&json!({ "error": "internal error" }));
         }
-        res.status(status)
-            .json(&json!({ "error": error.to_string() }))
+        res.status(error.status())
+            .json(&json!({ "error": error.public_text() }))
     });
     app
 }

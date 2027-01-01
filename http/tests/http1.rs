@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use linet_h1::Chunked;
-use linet_http::{App, Config, Http1, HttpError, Request, Response};
+use linet_http::{App, Config, Http1, Request, Response};
 use linet_io::{ConnectionHandler, IoContext, Readiness, Watermarks};
 use linet_rt_tokio::{bind, run, serve, serve_until};
 use tokio::sync::Notify;
@@ -343,7 +343,7 @@ fn a_stream_follows_its_client() {
     end.recv_timeout(limit).unwrap();
 }
 
-/// Unlike a panic. Both the middleware and the handler wait on the way.
+/// Nor does a panic. Both the middleware and the handler wait on the way.
 #[test]
 fn an_error_of_an_app_does_not_end_the_connection() {
     let listeners = bind(([127, 0, 0, 1], 0).into(), NonZeroUsize::MIN).unwrap();
@@ -357,8 +357,8 @@ fn an_error_of_an_app_does_not_end_the_connection() {
             });
             app.get("/:n", async |req, res| {
                 tokio::time::sleep(Duration::from_millis(1)).await;
-                let n = req.param("n").unwrap().parse::<u32>();
-                let n = n.map_err(|e| HttpError::new(400, e))?;
+                assert_ne!(req.path(), "/panic", "asked for by the test");
+                let n: u32 = req.param_as("n")?;
                 Ok(res.send((n + 1).to_string()))
             });
             let http = Http1::new(app.into_handler());
@@ -367,7 +367,12 @@ fn an_error_of_an_app_does_not_end_the_connection() {
     });
     let mut client = connect(addr);
     for (target, status, expected) in [
-        ("/x", "400", "invalid digit found in string"),
+        (
+            "/x",
+            "400",
+            "invalid param n: invalid digit found in string",
+        ),
+        ("/panic", "500", "Internal Server Error"),
         ("/1", "200", "2"),
     ] {
         write!(client, "GET {target} HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();

@@ -90,7 +90,9 @@ impl Default for Config {
 /// dropped where it waits. Not if the client only finished sending: it may still want the answer.
 ///
 /// If `respond` or its future panics, the client gets a 500 and its connection is closed; all
-/// others go on. Not with `panic = "abort"` in the profile of the binary: then the process ends.
+/// others go on. Not with `panic = "abort"` in the profile of the binary: then the process ends. An
+/// [`App`](crate::App) makes an error of most panics before they come here: see
+/// [`App::on_error`](crate::App::on_error).
 ///
 /// When the server stops, a connection without a request is shut down at once. Else that happens
 /// after the answer to the request that has begun, which says so with `Connection: close`;
@@ -426,7 +428,7 @@ fn poll<Fut: Future + ?Sized>(
 }
 
 /// Runs code of the application. `None` if it panicked, which the panic hook has reported.
-fn caught<T>(run: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn caught<T>(run: impl FnOnce() -> T) -> Option<T> {
     // Nothing of ours is changed inside. What handlers share between requests may be left half
     // changed, as after a panic in a thread that others outlive.
     catch_unwind(AssertUnwindSafe(run)).ok()
@@ -436,8 +438,86 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     /// Answers the requests at the start of the input, in order, into the empty `out`.
     /// Also returns how many bytes of input are done with.
     fn answer(&mut self, io: &dyn IoContext, out: &mut Vec<u8>) -> (usize, Stop) {
-        let input = io.read_buf();
         let date = self.shared.date();
+        let mut pos = 0;
+        while out.len() < BATCH {
+            let stop = match self.current.take() {
+                Some(current) => self.resume(current, io, &mut pos, &date, out),
+                None => self.next_request(io, &mut pos, &date, out),
+            };
+            if let Some(stop) = stop {
+                return (pos, stop);
+            }
+        }
+        (pos, Stop::BatchFull)
+    }
+
+    /// Goes on with the current request: with its body, its handler or its answer. Moves `pos` behind the
+    /// input that is done with. Returns the same as `start`.
+    fn resume(
+        &mut self,
+        mut current: Box<Current<Fut>>,
+        io: &dyn IoContext,
+        pos: &mut usize,
+        date: &DateText,
+        out: &mut Vec<u8>,
+    ) -> Option<Stop> {
+        let max_body = self.shared.config.max_body;
+        if let Current::Partial(partial) = &mut *current {
+            let Partial { request, rest, .. } = partial;
+            match rest.fill(&io.read_buf()[*pos..], &mut request.body, max_body) {
+                Ok((used, true)) => *pos += used,
+                Ok((used, false)) => {
+                    self.current = Some(current);
+                    *pos += used;
+                    return Some(Stop::Incomplete);
+                }
+                Err(status) => {
+                    refuse(out, status, date, partial.after.is_head);
+                    return Some(Stop::Close);
+                }
+            }
+        }
+        let mut done = None;
+        if let Current::Running(running) = &mut *current {
+            match self.go_on(running, io, pos, out) {
+                Some(response) => done = response,
+                None => {
+                    self.current = Some(current); // in the same box
+                    return Some(Stop::Running);
+                }
+            }
+        }
+        match *current {
+            Current::Partial(p) => self.start(p.request, p.after, io, date, out),
+            Current::Running(running) => {
+                self.shared.slot.set(Some(running.future));
+                let mut after = running.after;
+                if let Some(upload) = running.upload
+                    && !matches!(upload.body.end(), Some(End::Complete))
+                {
+                    // Else the rest of the body would be taken for the next request, or go
+                    // to the handler of an upgrade.
+                    after.keep_alive = false;
+                    let is_upgrade = |r: &mut Response| matches!(r.body, Body::Upgrade(_));
+                    let refused = done.take_if(is_upgrade);
+                    caught(|| drop(refused));
+                }
+                self.finish(done, after, io, date, out)
+            }
+            Current::Streaming(streaming) => self.stream(streaming, out),
+        }
+    }
+
+    /// Reads the head of the request at `pos`, and starts it if its body is here or the handler reads that.
+    /// Moves `pos` and returns the same as `resume`.
+    fn next_request(
+        &mut self,
+        io: &dyn IoContext,
+        pos: &mut usize,
+        date: &DateText,
+        out: &mut Vec<u8>,
+    ) -> Option<Stop> {
         let Config {
             max_head,
             max_headers,
@@ -445,162 +525,103 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             ..
         } = self.shared.config;
         let mut room = [const { MaybeUninit::uninit() }; MAX_HEADERS];
-        let mut pos = 0;
-        while out.len() < BATCH {
-            if let Some(mut current) = self.current.take() {
-                if let Current::Partial(partial) = &mut *current {
-                    let Partial { request, rest, .. } = partial;
-                    match rest.fill(&input[pos..], &mut request.body, max_body) {
-                        Ok((used, true)) => pos += used,
-                        Ok((used, false)) => {
-                            self.current = Some(current);
-                            return (pos + used, Stop::Incomplete);
-                        }
-                        Err(status) => {
-                            refuse(out, status, &date, partial.after.is_head);
-                            return (pos, Stop::Close);
-                        }
-                    }
-                }
-                let mut done = None;
-                if let Current::Running(running) = &mut *current {
-                    match self.go_on(running, io, &mut pos, out) {
-                        Some(response) => done = response,
-                        None => {
-                            self.current = Some(current); // in the same box
-                            return (pos, Stop::Running);
-                        }
-                    }
-                }
-                let stop = match *current {
-                    Current::Partial(p) => self.start(p.request, p.after, io, &date, out),
-                    Current::Running(running) => {
-                        self.shared.slot.set(Some(running.future));
-                        let mut after = running.after;
-                        if let Some(upload) = running.upload
-                            && !matches!(upload.body.end(), Some(End::Complete))
-                        {
-                            // Else the rest of the body would be taken for the next request, or go
-                            // to the handler of an upgrade.
-                            after.keep_alive = false;
-                            let is_upgrade = |r: &mut Response| matches!(r.body, Body::Upgrade(_));
-                            let refused = done.take_if(is_upgrade);
-                            caught(|| drop(refused));
-                        }
-                        self.finish(done, after, io, &date, out)
-                    }
-                    Current::Streaming(streaming) => self.stream(streaming, out),
-                };
-                if let Some(stop) = stop {
-                    return (pos, stop);
-                }
-                continue;
-            }
-            let rest = &input[pos..];
-            // Never look past the limit: the outcome must not depend on how bytes arrive.
-            let buf = &rest[..rest.len().min(max_head)];
-            let scanned = mem::take(&mut self.scanned) as usize;
-            // Some old clients send this after a body (RFC 9112 section 2.2). `httparse` skips it
-            // too, but then many of them would be parsed again and again.
-            if buf.starts_with(b"\r\n") {
-                pos += 2;
-                continue;
-            }
-            // A head is parsed from its start every time, so do it only when a line ended.
-            // `max_headers` then limits how often a client that sends byte by byte costs that.
-            let worth_parsing =
-                scanned == 0 || buf.len() == max_head || buf[scanned..].contains(&b'\n');
-            let parsed = if worth_parsing {
-                parse_head(buf, &mut room[..max_headers])
-            } else {
-                Ok(None)
-            };
-            let accepted = match parsed {
-                // A 2xx answer would open a tunnel (RFC 9110 section 9.3.6): a proxy in front
-                // would then pass on requests it has not checked, and we would answer them.
-                Ok(Some(head)) if head.method == "CONNECT" => Err(StatusCode::NOT_IMPLEMENTED),
-                Ok(Some(head)) => match head.body {
-                    h1::Body::Chunked => Ok((head, Rest::Chunked(Chunked::default()))),
-                    h1::Body::Length(n) => match usize::try_from(n) {
-                        Ok(length) if length <= max_body || self.shared.is_upload.is_some() => {
-                            Ok((head, Rest::Length(length)))
-                        }
-                        _ => Err(StatusCode::PAYLOAD_TOO_LARGE),
-                    },
-                },
-                Ok(None) if buf.len() < max_head => {
-                    self.scanned = buf.len() as u32;
-                    return (pos, Stop::Incomplete);
-                }
-                Ok(None) | Err(Error::TooManyHeaders) => {
-                    Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
-                }
-                Err(Error::Version) => Err(StatusCode::HTTP_VERSION_NOT_SUPPORTED),
-                Err(_) => Err(StatusCode::BAD_REQUEST),
-            };
-            let (head, body) = match accepted {
-                Ok(accepted) => accepted,
-                Err(status) => {
-                    refuse(out, status, &date, is_head(buf));
-                    return (pos, Stop::Close);
-                }
-            };
-
-            pos += head.len;
-            let (head_bytes, rest) = rest.split_at(head.len);
-            let after = After {
-                is_head: head.method == "HEAD",
-                http10: head.http10,
-                keep_alive: head.keep_alive(),
-            };
-            let mut request = Request::new(&head, head_bytes, &[], io.peer_ip());
-            // Also if all of the body is here: the handler must not notice how the bytes arrive.
-            let is_upload = !matches!(body, Rest::Length(0))
-                && self.shared.is_upload.as_ref().is_some_and(|f| f(&request));
-            // The usual case: all of the body is here, or there is none.
-            if !is_upload
-                && let Rest::Length(length) = body
-                && length <= max_body
-                && let Some(body) = rest.get(..length)
-            {
-                pos += length;
-                request.body = body.to_vec();
-                if let Some(stop) = self.start(request, after, io, &date, out) {
-                    return (pos, stop);
-                }
-                continue;
-            }
-            // If a part of the body is here, the client did not wait.
-            let expects_continue = rest.is_empty() && head.expects_continue();
-            if is_upload {
-                let arriving = Arriving::default();
-                let upload = Box::new(Upload {
-                    body: arriving.clone(),
-                    rest: body,
-                    expects_continue,
-                });
-                request.arriving = Some(arriving);
-                let stop = self.start_upload(request, upload, after, io, &date, out);
-                if let Some(stop) = stop {
-                    return (pos, stop);
-                }
-                continue;
-            }
-            if matches!(body, Rest::Length(length) if length > max_body) {
-                refuse(out, StatusCode::PAYLOAD_TOO_LARGE, &date, after.is_head);
-                return (pos, Stop::Close);
-            }
-            // The head is accepted.
-            if expects_continue {
-                out.extend_from_slice(CONTINUE);
-            }
-            self.current = Some(Box::new(Current::Partial(Partial {
-                request,
-                after,
-                rest: body,
-            })));
+        let rest = &io.read_buf()[*pos..];
+        // Never look past the limit: the outcome must not depend on how bytes arrive.
+        let buf = &rest[..rest.len().min(max_head)];
+        let scanned = mem::take(&mut self.scanned) as usize;
+        // Some old clients send this after a body (RFC 9112 section 2.2). `httparse` skips it
+        // too, but then many of them would be parsed again and again.
+        if buf.starts_with(b"\r\n") {
+            *pos += 2;
+            return None;
         }
-        (pos, Stop::BatchFull)
+        // A head is parsed from its start every time, so do it only when a line ended.
+        // `max_headers` then limits how often a client that sends byte by byte costs that.
+        let worth_parsing =
+            scanned == 0 || buf.len() == max_head || buf[scanned..].contains(&b'\n');
+        let parsed = if worth_parsing {
+            parse_head(buf, &mut room[..max_headers])
+        } else {
+            Ok(None)
+        };
+        let accepted = match parsed {
+            // A 2xx answer would open a tunnel (RFC 9110 section 9.3.6): a proxy in front
+            // would then pass on requests it has not checked, and we would answer them.
+            Ok(Some(head)) if head.method == "CONNECT" => Err(StatusCode::NOT_IMPLEMENTED),
+            Ok(Some(head)) => match head.body {
+                h1::Body::Chunked => Ok((head, Rest::Chunked(Chunked::default()))),
+                h1::Body::Length(n) => match usize::try_from(n) {
+                    Ok(length) if length <= max_body || self.shared.is_upload.is_some() => {
+                        Ok((head, Rest::Length(length)))
+                    }
+                    _ => Err(StatusCode::PAYLOAD_TOO_LARGE),
+                },
+            },
+            Ok(None) if buf.len() < max_head => {
+                self.scanned = buf.len() as u32;
+                return Some(Stop::Incomplete);
+            }
+            Ok(None) | Err(Error::TooManyHeaders) => {
+                Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+            }
+            Err(Error::Version) => Err(StatusCode::HTTP_VERSION_NOT_SUPPORTED),
+            Err(_) => Err(StatusCode::BAD_REQUEST),
+        };
+        let (head, body) = match accepted {
+            Ok(accepted) => accepted,
+            Err(status) => {
+                refuse(out, status, date, is_head(buf));
+                return Some(Stop::Close);
+            }
+        };
+
+        *pos += head.len;
+        let (head_bytes, rest) = rest.split_at(head.len);
+        let after = After {
+            is_head: head.method == "HEAD",
+            http10: head.http10,
+            keep_alive: head.keep_alive(),
+        };
+        let mut request = Request::new(&head, head_bytes, &[], io.peer_ip());
+        // Also if all of the body is here: the handler must not notice how the bytes arrive.
+        let is_upload = !matches!(body, Rest::Length(0))
+            && self.shared.is_upload.as_ref().is_some_and(|f| f(&request));
+        // The usual case: all of the body is here, or there is none.
+        if !is_upload
+            && let Rest::Length(length) = body
+            && length <= max_body
+            && let Some(body) = rest.get(..length)
+        {
+            *pos += length;
+            request.body = body.to_vec();
+            return self.start(request, after, io, date, out);
+        }
+        // If a part of the body is here, the client did not wait.
+        let expects_continue = rest.is_empty() && head.expects_continue();
+        if is_upload {
+            let arriving = Arriving::default();
+            let upload = Box::new(Upload {
+                body: arriving.clone(),
+                rest: body,
+                expects_continue,
+            });
+            request.arriving = Some(arriving);
+            return self.start_upload(request, upload, after, io, date, out);
+        }
+        if matches!(body, Rest::Length(length) if length > max_body) {
+            refuse(out, StatusCode::PAYLOAD_TOO_LARGE, date, after.is_head);
+            return Some(Stop::Close);
+        }
+        // The head is accepted.
+        if expects_continue {
+            out.extend_from_slice(CONTINUE);
+        }
+        self.current = Some(Box::new(Current::Partial(Partial {
+            request,
+            after,
+            rest: body,
+        })));
+        None // the next step is to wait for the rest of the body
     }
 
     /// Calls the handler for a request. `None` if that is answered and the next one can follow.

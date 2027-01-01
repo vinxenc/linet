@@ -12,12 +12,13 @@ mod http1;
 mod message;
 mod middleware;
 mod route_table;
+mod testing;
 #[cfg(feature = "tls")]
 mod tls;
 
 pub use app::{App, Req, Res, Responding, Router, Sent};
 pub use body::{Body, BodyStream, BodyWriter};
-pub use error::HttpError;
+pub use error::{HttpError, Result};
 pub use http1::{Config, Http1};
 pub use linet_core::StatusCode;
 pub use message::{Request, Response};
@@ -26,5 +27,6 @@ pub use route_table::{Params, RouteTable};
 /// The version that [`Tls::new`] takes its config from.
 #[cfg(feature = "tls")]
 pub use rustls;
+pub use testing::{TestAnswer, TestClient, TestRequest};
 #[cfg(feature = "tls")]
 pub use tls::Tls;

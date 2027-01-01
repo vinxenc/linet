@@ -15,7 +15,7 @@ use std::error::Error;
 use jsonwebtoken::{
     DecodingKey, EncodingKey, Header, Validation, decode, encode, get_current_timestamp,
 };
-use linet::{App, Flow, HttpError, Req, Res, Router, Sent, Server};
+use linet::{App, Flow, HttpError, Req, Res, Router, Server};
 use linet_plugins::{Cors, Origins, cors, logger, valid};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -83,24 +83,22 @@ fn app(state: State) -> App<State> {
         ..Cors::default()
     }));
     app.on_error(|error, res| {
-        let text = if error.status() < 500 {
-            error.to_string()
-        } else {
+        if error.status() >= 500 {
             eprintln!("{error:?}");
-            "internal error".to_owned()
-        };
+        }
         let res = match error.status() {
             401 => res.header("WWW-Authenticate", "Bearer"), // HTTP wants it with every 401
             _ => res,
         };
-        res.status(error.status()).json(&json!({ "error": text }))
+        res.status(error.status())
+            .json(&json!({ "error": error.public_text() }))
     });
     app.post("/login", login);
     app.use_path("/posts", posts());
     app
 }
 
-async fn login(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
+async fn login(req: Req<State>, res: Res) -> linet::Result {
     let login: Login = req.json()?;
     // An example: a real application compares a hash, e.g. with the `argon2` crate.
     if login.password != "secret" {
@@ -116,7 +114,7 @@ async fn login(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
 }
 
 /// Lets only requests with a valid token through.
-fn guard(req: &mut Req<State>, res: Res) -> Result<Flow, HttpError> {
+fn guard(req: &mut Req<State>, res: Res) -> linet::Result<Flow> {
     let header = req.header("authorization").unwrap_or_default();
     let token = match header.split_once(' ') {
         Some((scheme, token)) if scheme.eq_ignore_ascii_case("Bearer") => token,

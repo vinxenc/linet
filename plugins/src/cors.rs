@@ -121,27 +121,30 @@ pub fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpEr
 
 #[cfg(test)]
 mod tests {
-    use linet_http::App;
+    use linet_http::{App, TestClient};
 
     use super::*;
-    use crate::testing::send;
 
-    const PREFLIGHT: &str = "Access-Control-Request-Method: PUT\r\n";
+    const PREFLIGHT: (&str, &str) = ("Access-Control-Request-Method", "PUT");
 
     /// The status and the headers that are about CORS.
-    fn ask(config: Cors, method: &str, headers: &str) -> (u16, Vec<String>) {
+    async fn ask(config: Cors, method: &str, headers: &[(&str, &str)]) -> (u16, Vec<String>) {
         let mut app = App::new();
         app.use_sync(cors(config));
         app.get("/", async |_, res| res.send("hello"));
         app.on("OPTIONS", "/", async |_, res| res.send("options"));
-        let (status, head, _) = send(
-            app,
-            &format!("{method} / HTTP/1.1\r\nHost: a\r\n{headers}\r\n"),
-        );
-        let lines = head.lines();
-        let lines = lines.filter(|l| l.starts_with("access-control-") || l.starts_with("vary"));
-        let lines = lines.map(|l| l.trim_start_matches("access-control-").to_owned());
-        (status, lines.collect())
+        let client = TestClient::new(app);
+        let request = client.request(method, "/");
+        let request = headers
+            .iter()
+            .fold(request, |r, (name, value)| r.header(name, value));
+        let answer = request.await;
+        let headers = answer.headers().filter_map(|(name, value)| {
+            let about = name.strip_prefix("access-control-");
+            let about = about.or((name == "vary").then_some(name))?;
+            Some(format!("{about}: {value}"))
+        });
+        (answer.status(), headers.collect())
     }
 
     fn list(credentials: bool) -> Cors {
@@ -153,12 +156,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn any_origin() {
-        let (status, headers) = ask(Cors::default(), "GET", "Origin: https://b.com\r\n");
+    #[tokio::test]
+    async fn any_origin() {
+        let origin = ("Origin", "https://b.com");
+        let (status, headers) = ask(Cors::default(), "GET", &[origin]).await;
         assert_eq!((status, headers), (200, vec!["allow-origin: *".to_owned()]));
-        let headers = format!("Origin: https://b.com\r\n{PREFLIGHT}");
-        let (status, headers) = ask(Cors::default(), "OPTIONS", &headers);
+        let (status, headers) = ask(Cors::default(), "OPTIONS", &[origin, PREFLIGHT]).await;
         let expected = [
             "allow-origin: *",
             "allow-methods: GET, HEAD, PUT, PATCH, POST, DELETE",
@@ -170,40 +173,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_origins_of_the_list() {
+    #[tokio::test]
+    async fn only_origins_of_the_list() {
         let allowed = [
             "vary: Origin",
             "allow-origin: https://b.com",
             "allow-credentials: true",
         ];
         for (origin, expected) in [
-            ("Origin: https://b.com\r\n", &allowed[..]),
-            ("Origin: https://b.com.evil.com\r\n", &allowed[..1]),
-            ("Origin: http://b.com\r\n", &allowed[..1]),
-            ("Origin: null\r\n", &allowed[..1]),
+            (Some("https://b.com"), &allowed[..]),
+            (Some("https://b.com.evil.com"), &allowed[..1]),
+            (Some("http://b.com"), &allowed[..1]),
+            (Some("null"), &allowed[..1]),
             // Would be an invalid header if it was sent back.
-            ("Origin: \u{e9}\r\n", &allowed[..1]),
-            ("", &allowed[..1]),
+            (Some("\u{e9}"), &allowed[..1]),
+            (None, &allowed[..1]),
         ] {
-            let (status, mut headers) = ask(list(true), "GET", origin);
+            let origin = origin.map(|origin| ("Origin", origin));
+            let (status, mut headers) = ask(list(true), "GET", origin.as_slice()).await;
             assert_eq!(status, 200);
             if expected.len() > 1 {
                 assert_eq!(headers.pop().unwrap(), "expose-headers: X-Total");
             }
-            assert_eq!(headers, expected, "{origin}");
+            assert_eq!(headers, expected, "{origin:?}");
         }
-        let (status, headers) = ask(list(false), "OPTIONS", &format!("Origin: x\r\n{PREFLIGHT}"));
+        let (status, headers) = ask(list(false), "OPTIONS", &[("Origin", "x"), PREFLIGHT]).await;
         assert_eq!(
             (status, &headers[..]),
             (204, &["vary: Origin".to_owned()][..])
         );
     }
 
-    #[test]
-    fn other_options_requests_go_on() {
-        for headers in ["", "Origin: https://a.com\r\n", PREFLIGHT] {
-            assert_eq!(ask(Cors::default(), "OPTIONS", headers).0, 200, "{headers}");
+    #[tokio::test]
+    async fn other_options_requests_go_on() {
+        for headers in [&[][..], &[("Origin", "https://a.com")], &[PREFLIGHT]] {
+            let (status, _) = ask(Cors::default(), "OPTIONS", headers).await;
+            assert_eq!(status, 200, "{headers:?}");
         }
     }
 

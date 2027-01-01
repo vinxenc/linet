@@ -26,7 +26,3 @@ pub use validate::valid;
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
-
-/// Runs an app without a connection.
-#[cfg(test)]
-mod testing;

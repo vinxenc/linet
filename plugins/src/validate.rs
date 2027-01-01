@@ -35,12 +35,11 @@ pub fn valid<T: Validate>(value: T) -> Result<T, HttpError> {
 
 #[cfg(test)]
 mod tests {
-    use linet_http::App;
+    use linet_http::{App, TestClient};
     use serde::Deserialize;
     use validator::ValidationErrors;
 
     use super::*;
-    use crate::testing::send;
 
     #[derive(Deserialize, Validate)]
     struct Page {
@@ -48,8 +47,8 @@ mod tests {
         limit: u32,
     }
 
-    #[test]
-    fn a_broken_rule_is_a_400() {
+    #[tokio::test]
+    async fn a_broken_rule_is_a_400() {
         for (target, status, body) in [
             ("/?limit=100", 200, "100"),
             ("/?limit=101", 400, "limit: must be between 1 and 100"),
@@ -64,8 +63,8 @@ mod tests {
                 let page: Page = valid(req.query_as()?)?;
                 Ok(res.send(page.limit.to_string()))
             });
-            let (got, _, text) = send(app, &format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n"));
-            assert_eq!((got, &*text), (status, body), "{target}");
+            let answer = TestClient::new(app).get(target).await;
+            assert_eq!((answer.status(), answer.text()), (status, body), "{target}");
         }
     }
 

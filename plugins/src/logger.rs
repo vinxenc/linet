@@ -35,7 +35,7 @@ impl fmt::Display for Entry<'_> {
 ///
 /// `log` runs in the event loop: a slow one holds up all connections of the worker. It is not
 /// called for requests without an answer from the app: those that [`Http1`](linet_http::Http1)
-/// refuses, and those whose handler panics, takes too long, or loses its client.
+/// refuses, and those whose handler takes too long or loses its client.
 pub fn logger<S: 'static>(
     log: impl Fn(Entry) + 'static,
 ) -> impl AsyncFn(Req<S>, Res, Next<S>) -> Result<Sent, HttpError> {
@@ -58,15 +58,14 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use linet_http::App;
+    use linet_http::{App, TestClient};
 
     use super::*;
-    use crate::testing::send;
 
-    #[test]
-    fn one_entry_for_each_request() {
+    #[tokio::test]
+    async fn one_entry_for_each_request() {
         let lines = Rc::new(RefCell::new(Vec::new()));
-        for target in ["/a?token=secret", "/error", "/none"] {
+        for target in ["/a?token=secret", "/error", "/panic", "/none"] {
             let mut app = App::new();
             let log = lines.clone();
             app.use_(logger(move |entry: Entry| {
@@ -76,11 +75,13 @@ mod tests {
             }));
             app.get("/a", async |_, res| res.status(201).send("a"));
             app.get("/error", async |_, _| Err(HttpError::new(418, "tea")));
-            send(app, &format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n"));
+            app.get("/panic", async |_, _| -> Sent { panic!("for the test") });
+            TestClient::new(app).get(target).await;
         }
         let expected = [
             "GET /a 201 1.500ms",
             "GET /error 418 1.500ms",
+            "GET /panic 500 1.500ms",
             "GET /none 404 1.500ms",
         ];
         assert_eq!(*lines.borrow(), expected);

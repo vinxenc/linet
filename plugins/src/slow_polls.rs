@@ -61,11 +61,7 @@ mod tests {
     use std::rc::Rc;
     use std::thread;
 
-    use linet_http::App;
-    use linet_http::Http1;
-    use linet_io::Watermarks;
-    use linet_rt_tokio::serve;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use linet_http::{App, TestClient};
     use tokio::time::sleep;
 
     use super::*;
@@ -91,20 +87,9 @@ mod tests {
             thread::sleep(LIMIT); // not in the first poll
             res.send("b")
         });
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let http = Http1::new(app.into_handler());
-        let client = async {
-            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let requests = "GET /waits HTTP/1.1\r\nHost: a\r\n\r\n\
-                GET /blocks?secret HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
-            client.write_all(requests.as_bytes()).await.unwrap();
-            client.read_to_end(&mut Vec::new()).await.unwrap();
-        };
-        tokio::select! {
-            result = serve(listener, Watermarks::default(), || http.handler()) => panic!("{result:?}"),
-            () = client => {}
-        }
+        let client = TestClient::new(app);
+        assert_eq!(client.get("/waits").await.text(), "a");
+        assert_eq!(client.get("/blocks?secret").await.text(), "b");
         assert_eq!(*seen.borrow(), ["GET /blocks"]);
     }
 }

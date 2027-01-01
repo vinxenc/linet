@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, io};
 
-use linet::{App, HttpError, Req, Res, Sent, Server};
+use linet::{App, HttpError, Req, Res, Server};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::spawn_blocking;
@@ -22,7 +22,7 @@ const MAX_FILE: u64 = 10 * 1024 * 1024 * 1024;
 const MAX_TIME: Duration = Duration::from_secs(60 * 60);
 
 /// Where the file of a request is. The state of the app is the folder.
-fn path(req: &Req<PathBuf>) -> Result<PathBuf, HttpError> {
+fn path(req: &Req<PathBuf>) -> linet::Result<PathBuf> {
     let name = req.param("name").unwrap_or_default();
     // Decoded, so it may contain `/` and `..`. Only what is surely the name of a file goes on.
     let valid = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
@@ -44,7 +44,7 @@ impl Drop for Incomplete {
     }
 }
 
-async fn upload(mut req: Req<PathBuf>, res: Res) -> Result<Sent, HttpError> {
+async fn upload(mut req: Req<PathBuf>, res: Res) -> linet::Result {
     let path = path(&req)?;
     // Both in one step: the client may leave while this waits for the disk.
     let create = move || {
@@ -76,7 +76,7 @@ async fn upload(mut req: Req<PathBuf>, res: Res) -> Result<Sent, HttpError> {
     Ok(res.status(201).send(format!("{size} bytes\n")))
 }
 
-async fn download(req: Req<PathBuf>, res: Res) -> Result<Sent, HttpError> {
+async fn download(req: Req<PathBuf>, res: Res) -> linet::Result {
     let file = File::open(path(&req)?).await.map_err(|e| match e.kind() {
         ErrorKind::NotFound => HttpError::new(404, "no such file"),
         _ => e.into(),

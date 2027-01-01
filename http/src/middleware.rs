@@ -7,6 +7,7 @@ use std::task::{Context, Poll, ready};
 
 use pin_project_lite::pin_project;
 
+use crate::http1::caught;
 use crate::message::Headers;
 use crate::{HttpError, Req, Res, Sent};
 
@@ -112,7 +113,8 @@ where
         let middleware = middleware.clone();
         Rc::new(move |mut req, res| {
             let headers = res.headers.clone();
-            match middleware(&mut req, res).and_then(Flow::check) {
+            let flow = caught(|| middleware(&mut req, res)).unwrap_or_else(|| Err(panicked()));
+            match flow.and_then(Flow::check) {
                 // No future of its own: this is what makes it faster than `layer`.
                 Ok(Flow::Continue(res)) => next(req, res),
                 Ok(Flow::Respond(sent)) => Box::pin(ready(Ok(sent))),
@@ -120,6 +122,12 @@ where
             }
         })
     })
+}
+
+/// What a step that panicked becomes: so the answer is made as for all other errors, and a middleware in
+/// front of it goes on.
+fn panicked() -> HttpError {
+    HttpError::new(500, "a handler or a middleware panicked")
 }
 
 /// Runs a step that uses up `res`. If it fails, the error keeps the headers that `res` had, as
@@ -151,7 +159,10 @@ where
 
     fn poll(self: Pin<&mut Self>, context: &mut Context) -> Poll<Self::Output> {
         let this = self.project();
-        let result = ready!(this.step.poll(context)).into();
+        let result = match caught(|| this.step.poll(context)) {
+            Some(polled) => ready!(polled).into(),
+            None => Err(panicked()),
+        };
         let result = result.and_then(|mut sent| sent.0.headers.check().map(|()| sent));
         Poll::Ready(result.map_err(|error| error.keep(mem::take(this.headers))))
     }
