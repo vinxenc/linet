@@ -27,5 +27,5 @@ pub use server::{Server, listen};
 
 /// Compiles and runs the examples of the README.
 #[cfg(doctest)]
-#[doc = include_str!("../../README.md")]
+#[doc = include_str!("../README.md")]
 struct Readme;

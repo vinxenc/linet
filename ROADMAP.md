@@ -283,7 +283,8 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 
 ```text
 <name>/
-├── Cargo.toml            # workspace: members, shared deps, lints, release profile
+├── Cargo.toml            # <name>, and the workspace: members, shared deps, lints, release profile
+├── src/                  # <name>: `listen` and `Server`, re-exports, feature flags; App is in http
 ├── crates/
 │   ├── core/             # <name>-core: shared basics: slab + generation handles, StatusCode
 │   ├── io/               # <name>-io: IoContext and ConnectionHandler traits, read/write buffers, readiness
@@ -297,8 +298,7 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 │   │   └── h2/           # <name>-h2: frames, HPACK, flow control              [later]
 │   ├── plugins/          # <name>-plugins: optional middleware, a module each: cors, logger   [M3]
 │   ├── pubsub/           # <name>-pubsub: topics, per-worker registry, cross-worker fan-out [later]
-│   ├── grpc/             # <name>-grpc: gRPC over h2, prost codegen             [later]
-│   └── framework/        # <name>: `listen` and `Server`, re-exports, feature flags; App is in http
+│   └── grpc/             # <name>-grpc: gRPC over h2, prost codegen             [later]
 ├── examples/             # hello, app, upload, notes (sqlx), metrics and more; later ws-chat, sse-feed, grpc-greeter
 ├── tests/                # integration tests, smuggling suite; later Autobahn, h2spec
 ├── fuzz/                 # cargo-fuzz targets, one set per protocol crate
@@ -309,10 +309,10 @@ One Cargo workspace, one crate per concern. Protocol crates are sans-IO and neve
 
 **Rules that keep it scalable**
 
-- **Dependencies point one way.** `framework` → `http`; `plugins` → `http`, never the other way round; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
+- **Dependencies point one way.** `<name>` → `http`; `plugins` → `http`, never the other way round; `http` → `proto/*` → `core`, and `http` → `io`; separately `rt-*` → `io`, `core`. Protocol crates never import tokio or a backend; backends never import protocol crates. Enforce it in CI (for example with `cargo deny` bans or a dependency-graph check).
 - **One protocol interface.** `http` implements the `ConnectionHandler` trait (`on_open`, `on_data`, `on_writable`, `on_wake`, `on_timeout`, `on_drain`, `on_close`) for each protocol. The trait is defined in `io`, next to `IoContext`, so `rt-*` can call a handler without depending on `http`. The connection's slab entry holds the active handler, so switching protocol on a live connection means swapping the handler.
 - **Shared HTTP types.** `http` holds the request and response types used for both h1 and h2, so one router and one handler signature serve HTTP/1.1, HTTP/2 and gRPC.
-- **Opt-in feature flags** on the `framework` crate: `tls` (now on `http`), `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
+- **Opt-in feature flags** on the `<name>` crate: `tls` (now on `http`), `uring`, `ws`, `sse`, `http2`, `grpc`. The default is HTTP/1.1 on tokio, so users only compile what they enable.
 - **Each protocol owns its tests:** a fuzz target and a conformance suite per crate (byte-split tests for h1, Autobahn for ws, h2spec for h2).
 
 **How each future protocol plugs in**
@@ -586,7 +586,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Add the `rt-tokio` crate: `Conn` (one socket and its buffers), `serve` and `serve_until` (the event loop of one worker), `bind` and `run` (several workers).
 - [x] Add `Http1` to the `http` crate: the HTTP/1.1 connection loop on top of `IoContext`.
 - [x] Add the route table to the `http` crate.
-- [x] Add the `framework` crate (`linet`, 2026-12-31): the only one an application needs. `linet::listen(port, app)` and `Server` start the workers, stop on SIGINT and SIGTERM, and take TLS; the rest is re-exported. `App` stays in `http`.
+- [x] Add the `linet` crate (2026-12-31; in the root of the repository since 2027-01-01): the only one an application needs. `linet::listen(port, app)` and `Server` start the workers, stop on SIGINT and SIGTERM, and take TLS; the rest is re-exported. `App` stays in `http`.
 - [x] CI on macOS, and Miri for `proto/h1` and `core` (2026-12-31).
 - [ ] CI on Windows, once the event loop has a fallback for it.
 - [x] Define the `IoContext`-style I/O trait: lend and return the read buffer, take and update the write buffer, readiness, stop/shutdown. Protocol code must not know which backend is underneath.
