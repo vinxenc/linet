@@ -51,9 +51,10 @@ where
     H: AsyncFn(Req<S>, Res) -> O + 'static,
     O: Into<Result<Sent, HttpError>> + 'static,
 {
-    if size_of::<H>() == 0 {
+    if size_of::<H>() == 0 && !mem::needs_drop::<H>() {
         // It captures nothing, as most do. So this allocates and leaks nothing, and the future can
-        // borrow it: 50 instructions less than below, a fiftieth of a small request.
+        // borrow it: 50 instructions less than below, a fiftieth of a small request. What has no
+        // size may still have a `Drop`, and that must run.
         let handler: &'static H = Box::leak(Box::new(handler));
         return Rc::new(move |req, res| attempt(res, |res| handler(req, res)));
     }
@@ -70,7 +71,7 @@ where
     M: AsyncFn(Req<S>, Res, Next<S>) -> O + 'static,
     O: Into<Result<Sent, HttpError>> + 'static,
 {
-    if size_of::<M>() == 0 {
+    if size_of::<M>() == 0 && !mem::needs_drop::<M>() {
         // As in `endpoint`.
         let middleware: &'static M = Box::leak(Box::new(middleware));
         return Box::new(move |next| {

@@ -858,6 +858,37 @@ mod tests {
     }
 
     #[test]
+    fn captured_values_are_dropped_with_the_app() {
+        thread_local!(static DROPPED: Cell<u32> = const { Cell::new(0) });
+        /// Has no size, so a closure that captures only this has none either.
+        struct Guard;
+        impl Guard {
+            fn touch(&self) {}
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DROPPED.set(DROPPED.get() + 1);
+            }
+        }
+
+        let (first, second) = (Guard, Guard);
+        let mut app = App::new();
+        app.use_(async move |req, res, next| {
+            first.touch();
+            next.run(req, res).await
+        });
+        app.get("/", async move |_, res| {
+            second.touch();
+            res.send("a")
+        });
+        let app = app.into_handler();
+        respond(&app, "GET", "/");
+        assert_eq!(DROPPED.get(), 0);
+        drop(app);
+        assert_eq!(DROPPED.get(), 2);
+    }
+
+    #[test]
     fn params() {
         let mut app = App::new();
         app.get("/:a/x/:b", async |req, res| {

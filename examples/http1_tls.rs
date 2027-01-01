@@ -17,7 +17,7 @@ use linet_rt_tokio::{bind, run, serve};
 fn main() -> io::Result<()> {
     let mut args = env::args().skip(1);
     let (Some(cert), Some(key)) = (args.next(), args.next()) else {
-        return Err(io::Error::other("usage: https <cert.pem> <key.pem>"));
+        return Err(io::Error::other("usage: http1_tls <cert.pem> <key.pem>"));
     };
     // Once for all workers: a client can resume its session with any of them.
     let tls = Tls::from_pem_files(cert, key)?;
