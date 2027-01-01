@@ -601,7 +601,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 - [x] Event loop (Linux): move the feed prototype’s `server.rs` into `rt-tokio`. The worker owns a mio `Poll`, client sockets are registered through mio’s `Registry` (always edge-triggered), and only the poll fd goes to tokio via `AsyncFd`. One task per worker drains events.
 - [x] Event loop (macOS): the same code, mio uses kqueue. The tests pass there.
 - [ ] Event loop (Windows): fallback of one task per connection, as in `m0.rs`. Until then, linet needs Linux or macOS.
-- [x] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved. Also caps the reads per connection (`READS_CAP`), so one client that never pauses cannot hold the thread.
+- [x] Fairness: cap the events handled per wake-up and `yield_now` so async handlers and tokio libraries on the same thread are not starved. Also only one read per connection and turn, so one client that never pauses cannot hold the thread.
 - [x] Connection slab with generations (`GenSlab` + `Handle` in `core`).
 - [x] The epoll token carries key + generation to reject stale events.
 - [x] ~~Re-entrancy handled the ntex way~~: not needed. A handler gets `&mut dyn IoContext` for one call, so it cannot call into the loop again. What it asks for (another handler, a wake) is kept, and done after the call or in the next turn.

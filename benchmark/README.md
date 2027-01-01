@@ -47,8 +47,8 @@ Linux is a container in OrbStack on an M2, with the server on a CPU of its own.
 | 1 MiB upload, 3 connections | 116 µs | 110 µs (-5%) | – | – |
 | `cors` and two async middleware, without sockets | 380 ns | 305 ns (-20%) | 596 ns | 447 ns (-25%) |
 
-The ranges of the runs overlap for 16 and 32 KiB, and for the upload with 3 connections. `/` takes the same number of
-instructions as before, also with pipelining and with new connections. With TLS, large answers take the same time within
+The ranges of the runs overlap for 16 and 32 KiB, and for the upload with 3 connections. `/` takes 0.1 to
+0.2% more instructions than before, also with new connections, and less than 1% more with pipelining. With TLS, large answers take the same time within
 3%: encryption is most of it. A handler that adds headers itself, without middleware, takes 1 to 4% longer (without sockets).
 
 ## helloworld

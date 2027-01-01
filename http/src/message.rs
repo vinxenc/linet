@@ -339,10 +339,8 @@ impl Headers {
 
     /// Fails once if a value was not valid. The other headers can still be used after that.
     pub(crate) fn check(&mut self) -> Result<(), HttpError> {
-        let Some(added) = self.0.as_mut().filter(|added| added.invalid.is_some()) else {
-            return Ok(());
-        };
-        let invalid = Rc::make_mut(added).invalid.take();
+        let added = self.0.as_mut().filter(|added| added.invalid.is_some());
+        let invalid = added.and_then(|added| Rc::make_mut(added).invalid.take());
         invalid.map_or(Ok(()), |name| {
             let text = format!("the value of the header {name} is not valid");
             Err(HttpError::new(500, text))
