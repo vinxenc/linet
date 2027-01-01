@@ -13,7 +13,7 @@ use linet::{App, Server, Tls};
 fn main() -> std::io::Result<()> {
     let tls = Tls::from_pem_files("cert.pem", "key.pem")?;
     println!("listening on port 8443");
-    Server::new().tls(tls).listen("0.0.0.0:8443", async || {
+    Server::new().tls(tls).listen("[::]:8443", async || {
         let mut app = App::new();
         app.get("/", async |_, res| res.send("Hello, World!"));
         app

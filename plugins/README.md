@@ -8,7 +8,7 @@ pays nothing for it.
 | `cors(Cors { .. })` | Lets pages of other sites use the server, and answers preflight requests |
 | `logger(\|entry\| ...)` | Method, path, status and time of each request |
 | `slow_polls(limit, \|slow\| ...)` | Finds handlers that hold up the event loop: they compute for long, or block |
-| `AcceptLimits::new(open, per_second)` | How many clients a worker has, and takes per second. For `serve_with` |
+| `AcceptLimits::new(open, per_second)` | How many clients a worker has, and takes per second. For `Server::accept_policy` or `serve_with` |
 | `valid(value)` | Checks the rules of `#[derive(Validate)]` from [validator](https://docs.rs/validator): 400 if one is broken |
 
 For `#[derive(Validate)]`, add `validator = { version = "0.21", features = ["derive"] }` to your own dependencies.

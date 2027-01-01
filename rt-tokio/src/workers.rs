@@ -1,5 +1,5 @@
-use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc;
@@ -18,6 +18,8 @@ const BACKLOG: i32 = 4096;
 /// where one listener may get them all. With port 0 the system picks one port for all; read
 /// it with `local_addr`.
 ///
+/// `::` is for clients of IPv4 too, and the same as `0.0.0.0` if the system has no IPv6.
+///
 /// The address is shared through `SO_REUSEPORT`, so starting the server twice as the same user
 /// is not an error: both processes then get a part of the clients.
 pub fn bind(addr: SocketAddr, workers: NonZeroUsize) -> io::Result<Vec<TcpListener>> {
@@ -32,7 +34,7 @@ pub fn bind_with(
     workers: NonZeroUsize,
     backlog: i32,
 ) -> io::Result<Vec<TcpListener>> {
-    let first = listen(addr, backlog)?;
+    let first = listen_first(addr, backlog)?;
     let addr = first.local_addr()?; // the real port, if `addr` left it open
     let mut listeners = vec![first];
     for _ in 1..workers.get() {
@@ -41,14 +43,43 @@ pub fn bind_with(
     Ok(listeners)
 }
 
+/// What [`bind`] says about `::`.
+fn listen_first(addr: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
+    if addr.ip() != Ipv6Addr::UNSPECIFIED {
+        return listen(addr, backlog);
+    }
+    let in_use = |e: &io::Error| e.kind() == ErrorKind::AddrInUse;
+    let ipv4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, addr.port()));
+    // macOS does not mind if another server has the port for IPv4. All clients of IPv4 would then go
+    // to that one.
+    if let Err(e) = open(ipv4)
+        && in_use(&e)
+    {
+        return Err(e);
+    }
+    match listen(addr, backlog) {
+        Err(e) if !in_use(&e) => listen(ipv4, backlog),
+        result => result,
+    }
+}
+
 fn listen(addr: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
+    let sock = open(addr)?;
+    sock.listen(backlog)?;
+    Ok(sock.into())
+}
+
+/// A socket with this address that does not listen yet.
+fn open(addr: SocketAddr) -> io::Result<Socket> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     // As the standard library does: a restart need not wait for old connections to expire.
     sock.set_reuse_address(true)?;
     sock.set_reuse_port(true)?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(false)?; // the default depends on the system
+    }
     sock.bind(&addr.into())?;
-    sock.listen(backlog)?;
-    Ok(sock.into())
+    Ok(sock)
 }
 
 /// Runs `worker` once per listener, each on its own thread, and blocks until they end.
@@ -125,6 +156,27 @@ mod tests {
     fn a_port_owned_by_another_server_is_refused() {
         let other = TcpListener::bind(LOCALHOST).unwrap(); // without `SO_REUSEPORT`
         let err = bind(other.local_addr().unwrap(), NonZeroUsize::MIN).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn the_address_for_all_is_for_ipv4_and_ipv6() {
+        let listeners = bind((Ipv6Addr::UNSPECIFIED, 0).into(), NonZeroUsize::MIN).unwrap();
+        let addr = listeners[0].local_addr().unwrap();
+        TcpStream::connect((Ipv4Addr::LOCALHOST, addr.port())).unwrap();
+        // Not on a system without IPv6.
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            TcpStream::connect((Ipv6Addr::LOCALHOST, addr.port())).unwrap();
+        }
+        // A second server with the same port is no error, as `bind` says.
+        bind(addr, NonZeroUsize::MIN).unwrap();
+    }
+
+    #[test]
+    fn a_port_owned_by_another_server_for_ipv4_is_refused_for_all() {
+        let other = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap(); // without `SO_REUSEPORT`
+        let port = other.local_addr().unwrap().port();
+        let err = bind((Ipv6Addr::UNSPECIFIED, port).into(), NonZeroUsize::MIN).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     }
 

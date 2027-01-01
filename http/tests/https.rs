@@ -19,8 +19,8 @@ use linet_rt_tokio::{bind, run, serve};
 
 type Client = StreamOwned<ClientConnection, TcpStream>;
 
-/// A server that answers with the body of the request, or with 20 MB for `/large`, and what a
-/// client needs to trust it.
+/// A server that answers with the body of the request, or with 20 MB for `/large` and the address of
+/// the client for `/ip`, and what a client needs to trust it.
 fn start() -> (SocketAddr, Arc<ClientConfig>) {
     let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
     let cert = made.cert.der().clone();
@@ -50,6 +50,7 @@ fn start() -> (SocketAddr, Arc<ClientConfig>) {
             };
             let http = Http1::with_config(config, async |req: Request| match req.target() {
                 "/large" => Response::text("x".repeat(20_000_000)),
+                "/ip" => Response::text(req.ip().to_string()),
                 _ => Response::text(str::from_utf8(req.body()).unwrap().to_owned()),
             });
             let wm = Watermarks::default();
@@ -104,6 +105,16 @@ fn large_bodies_and_pipelined_requests_on_one_connection() {
     for _ in 0..2 {
         assert_eq!(body(&mut client).len(), 20_000_000);
     }
+}
+
+#[test]
+fn the_address_of_the_client_goes_through() {
+    let (addr, config) = start();
+    let mut client = connect(addr, config);
+    client
+        .write_all(b"GET /ip HTTP/1.1\r\nHost: a\r\n\r\n")
+        .unwrap();
+    assert_eq!(body(&mut client), b"127.0.0.1");
 }
 
 #[test]

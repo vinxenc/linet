@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::mem;
+use std::net::IpAddr;
 use std::range::Range;
 
 use linet_core::header::{
@@ -24,6 +25,7 @@ fn find<'a>(form: &'a [u8], name: &str) -> Option<Cow<'a, str>> {
 /// A request. It owns its bytes, so a handler can keep it for as long as it needs. It is complete,
 /// except for a handler that reads the body while it arrives: see [`read_body`](Self::read_body).
 pub struct Request {
+    ip: IpAddr,
     /// The bytes of the head as they came. The ranges are places in it.
     pub(crate) head: Vec<u8>,
     method: Range<usize>,
@@ -38,11 +40,12 @@ pub struct Request {
 
 impl Request {
     /// Copies `bytes`, which `head` was parsed from.
-    pub(crate) fn new(head: &Head, bytes: &[u8], body: &[u8]) -> Self {
+    pub(crate) fn new(head: &Head, bytes: &[u8], body: &[u8], ip: IpAddr) -> Self {
         // An empty value may be a slice of something else: then any empty range will do.
         let range = |part| bytes.subslice_range(part).unwrap_or_default();
         let headers = head.headers.iter();
         Self {
+            ip,
             method: range(head.method.as_bytes()),
             target: range(head.target.as_bytes()),
             headers: headers
@@ -52,6 +55,15 @@ impl Request {
             body: body.to_vec(),
             arriving: None,
         }
+    }
+
+    /// The address that the connection comes from. Behind a proxy, that is the one of the proxy, which
+    /// may tell the one of the client in a header such as `X-Forwarded-For`. Every client can send that
+    /// too, so believe it only if this is the address of your proxy.
+    ///
+    /// A client of IPv4 always has an address of IPv4, also if the server listens on `[::]`.
+    pub fn ip(&self) -> IpAddr {
+        self.ip
     }
 
     /// Case-sensitive, e.g. `GET`.
@@ -250,8 +262,7 @@ impl Response {
     /// what `handler` sends for something else. Add what the protocol needs, such as
     /// `Sec-WebSocket-Accept`, with [`header`](Self::header). Another status than 101 becomes 500.
     ///
-    /// # Panics
-    /// If `protocol` cannot be the value of a header.
+    /// A `protocol` that cannot be the value of a header also becomes 500.
     pub fn upgrade(protocol: &str, handler: Box<dyn ConnectionHandler>) -> Self {
         let mut headers = Headers::default();
         headers.add(UPGRADE.as_str(), protocol);
@@ -267,12 +278,14 @@ impl Response {
     /// as `Set-Cookie` needs it. Only `Content-Type` is replaced, also the one of
     /// [`content_type`](Self::content_type).
     ///
-    /// # Panics
-    /// If `name` is not a valid name, or `value` has other characters than visible ASCII, spaces
-    /// and tabs. So a line break from a client cannot start a header of its own.
+    /// If `value` has other characters than visible ASCII, spaces and tabs, the answer becomes a 500:
+    /// so a line break from a client cannot start a header of its own. With an [`App`](crate::App),
+    /// that is an error like any other: see [`Res::header`](crate::Res::header).
     ///
-    /// Also for `Connection`, `Content-Length`, `Date` and `Transfer-Encoding`, which only the
-    /// server sets: a wrong one would let the client take a part of a body for the next answer.
+    /// # Panics
+    /// If `name` is not a valid name. Also for `Connection`, `Content-Length`, `Date` and
+    /// `Transfer-Encoding`, which only the server sets: a wrong one would let the client take a part
+    /// of a body for the next answer.
     pub fn header(&mut self, name: &str, value: &str) {
         self.headers.add(name, value);
     }
@@ -291,48 +304,67 @@ impl Response {
 /// Only a pointer, because answers are moved through several futures: with a `Vec` in its place,
 /// each request to an `App` took 12 ns (5%) longer, also without any header.
 #[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::box_collection,
-    reason = "a Vec has the size of three pointers"
-)]
-pub(crate) struct Headers(Option<Box<Vec<(HeaderName, HeaderValue)>>>);
+pub(crate) struct Headers(Option<Box<Added>>);
+
+#[derive(Clone, Debug, Default)]
+struct Added {
+    list: Vec<(HeaderName, HeaderValue)>,
+    /// One that is not in the list, because its value is not valid. Not a panic: the value may come
+    /// from a client. Not a `Result` of `add` either, which every handler would have to look at.
+    invalid: Option<HeaderName>,
+}
 
 impl Headers {
-    /// See [`Response::header`].
+    /// See [`Response::header`]. Call [`check`](Self::check) before the headers are used.
     pub(crate) fn add(&mut self, name: &str, value: &str) {
         let name = HeaderName::from_bytes(name.as_bytes()).expect("the header name is not valid");
-        let value = HeaderValue::from_str(value).expect("the header value is not valid");
         assert!(
             ![CONNECTION, CONTENT_LENGTH, DATE, TRANSFER_ENCODING].contains(&name),
             "only the server sets {name}"
         );
-        let headers = self.0.get_or_insert_default();
+        let Added { list, invalid } = &mut **self.0.get_or_insert_default();
+        let Ok(value) = HeaderValue::from_str(value) else {
+            *invalid = Some(name);
+            return;
+        };
         if name == CONTENT_TYPE {
-            headers.retain(|(name, _)| name != CONTENT_TYPE);
+            list.retain(|(name, _)| name != CONTENT_TYPE);
         }
-        headers.push((name, value));
+        list.push((name, value));
+    }
+
+    /// Fails once if a value was not valid. The other headers can still be used after that.
+    pub(crate) fn check(&mut self) -> Result<(), HttpError> {
+        let invalid = self.0.as_mut().and_then(|added| added.invalid.take());
+        invalid.map_or(Ok(()), |name| {
+            let text = format!("the value of the header {name} is not valid");
+            Err(HttpError::new(500, text))
+        })
     }
 
     /// Without `Content-Type`, which belongs to a body that is not sent.
     pub(crate) fn without_content_type(mut self) -> Self {
-        if let Some(headers) = &mut self.0 {
-            headers.retain(|(name, _)| name != CONTENT_TYPE);
+        if let Some(added) = &mut self.0 {
+            added.list.retain(|(name, _)| name != CONTENT_TYPE);
         }
         self
     }
 
     pub(crate) fn as_slice(&self) -> &[(HeaderName, HeaderValue)] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        self.0.as_deref().map_or(&[], |added| &added.list)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::mem::MaybeUninit;
+    use std::net::Ipv4Addr;
 
     use linet_h1::parse_head;
 
     use super::*;
+
+    const IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
     #[test]
     fn a_request_has_what_was_parsed() {
@@ -340,9 +372,10 @@ mod tests {
             x-name: second\r\nBytes: \xff\r\nBYTES: text\r\n\r\n";
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes, &mut room).unwrap().unwrap();
-        let request = Request::new(&head, bytes, b"body");
+        let request = Request::new(&head, bytes, b"body", IP);
         assert_eq!((request.method(), request.target()), ("POST", "/a?b=c:d"));
         assert_eq!(request.body(), b"body");
+        assert_eq!(request.ip(), IP);
         for (name, value) in [
             ("host", Some("a:80")),
             ("empty", Some("")),
@@ -370,7 +403,7 @@ mod tests {
         let bytes = format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n");
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-        Request::new(&head, bytes.as_bytes(), b"")
+        Request::new(&head, bytes.as_bytes(), b"", IP)
     }
 
     #[test]
@@ -433,7 +466,7 @@ mod tests {
             let bytes = format!("GET / HTTP/{version}\r\nHost: a\r\n{headers}\r\n\r\n");
             let mut room = [const { MaybeUninit::uninit() }; 8];
             let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-            let request = Request::new(&head, bytes.as_bytes(), b"");
+            let request = Request::new(&head, bytes.as_bytes(), b"", IP);
             assert_eq!(request.wants_upgrade("websocket"), expected, "{bytes}");
         }
     }
@@ -441,10 +474,6 @@ mod tests {
     #[test]
     fn headers_that_would_break_the_answer_are_refused() {
         for (name, value) in [
-            ("X-A", "b\r\nX-C: d"),
-            ("X-A", "b\nX-C: d"),
-            ("X-A", "\0"),
-            ("X-A", "é"),
             ("X-A: b\r\nX-C", "d"),
             ("X A", "b"),
             ("", "b"),
@@ -458,6 +487,20 @@ mod tests {
                 std::panic::catch_unwind(add).is_err(),
                 "{name:?}: {value:?}"
             );
+        }
+        // Not a panic, because these may come from a client.
+        for value in ["b\r\nX-C: d", "b\nX-C: d", "\0", "é"] {
+            let mut headers = Headers::default();
+            headers.add("X-A", value);
+            headers.add("X-B", "valid");
+            let error = headers.check().unwrap_err().to_string();
+            assert_eq!(
+                error, "the value of the header x-a is not valid",
+                "{value:?}"
+            );
+            let names: Vec<_> = headers.as_slice().iter().map(|(name, _)| name).collect();
+            assert_eq!(names, ["x-b"]);
+            assert!(headers.check().is_ok(), "only once");
         }
     }
 }

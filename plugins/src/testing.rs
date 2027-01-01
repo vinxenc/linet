@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::task::Waker;
 use std::time::Duration;
 
@@ -34,6 +35,10 @@ impl IoContext for Io {
 
     fn write(&mut self, bytes: &[u8]) {
         self.output.extend_from_slice(bytes);
+    }
+
+    fn peer_ip(&self) -> IpAddr {
+        [192, 0, 2, 1].into()
     }
 
     fn readiness(&self) -> Readiness {

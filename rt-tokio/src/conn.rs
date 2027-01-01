@@ -1,6 +1,6 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
-use std::net::Shutdown;
+use std::net::{IpAddr, Shutdown};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ impl Socket for mio::net::TcpStream {
 /// flag stays set and the next `read` continues without needing a new event.
 pub struct Conn<S> {
     sock: S,
+    /// Kept, because to ask the system for it costs a call each time. Without the port, which would
+    /// make every connection larger.
+    peer: IpAddr,
     /// Bytes that the handler left for later: usually an incomplete request, or nothing.
     input: Vec<u8>,
     out: WriteBuf,
@@ -59,10 +62,11 @@ pub struct Conn<S> {
 }
 
 impl<S: Socket> Conn<S> {
-    /// Wraps a connected socket, which must already be non-blocking.
-    pub fn new(sock: S) -> Self {
+    /// Wraps a socket connected to `peer`, which must already be non-blocking.
+    pub fn new(sock: S, peer: IpAddr) -> Self {
         Self {
             sock,
+            peer,
             input: Vec::new(),
             out: WriteBuf::default(),
             // A new socket has room to write; it is readable once an event says so.
@@ -314,6 +318,10 @@ impl<S: Socket> IoContext for ConnIo<'_, S> {
         }
     }
 
+    fn peer_ip(&self) -> IpAddr {
+        self.conn.peer
+    }
+
     fn readiness(&self) -> Readiness {
         self.conn.readiness
     }
@@ -364,10 +372,12 @@ fn send(sock: &mut impl Write, readiness: &mut Readiness, bytes: &[u8]) -> Optio
 mod tests {
     use std::collections::VecDeque;
     use std::io;
+    use std::net::Ipv4Addr;
 
     use super::*;
 
     const WM: Watermarks = Watermarks { high: 8, low: 2 };
+    const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     fn noop() -> Waker {
         Waker::noop().clone()
@@ -428,21 +438,23 @@ mod tests {
 
     /// A readable connection with scripted reads and `room` bytes of socket buffer.
     fn conn<const N: usize>(reads: [io::Result<&'static [u8]>; N], room: usize) -> Conn<FakeSock> {
-        let mut c = Conn::new(FakeSock {
+        let sock = FakeSock {
             reads: reads.into(),
             room,
             ..FakeSock::default()
-        });
+        };
+        let mut c = Conn::new(sock, PEER);
         c.set_ready(Readiness::READABLE);
         c
     }
 
     #[test]
     fn does_not_read_before_an_event() {
-        let mut c = Conn::new(FakeSock {
+        let sock = FakeSock {
             reads: [Ok(&b"hi"[..])].into(),
             ..FakeSock::default()
-        });
+        };
+        let mut c = Conn::new(sock, PEER);
         assert!(!read(&mut c, &mut [0; 16]));
         assert_eq!(c.sock.reads.len(), 1);
     }

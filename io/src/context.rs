@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::task::Waker;
 use std::time::Duration;
 
@@ -23,6 +24,10 @@ pub trait IoContext {
 
     /// Sends bytes. The backend writes what the socket accepts and queues the rest.
     fn write(&mut self, bytes: &[u8]);
+
+    /// The address of the client, or of the proxy that has connected for it. One of IPv4 is always
+    /// written as such, never as `::ffff:1.2.3.4`.
+    fn peer_ip(&self) -> IpAddr;
 
     /// Last readiness reported for the socket, e.g. `READ_CLOSED` once the peer is done.
     fn readiness(&self) -> Readiness;

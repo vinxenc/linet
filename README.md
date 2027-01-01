@@ -2,7 +2,7 @@
 
 A fast HTTP/1.1 server framework for Rust on tokio, with an API in the style of Express. Each core
 runs one worker, and one task per worker handles all of its connections, so an idle connection
-costs about 210 bytes (3.9 KB with TLS) instead of a task. [benchmark/README.md](benchmark/README.md) compares it with
+costs about 230 bytes (3.9 KB with TLS) instead of a task. [benchmark/README.md](benchmark/README.md) compares it with
 hyper, actix-web, ntex and uWebSockets.
 
 **Status:** in development, not on crates.io, and the API may still change. See the
@@ -34,8 +34,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-`listen` starts one worker per core and serves clients from everywhere, as in Express. Ctrl-C and SIGTERM stop it
-once the open requests are answered. [Starting and stopping](#starting-and-stopping) has the settings.
+`listen` starts one worker per core and serves clients from everywhere (IPv4 and IPv6), as in Express. Ctrl-C and
+SIGTERM stop it once the open requests are answered. [Starting and stopping](#starting-and-stopping) has the settings.
 
 [`examples/app.rs`](examples/app.rs) is a larger one, with state, errors, middleware and a
 graceful stop:
@@ -86,6 +86,7 @@ fn routes(app: &mut App) {
 | `req.param("id")`, `req.query("page")`, `req.form("title")` | One value, decoded |
 | `req.header("accept")`, `req.header_all("cookie")` | Names in any case |
 | `req.body()` | The bytes |
+| `req.ip()` | The address of the client. Behind a proxy, the one of the proxy |
 | `req.json::<T>()`, `req.query_as::<T>()`, `req.params_as::<T>()`, `req.form_as::<T>()` | All values, as a type of yours |
 | `req.state()`, `req.locals` | See [State](#state) and [Middleware](#middleware) |
 
@@ -154,8 +155,10 @@ which the handler must return: one that sends nothing, or twice, does not compil
 
 - `send` is plain text, not HTML. For HTML, set the `Content-Type` with `header`.
 - A second header with the same name does not replace the first, except for `Content-Type`.
+- A value with other characters than visible ASCII, spaces and tabs is an error: a 500, which goes to `on_error`.
+  So encode what comes from a client, e.g. for a `Location`.
 - `Content-Length`, `Transfer-Encoding`, `Connection` and `Date` are set by the server only. Setting one,
-  or a name or value that is not valid, panics.
+  or a name that is not valid, panics.
 
 ### Streaming
 
@@ -363,13 +366,14 @@ The timeouts of HTTP end there: set one with `io.set_timeout`, or a silent clien
 
 ## Starting and stopping
 
-`linet::listen(port, app)` is `Server::new().listen(("0.0.0.0", port), app)`. A `Server` has these settings:
+`linet::listen(port, app)` is `Server::new().listen(("::", port), app)`. A `Server` has these settings:
 
 | | Default |
 | --- | --- |
 | `workers(n)` | One per core |
 | `config(Config { .. })` | See [Limits and timeouts](#limits-and-timeouts) |
 | `grace(time)` | 8 s: how long open requests may still take after a signal to stop |
+| `accept_policy(policy)` | Accepts everyone. See [Metrics and limits for connections](#metrics-and-limits-for-connections) |
 | `tls(tls)` | HTTP. See [HTTPS](#https) |
 
 ```rust,no_run
@@ -387,13 +391,15 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+`[::]:8080` is for clients from everywhere, and `0.0.0.0:8080` for those with IPv4. Of a name with several addresses,
+one is used, if possible for IPv4: so `localhost:8080` is `127.0.0.1:8080`.
+
 After Ctrl-C or SIGTERM it stops accepting, answers the requests that have begun, and `listen` returns. A second
 signal ends the process at once.
 
 ### By hand
 
-`listen` is made of parts that you can also put together yourself, for another way to stop, two ports, or an
-[`AcceptPolicy`](#metrics-and-limits-for-connections):
+`listen` is made of parts that you can also put together yourself, for another way to stop or two ports:
 
 ```rust,no_run
 use std::{io, thread};
@@ -427,10 +433,21 @@ The fields of `Config`:
 | `handler_timeout` | 60 s | 503, and the handler is dropped where it waits |
 | `idle_timeout` | 75 s | The connection is closed, also in the middle of a stream |
 
+The number of connections has no limit of its own, and each can hold a body of `max_body`. It is read before the
+middleware runs, so a check there, e.g. of a token, does not keep it out of the memory, except for an
+[upload](#large-bodies). So [limit the connections](#metrics-and-limits-for-connections) too.
+
 ## Metrics and limits for connections
 
-`serve_with` is `serve_until` with an `AcceptPolicy`. It decides about each new client of a worker, and gets the
-number of connections (`WorkerStats`) when one starts or ends:
+An `AcceptPolicy` decides about each new client of a worker, and gets the number of connections (`WorkerStats`) when one
+starts or ends. `linet-plugins` has a ready one:
+
+```rust,ignore
+// For each worker: at most 10,000 connections, and 500 new ones per second.
+Server::new().accept_policy(AcceptLimits::new(10_000, 500)).listen("[::]:8080", async || app())
+```
+
+Every worker gets a clone. One of your own:
 
 ```rust
 use std::collections::HashSet;
@@ -439,6 +456,7 @@ use std::time::Duration;
 
 use linet::{AcceptPolicy, Admit, WorkerStats};
 
+#[derive(Clone)]
 struct Policy {
     blocked: HashSet<IpAddr>,
 }
@@ -461,9 +479,9 @@ impl AcceptPolicy for Policy {
 }
 ```
 
-`linet-plugins` has a ready one, `AcceptLimits`, and two middlewares: `logger` gives you the status and the time of each
-request, and `slow_polls` tells which handlers hold up the event loop. [`examples/metrics.rs`](examples/metrics.rs)
-makes numbers for Prometheus of them. For spans of `tracing`, see the
+By hand, `serve_with` is `serve_until` with a policy. `linet-plugins` also has two middlewares: `logger` gives you the
+status and the time of each request, and `slow_polls` tells which handlers hold up the event loop.
+[`examples/metrics.rs`](examples/metrics.rs) makes numbers for Prometheus of them. For spans of `tracing`, see the
 [README of the plugins](plugins/README.md#metrics-and-tracing).
 
 ## HTTPS
@@ -472,7 +490,7 @@ Turn on the feature `tls` of `linet`, which needs a C compiler:
 
 ```rust,ignore
 let tls = Tls::from_pem_files("cert.pem", "key.pem")?;
-Server::new().tls(tls).listen("0.0.0.0:443", async || app())
+Server::new().tls(tls).listen("[::]:443", async || app())
 ```
 
 It speaks TLS 1.2 and 1.3, and clients resume their sessions with tickets. `Tls::new` takes a `ServerConfig` of

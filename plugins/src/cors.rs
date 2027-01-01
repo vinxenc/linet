@@ -1,4 +1,4 @@
-use linet_http::{Flow, HttpError, Req, Res, Response};
+use linet_http::{Flow, HttpError, Req, Res};
 
 /// Which pages may do what, for [`cors`]. By default pages of all sites may do everything, but
 /// without cookies.
@@ -67,7 +67,6 @@ pub fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpEr
         "credentials need a list of origins"
     );
     // Now, not at the first request.
-    let mut check = Response::text("");
     let texts = [&config.methods, &config.headers, &config.expose];
     let origins = match &config.origins {
         Origins::Any => &[][..],
@@ -79,7 +78,8 @@ pub fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpEr
         "credentials need lists without `*`"
     );
     for text in texts.into_iter().chain(origins) {
-        check.header("X-Check", text);
+        let valid = |b: u8| b == b'\t' || b == b' ' || b.is_ascii_graphic();
+        assert!(text.bytes().all(valid), "not valid in a header: {text:?}");
     }
 
     move |req, mut res| {

@@ -6,7 +6,8 @@ use std::time::Duration;
 ///
 /// `()` accepts everyone, and costs nothing. Called in the event loop, so it must not wait.
 pub trait AcceptPolicy {
-    /// A client has connected. `stats` counts it as accepted, but not as open yet.
+    /// A client has connected. `stats` counts it as accepted, but not as open yet. The address of one of
+    /// IPv4 is always written as such, never as `::ffff:1.2.3.4`.
     fn on_accept(&mut self, _peer: SocketAddr, _stats: &WorkerStats) -> Admit {
         Admit::Accept
     }

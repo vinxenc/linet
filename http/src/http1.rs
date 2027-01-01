@@ -553,7 +553,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 http10: head.http10,
                 keep_alive: head.keep_alive(),
             };
-            let mut request = Request::new(&head, head_bytes, &[]);
+            let mut request = Request::new(&head, head_bytes, &[], io.peer_ip());
             // Also if all of the body is here: the handler must not notice how the bytes arrive.
             let is_upload = !matches!(body, Rest::Length(0))
                 && self.shared.is_upload.as_ref().is_some_and(|f| f(&request));
@@ -719,6 +719,15 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
         date: &DateText,
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
+        // An `App` has made an answer of its own of that, unless its `on_error` did it.
+        let response = response.and_then(|mut response| match response.headers.check() {
+            Ok(()) => Some(response),
+            Err(error) => {
+                eprintln!("{error}");
+                caught(|| drop(response)); // a stream holds values of the application
+                None
+            }
+        });
         let keep_alive = response.is_some() && after.keep_alive && !self.draining;
         let response = match response {
             Some(response) if matches!(response.body, Body::Upgrade(_)) => {
@@ -1043,6 +1052,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
 #[cfg(test)]
 mod tests {
     use std::future::{Ready, pending, poll_fn, ready};
+    use std::net::IpAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
@@ -1092,6 +1102,10 @@ mod tests {
             if self.output.len() > self.room {
                 self.readiness.remove(WRITABLE);
             }
+        }
+
+        fn peer_ip(&self) -> IpAddr {
+            [192, 0, 2, 1].into()
         }
 
         fn readiness(&self) -> Readiness {
@@ -1509,10 +1523,39 @@ mod tests {
         let empty = get("GET", "/empty");
         assert!(empty.starts_with("HTTP/1.1 204 No Content|"), "{empty}");
         assert!(empty.ends_with("|x-a: 3||"), "{empty}");
-        // The panic becomes a 500 that has nothing of the bad header.
+        // A 500 that has nothing of the bad header. It is no panic, so the connection goes on.
         let bad = get("GET", "/bad");
         assert!(bad.starts_with("HTTP/1.1 500 "), "{bad}");
         assert!(!bad.to_lowercase().contains("x-"), "{bad}");
+        assert!(!bad.contains("Connection: close"), "{bad}");
+    }
+
+    #[test]
+    fn a_header_that_is_not_valid_is_a_500_without_an_app_too() {
+        let on_error = {
+            let mut app = crate::App::new();
+            app.on_error(|_, res| res.header("X-A", "\n").end());
+            app.get("/", async |_, _| Err(HttpError::new(400, "")));
+            Http1::new(app.into_handler()).handler()
+        };
+        let plain = |make: fn() -> Response| Http1::new(move |_| ready(make())).handler();
+        for mut handler in [
+            on_error,
+            plain(|| {
+                let mut response = Response::text("not sent");
+                response.header("X-A", "b\r\nX-C: d");
+                response
+            }),
+            plain(|| Response::upgrade("\n", Box::new(Next))),
+        ] {
+            let mut io = fake_io(usize::MAX);
+            io.input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+            handler.on_data(&mut io);
+            let output = String::from_utf8(io.output).unwrap();
+            assert!(output.starts_with("HTTP/1.1 500 "), "{output}");
+            assert!(!output.to_lowercase().contains("x-"), "{output}");
+            assert!(io.closing && io.next.is_none());
+        }
     }
 
     #[test]

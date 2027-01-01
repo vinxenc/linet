@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::future::{pending, poll_fn};
 use std::io::{self, ErrorKind};
 use std::mem;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,8 +74,8 @@ enum Timer {
 }
 
 /// Budget per connection, generation included; the handler's own data comes on top. The socket
-/// of `mio` is larger in debug builds.
-const _: () = assert!(size_of::<(u32, Slot)>() <= if cfg!(debug_assertions) { 136 } else { 128 });
+/// of `mio` is larger in debug builds. 16 of them are for the address of the client.
+const _: () = assert!(size_of::<(u32, Slot)>() <= if cfg!(debug_assertions) { 152 } else { 136 });
 
 /// Wakes one connection, from any thread. The handle may be stale: then nothing happens.
 struct ConnWaker {
@@ -396,7 +396,12 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
                 return;
             };
             match listener.accept() {
-                Ok((sock, peer)) => self.admit(sock, peer),
+                Ok((sock, mut peer)) => {
+                    // A client of IPv4 that comes to `::` has the address `::ffff:1.2.3.4`, which is
+                    // not equal to the one that a list of addresses has.
+                    peer.set_ip(peer.ip().to_canonical());
+                    self.admit(sock, peer);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => self.can_accept = false,
                 // Only this client is gone; others may be waiting behind it.
                 Err(e)
@@ -431,14 +436,14 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
                 (self.new_handler)()
             }
         };
-        self.open(sock, handler);
+        self.open(sock, peer.ip(), handler);
     }
 
-    fn open(&mut self, sock: TcpStream, handler: Box<dyn ConnectionHandler>) {
+    fn open(&mut self, sock: TcpStream, peer: IpAddr, handler: Box<dyn ConnectionHandler>) {
         self.stats.open += 1;
         let _ = sock.set_nodelay(true); // only a latency hint
         let handle = self.conns.insert(Slot {
-            conn: Conn::new(sock),
+            conn: Conn::new(sock, peer),
             handler,
             watching_write: false,
             queued: false,
@@ -680,6 +685,8 @@ fn readiness(event: &Event) -> Readiness {
 mod tests {
     use std::cell::Cell;
     use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::num::NonZeroUsize;
     use std::rc::Rc;
     use std::task::Waker;
     use std::thread;
@@ -1764,6 +1771,61 @@ mod tests {
             let answer = timeout(Duration::from_millis(100), waiting.read_u8()).await;
             assert!(answer.is_err(), "accepted during the pause");
             echo_once(&mut first, b"after").await;
+        };
+        tokio::select! {
+            result = server => panic!("server ended: {result:?}"),
+            out = timeout(Duration::from_secs(10), clients) => out.expect("client is stuck"),
+        }
+    }
+
+    /// Keeps the address of the last client that a policy got.
+    struct Last(Rc<Cell<Option<IpAddr>>>);
+
+    impl AcceptPolicy for Last {
+        fn on_accept(&mut self, peer: SocketAddr, _stats: &WorkerStats) -> Admit {
+            self.0.set(Some(peer.ip()));
+            Admit::Accept
+        }
+    }
+
+    /// Sends the address of the client.
+    struct WhoAmI;
+
+    impl ConnectionHandler for WhoAmI {
+        fn on_open(&mut self, io: &mut dyn IoContext) {
+            let ip = io.peer_ip().to_string();
+            io.write(ip.as_bytes());
+            io.shutdown();
+        }
+
+        fn on_data(&mut self, _io: &mut dyn IoContext) {}
+
+        fn on_timeout(&mut self, _io: &mut dyn IoContext) {}
+    }
+
+    #[tokio::test]
+    async fn a_client_of_ipv4_has_its_own_address_on_a_listener_for_all() {
+        let all = (Ipv6Addr::UNSPECIFIED, 0).into();
+        let listener = crate::bind(all, NonZeroUsize::MIN).unwrap().remove(0);
+        let addr = listener.local_addr().unwrap();
+        let last = Rc::new(Cell::new(None));
+        let server = serve_with(
+            listener,
+            Watermarks::default(),
+            Last(last.clone()),
+            || Box::new(WhoAmI),
+            pending(),
+            Duration::ZERO,
+        );
+        let clients = async {
+            let ips: [IpAddr; 2] = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+            // Without `::1` on a system without IPv6.
+            let known = |ip: &IpAddr| std::net::TcpListener::bind((*ip, 0)).is_ok();
+            for ip in ips.into_iter().filter(known) {
+                let mut client = Client::connect((ip, addr.port())).await.unwrap();
+                assert_eq!(read_all(&mut client).await, ip.to_string().as_bytes());
+                assert_eq!(last.get(), Some(ip));
+            }
         };
         tokio::select! {
             result = server => panic!("server ended: {result:?}"),

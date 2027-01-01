@@ -156,7 +156,7 @@ Protocol code is separated from I/O by an intermediate layer modelled on ntex's 
 | Event loop | Linux/macOS: one mio Poll per worker (epoll/kqueue inside mio, no hand-written syscalls), its fd registered with tokio via AsyncFd, one task per worker. Windows: one task per connection | M0 prototype: 65 B vs 953 B per idle connection, same throughput |
 | API style | Express-style: app.get(path, handler), (req, res, next) middleware, res consumed into a Sent token | Clear and familiar to Node developers, easy porting; typed helpers sit on top |
 | Connection distribution | SO\_REUSEPORT, one listener per worker (socket2) | No central accept thread |
-| Connection state | Slab + generation; one entry of at most 128 bytes (now 104: `Conn` 72, handler box 16, flags, generation), checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
+| Connection state | Slab + generation; one entry of at most 136 bytes (now 136, 16 of them for the address of the client), checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
 | Read buffer | One shared buffer per worker; only an incomplete request is kept per connection | The biggest memory saving for idle connections |
 | Write buffer | Allocated lazily on `WouldBlock`, flushed with vectored writes; reading pauses above 64 KiB queued | Connections without backpressure hold nothing |
 | Parser | `httparse` plus stricter checks, sans-IO, zero-copy | Widely used and fuzzed; see `docs/adr/0001-httparse.md` |
@@ -679,7 +679,7 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] `Req`: `header_all`, `query_as::<T>()`, `params_as::<T>()`, `form`/`form_as::<T>()`: 400 if a value does not fit, 415 if the body is not a form. No middleware is needed for them, nor for `json::<T>()`.
 - [x] `Req`: `locals`, one value of each type.
 - [x] `Res`: `status()`, `json()`, `send()`, `end()`. They return `Sent`, which holds the answer, and a handler must return it: so one that does not send fails to compile, and no `Drop` has to answer 500.
-- [x] `Res`: `header()`. Unlike in Express, a second header with the same name does not replace the first, except for `Content-Type`. A name or value that is not valid panics, so the answer is 500; so does a header that only the server sets (`Content-Length`, `Transfer-Encoding`, `Connection`, `Date`).
+- [x] `Res`: `header()`. Unlike in Express, a second header with the same name does not replace the first, except for `Content-Type`. A name that is not valid panics, so the answer is 500; so does a header that only the server sets (`Content-Length`, `Transfer-Encoding`, `Connection`, `Date`). A value that is not valid is an error of its step instead (2027-01-01): a 500 that goes to `on_error`, because the value may come from a client. `header` returns no `Result`, which every handler would have to look at: `Headers` remembers it, and `check` is called where a step ends.
 - [x] `Res`: streaming body, `res.stream(async |body| { body.write(..).await; Ok(()) })`, chunked. The handler returns its `Sent` at once and the body is written after it, so middleware and `on_error` work as before; with a `res.write()` as in Express, the head would be gone while middleware can still change the answer. The body gets its writer by reference, so it cannot leave it behind in a task that nobody stops.
   - Backpressure: the body is not polled while output is queued, and `write` waits if 16 KiB are left from earlier calls. Cork: what is written between two waits is one chunk.
   - An error or a panic closes the connection without the last chunk. HTTP/1.0 has no chunks: there the body ends with the connection.
@@ -725,6 +725,9 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
   - [ ] ALPN `h2`, once there is HTTP/2: `Tls` then has to choose between two handlers after the handshake.
 - [x] Hooks for metrics and tracing: `AcceptPolicy`, `WorkerStats`, `logger`, `slow_polls` and `examples/metrics.rs`. A span for each request is a middleware of three lines: see `plugins/README.md`.
 - [x] Configuration: `bind` takes the number of workers, `bind_with` also the backlog, and `Config` the limits and timeouts.
+- [x] `Server::accept_policy` (2027-01-01), so that an application that uses `Server` can limit its connections too. Each worker gets a clone. Without one, it is `()` as before.
+- [x] The address of the client (2027-01-01): `req.ip()`, from `IoContext::peer_ip`. The worker keeps it, because `getpeername` for every request would be a system call more. That takes 16 bytes of every connection (`Slot`: 120 → 136), and would take 32 with the port. Together with the check of the headers it costs about 100 instructions per request: 6,699 before and 6,795 after (pipelined), about 30 of them for the address.
+- [x] `listen` takes clients of IPv4 and IPv6 (2027-01-01): `[::]` with one socket for both, and `0.0.0.0` if the system has no IPv6. The worker turns `::ffff:1.2.3.4` into `1.2.3.4`, or no list of addresses in an `AcceptPolicy` would match. Of a name, the first address for IPv4 is used, as in Go: so `localhost` is `127.0.0.1`.
 - [x] Documentation and examples: `hello`, `upload` (files), `notes` (JSON and a database with sqlx), `metrics`, and the README.
 
 #### M5. Hardening and release 0.1
