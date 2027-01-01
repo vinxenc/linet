@@ -1,5 +1,6 @@
 //! What must be true for all bytes that a client can send. Shared by the proptest and the fuzz target.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Wake, Waker};
@@ -40,6 +41,10 @@ impl IoContext for Io {
     fn write(&mut self, bytes: &[u8]) {
         assert!(!self.closing, "output after the end");
         self.output.extend_from_slice(bytes);
+    }
+
+    fn peer_ip(&self) -> IpAddr {
+        [192, 0, 2, 1].into()
     }
 
     fn readiness(&self) -> Readiness {

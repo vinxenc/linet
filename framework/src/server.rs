@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::net::{Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use std::{io, process, thread};
@@ -7,14 +7,14 @@ use std::{io, process, thread};
 #[cfg(feature = "tls")]
 use linet_http::Tls;
 use linet_http::{App, Config};
-use linet_io::Watermarks;
-use linet_rt_tokio::{bind, run, serve_until};
+use linet_io::{AcceptPolicy, Watermarks};
+use linet_rt_tokio::{bind, run, serve_with};
 use tokio::runtime;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-/// Serves an app on `port`, for clients from everywhere (`0.0.0.0`), as Express does. The same as
-/// [`Server::listen`] with the default settings.
+/// Serves an app on `port`, for clients from everywhere, as Express does: with IPv4 and IPv6, if the
+/// system has it. The same as [`Server::listen`] on `[::]` with the default settings.
 ///
 /// ```no_run
 /// # use linet::App;
@@ -34,7 +34,7 @@ where
     F: AsyncFnOnce() -> O + Clone + Send + 'static,
     O: Into<Result<App<S>, Box<dyn Error + Send + Sync>>>,
 {
-    Server::new().listen((Ipv4Addr::UNSPECIFIED, port), app)
+    Server::new().listen((Ipv6Addr::UNSPECIFIED, port), app)
 }
 
 /// The settings of a server, all with a default.
@@ -51,10 +51,11 @@ where
 /// ```
 #[derive(Clone, Debug)]
 #[must_use = "it does nothing until `listen`"]
-pub struct Server {
+pub struct Server<P = ()> {
     workers: Option<NonZeroUsize>,
     config: Config,
     grace: Duration,
+    policy: P,
     #[cfg(feature = "tls")]
     tls: Option<Tls>,
 }
@@ -66,6 +67,7 @@ impl Default for Server {
             config: Config::default(),
             // Less than the 10 s after which `docker stop` kills.
             grace: Duration::from_secs(8),
+            policy: (),
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -76,7 +78,9 @@ impl Server {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<P> Server<P> {
     /// How many threads serve clients, each with an app of its own. The default is one per core.
     ///
     /// # Panics
@@ -98,6 +102,46 @@ impl Server {
         self
     }
 
+    /// Decides about each new client, for example to limit how many connections there are: without one,
+    /// only the system limits them, and each can hold a body of [`Config::max_body`]. `AcceptLimits` of
+    /// `linet-plugins` is a ready one.
+    ///
+    /// Every worker gets a clone, and counts only its own connections. So a limit for the whole server
+    /// has to be divided by the number of workers.
+    ///
+    /// ```no_run
+    /// use std::net::SocketAddr;
+    ///
+    /// use linet::{AcceptPolicy, Admit, App, Server, WorkerStats};
+    ///
+    /// #[derive(Clone)]
+    /// struct AtMost(usize);
+    ///
+    /// impl AcceptPolicy for AtMost {
+    ///     fn on_accept(&mut self, _peer: SocketAddr, stats: &WorkerStats) -> Admit {
+    ///         if stats.open < self.0 { Admit::Accept } else { Admit::Close }
+    ///     }
+    /// }
+    ///
+    /// Server::new()
+    ///     .accept_policy(AtMost(1000))
+    ///     .listen("127.0.0.1:8080", async || App::new())
+    /// # .unwrap();
+    /// ```
+    ///
+    /// With `tls`, [`Admit::Respond`](linet_io::Admit::Respond) does not reach the client: it is not
+    /// encrypted.
+    pub fn accept_policy<Q: AcceptPolicy>(self, policy: Q) -> Server<Q> {
+        Server {
+            workers: self.workers,
+            config: self.config,
+            grace: self.grace,
+            policy,
+            #[cfg(feature = "tls")]
+            tls: self.tls,
+        }
+    }
+
     /// HTTPS instead of HTTP.
     #[cfg(feature = "tls")]
     pub fn tls(mut self, tls: Tls) -> Self {
@@ -108,6 +152,10 @@ impl Server {
     /// Serves until the process gets SIGINT (Ctrl-C) or SIGTERM (`kill`, `docker stop`). Then it
     /// answers the requests that have begun, for at most [`grace`](Self::grace), and returns. A
     /// second signal ends the process at once, with status 130.
+    ///
+    /// `[::]:8080` is for clients from everywhere, and `0.0.0.0:8080` for those with IPv4. Of a name
+    /// with several addresses only one is used, the first for IPv4 if there is one: so `localhost` is
+    /// `127.0.0.1`.
     ///
     /// `app` runs once per worker, on its thread: so the state of an app needs no lock, but every
     /// worker has its own. It can await, e.g. a connection to a database, and return the [`App`], or a
@@ -140,11 +188,12 @@ impl Server {
     /// If `app` panics, or a value of the [`Config`] is not possible.
     pub fn listen<S, F, O>(self, addr: impl ToSocketAddrs, app: F) -> io::Result<()>
     where
+        P: AcceptPolicy + Clone + Send + 'static,
         S: 'static,
         F: AsyncFnOnce() -> O + Clone + Send + 'static,
         O: Into<Result<App<S>, Box<dyn Error + Send + Sync>>>,
     {
-        let addr = addr.to_socket_addrs()?.next();
+        let addr = one_of(addr.to_socket_addrs()?);
         let addr = addr.ok_or_else(|| io::Error::other("the name has no address"))?;
         let workers = self
             .workers
@@ -167,9 +216,16 @@ impl Server {
                 http.handler()
             };
             let stop = async { drop(stopping.wait_for(|&stop| stop).await) };
-            serve_until(listener, Watermarks::default(), handler, stop, self.grace).await
+            let wm = Watermarks::default();
+            serve_with(listener, wm, self.policy, handler, stop, self.grace).await
         })
     }
+}
+
+/// What [`Server::listen`] says about names. A client that gets both addresses of `localhost` tries the
+/// other one if `::1` refuses it, but one that asks for `127.0.0.1` has no other.
+fn one_of(addrs: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    addrs.min_by_key(SocketAddr::is_ipv6) // the first of those that are equal
 }
 
 fn into_io(error: Box<dyn Error + Send + Sync>) -> io::Error {
@@ -217,6 +273,8 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::Arc;
+
+    use linet_io::{Admit, WorkerStats};
 
     use super::*;
 
@@ -279,6 +337,19 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct AtMost(usize);
+
+    impl AcceptPolicy for AtMost {
+        fn on_accept(&mut self, _peer: SocketAddr, stats: &WorkerStats) -> Admit {
+            if stats.open < self.0 {
+                Admit::Accept
+            } else {
+                Admit::Respond(b"full")
+            }
+        }
+    }
+
     fn answer(mut client: TcpStream) -> String {
         let mut answer = String::new();
         client.read_to_string(&mut answer).unwrap();
@@ -293,6 +364,7 @@ mod tests {
         };
         let port: u16 = std::env::var("LINET_TEST_PORT").unwrap().parse().unwrap();
         let server = Server::new().workers(1).grace(Duration::from_secs(60));
+        let server = server.accept_policy(AtMost(if kind == "full" { 1 } else { 1000 }));
         let result = server.listen((HOST, port), async move || {
             if kind == "setup" {
                 println!("\nsetup");
@@ -337,6 +409,15 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_limits_the_connections() {
+        let mut server = Process::start("full");
+        server.wait_for("ready");
+        let _first = server.send("/never");
+        server.wait_for("never");
+        assert_eq!(answer(server.send("/count")), "full");
+    }
+
+    #[test]
     fn a_second_signal_ends_the_process() {
         let mut server = Process::start("app");
         server.wait_for("ready");
@@ -354,6 +435,21 @@ mod tests {
         }
         server.signal("-INT");
         assert_eq!(server.end().code(), Some(130));
+    }
+
+    #[test]
+    fn a_name_stands_for_its_first_address_for_ipv4() {
+        for (addrs, expected) in [
+            (
+                &["[::1]:1", "127.0.0.1:1", "127.0.0.2:1"][..],
+                Some("127.0.0.1:1"),
+            ),
+            (&["[::1]:1", "[::2]:1"], Some("[::1]:1")),
+            (&[], None),
+        ] {
+            let addrs = addrs.iter().map(|addr| addr.parse().unwrap());
+            assert_eq!(one_of(addrs), expected.map(|addr| addr.parse().unwrap()));
+        }
     }
 
     #[test]

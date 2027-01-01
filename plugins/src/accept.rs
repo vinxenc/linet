@@ -7,7 +7,8 @@ const WINDOW: Duration = Duration::from_secs(1);
 const FULL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
     Content-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n";
 
-/// Limits the clients of one worker. Give each worker one of its own, to
+/// Limits the clients of one worker. For `Server::accept_policy` of `linet`, which gives each worker one
+/// of its own, or for
 /// [`serve_with`](https://github.com/vinxenc/linet/blob/master/rt-tokio/src/worker.rs).
 ///
 /// ```

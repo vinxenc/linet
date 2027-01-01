@@ -26,8 +26,11 @@ impl<S> Next<S> {
     /// The answer to an error that this middleware makes itself, also in place of another one, has
     /// only the headers that `res` had when it came here. So add a middleware whose headers
     /// must be on every answer, as for CORS, before those that replace errors.
-    pub fn run(self, req: Req<S>, res: Res) -> impl Future<Output = Result<Sent, HttpError>> {
-        (self.0)(req, res)
+    pub fn run(self, req: Req<S>, mut res: Res) -> impl Future<Output = Result<Sent, HttpError>> {
+        match res.headers.check() {
+            Ok(()) => (self.0)(req, res),
+            Err(error) => Box::pin(ready(Err(error.keep(res.headers)))),
+        }
     }
 }
 
@@ -37,6 +40,17 @@ pub enum Flow {
     Continue(Res),
     /// This is the answer.
     Respond(Sent),
+}
+
+impl Flow {
+    /// An error in place of a header that is not valid: what comes after it must not run.
+    fn check(mut self) -> Result<Self, HttpError> {
+        match &mut self {
+            Self::Continue(res) => res.headers.check()?,
+            Self::Respond(sent) => sent.check()?,
+        }
+        Ok(self)
+    }
 }
 
 /// Puts `layers` in front of `endpoint`. The first one runs first.
@@ -98,7 +112,7 @@ where
         let middleware = middleware.clone();
         Rc::new(move |mut req, res| {
             let headers = res.headers.clone();
-            match middleware(&mut req, res) {
+            match middleware(&mut req, res).and_then(Flow::check) {
                 // No future of its own: this is what makes it faster than `layer`.
                 Ok(Flow::Continue(res)) => next(req, res),
                 Ok(Flow::Respond(sent)) => Box::pin(ready(Ok(sent))),
@@ -138,6 +152,7 @@ where
     fn poll(self: Pin<&mut Self>, context: &mut Context) -> Poll<Self::Output> {
         let this = self.project();
         let result = ready!(this.step.poll(context)).into();
+        let result = result.and_then(|mut sent| sent.check().map(|()| sent));
         Poll::Ready(result.map_err(|error| error.keep(mem::take(this.headers))))
     }
 }

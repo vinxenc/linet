@@ -312,7 +312,8 @@ SERVERS="linet linet-tls" benchmark/idle_connections.sh
 
 Results of 2026-12-31. A connection with TLS needs 3.9 KB, 3.7 KB more than one without. What takes them is
 not measured. Without TLS it is 207 B now, not 135 B as on 2026-12-24: since then linet got bodies, timeouts and
-async handlers.
+async handlers. On 2027-01-01 the address of the client was added: 226 B instead of 210 B, with 30000 connections
+(median of 3 runs of each, without TLS).
 
 - linet b0cb4a1, with the client of the next commit
 - Linux 7.3.7-orbstack aarch64, rustc 1.100.1 (20ddd0171 2026-11-25), rustls 0.23.49, aws-lc-rs 1.20.0

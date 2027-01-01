@@ -6,6 +6,7 @@
 
 use std::io;
 use std::mem;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::task::Waker;
@@ -410,6 +411,10 @@ impl IoContext for TlsIo<'_> {
         }
     }
 
+    fn peer_ip(&self) -> IpAddr {
+        self.io.peer_ip()
+    }
+
     fn readiness(&self) -> Readiness {
         let mut ready = self.io.readiness();
         ready.remove(Readiness::READ_CLOSED);
@@ -481,6 +486,10 @@ mod tests {
         fn write(&mut self, bytes: &[u8]) {
             assert!(!self.closing, "nothing is written after the end");
             self.output.extend_from_slice(bytes);
+        }
+
+        fn peer_ip(&self) -> IpAddr {
+            [192, 0, 2, 1].into()
         }
 
         fn readiness(&self) -> Readiness {
