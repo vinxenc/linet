@@ -52,8 +52,7 @@ fn listen_first(addr: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
     let ipv4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, addr.port()));
     // macOS does not mind if another server has the port for IPv4. All clients of IPv4 would then go
     // to that one.
-    if addr.port() != 0
-        && let Err(e) = open(ipv4)
+    if let Err(e) = open(ipv4)
         && in_use(&e)
     {
         return Err(e);

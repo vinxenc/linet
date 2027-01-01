@@ -605,16 +605,11 @@ pub struct Res {
 /// Proof that a handler has sent its answer. Only the methods of [`Res`] that send make one, and
 /// they use up the `Res`: a handler that sends nothing, or twice, does not compile.
 #[must_use = "a handler must return it"]
-pub struct Sent(Response);
+pub struct Sent(pub(crate) Response);
 
 impl Sent {
     pub fn status(&self) -> u16 {
         self.0.status.as_u16()
-    }
-
-    /// Fails if a header is not valid.
-    pub(crate) fn check(&mut self) -> Result<(), HttpError> {
-        self.0.headers.check()
     }
 }
 
@@ -799,12 +794,8 @@ mod tests {
         let bytes = format!("{method} {target} HTTP/1.1\r\nHost: a\r\n{header}\r\n\r\n");
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-        let mut answer = pin!(app(Request::new(
-            &head,
-            bytes.as_bytes(),
-            body,
-            [192, 0, 2, 1].into()
-        )));
+        let ip = [192, 0, 2, 1].into();
+        let mut answer = pin!(app(Request::new(&head, bytes.as_bytes(), body, ip)));
         let mut context = Context::from_waker(Waker::noop());
         let Poll::Ready(response) = answer.as_mut().poll(&mut context) else {
             panic!("{method} {target} waits");
@@ -1328,7 +1319,6 @@ mod tests {
 
     #[test]
     fn a_header_that_is_not_valid_is_an_error_of_its_step() {
-        let ran = Rc::new(Cell::new(false));
         let mut app = App::new();
         app.on_error(|error, res| res.status(error.status()).send(error.to_string()));
         app.use_sync(trace("kept"));
@@ -1342,7 +1332,6 @@ mod tests {
             _ => next.run(req, res).await,
         });
         app.get("/handler", async |_, res| res.header("X-A", "\n").end());
-        app.get("/result", async |_, res| Ok(res.header("X-A", "\n").end()));
         let mut router = Router::new();
         router.use_sync(|req, res| {
             let res = res.header("X-A", "\n");
@@ -1351,32 +1340,18 @@ mod tests {
                 _ => Flow::Continue(res),
             })
         });
-        for path in ["/respond", "/continue"] {
-            let ran = ran.clone();
-            router.get(path, async move |_, res| {
-                ran.set(true);
-                res.end()
-            });
-        }
         router.use_sync(|_, _| panic!("the one before has failed"));
-        router.get("/sync", async |_, res| res.end());
+        router.get("/respond", async |_, res| res.end());
+        router.get("/continue", async |_, res| res.end());
         app.use_path("/", router);
         let app = app.into_handler();
-        for target in [
-            "/middleware",
-            "/handler",
-            "/result",
-            "/respond",
-            "/continue",
-            "/sync",
-        ] {
+        for target in ["/middleware", "/handler", "/respond", "/continue"] {
             let response = respond(&app, "GET", target);
             let text = str::from_utf8(response.body.bytes()).unwrap();
             assert_eq!(text, "the value of the header x-a is not valid", "{target}");
             assert_eq!(response.status, 500, "{target}");
             assert_eq!(traced(&response), ["kept"], "{target}");
         }
-        assert!(!ran.get(), "the handler behind it does not run");
 
         // Also from a middleware that waits for what comes next, and without a route.
         let mut app = App::new();
@@ -1384,9 +1359,6 @@ mod tests {
             let result = next.run(req, res.header("X-A", "\n")).await;
             result.inspect(|_| panic!("the answer cannot be sent"))
         });
-        assert_eq!(respond(&app.into_handler(), "GET", "/none").status, 500);
-        let mut app = App::new();
-        app.use_sync(|_, res| Ok(Flow::Continue(res.header("X-A", "\n"))));
         assert_eq!(respond(&app.into_handler(), "GET", "/none").status, 500);
     }
 

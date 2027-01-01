@@ -47,7 +47,7 @@ impl Flow {
     fn check(mut self) -> Result<Self, HttpError> {
         match &mut self {
             Self::Continue(res) => res.headers.check()?,
-            Self::Respond(sent) => sent.check()?,
+            Self::Respond(sent) => sent.0.headers.check()?,
         }
         Ok(self)
     }
@@ -152,7 +152,7 @@ where
     fn poll(self: Pin<&mut Self>, context: &mut Context) -> Poll<Self::Output> {
         let this = self.project();
         let result = ready!(this.step.poll(context)).into();
-        let result = result.and_then(|mut sent| sent.check().map(|()| sent));
+        let result = result.and_then(|mut sent| sent.0.headers.check().map(|()| sent));
         Poll::Ready(result.map_err(|error| error.keep(mem::take(this.headers))))
     }
 }

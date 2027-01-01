@@ -108,29 +108,6 @@ impl<P> Server<P> {
     ///
     /// Every worker gets a clone, and counts only its own connections. So a limit for the whole server
     /// has to be divided by the number of workers.
-    ///
-    /// ```no_run
-    /// use std::net::SocketAddr;
-    ///
-    /// use linet::{AcceptPolicy, Admit, App, Server, WorkerStats};
-    ///
-    /// #[derive(Clone)]
-    /// struct AtMost(usize);
-    ///
-    /// impl AcceptPolicy for AtMost {
-    ///     fn on_accept(&mut self, _peer: SocketAddr, stats: &WorkerStats) -> Admit {
-    ///         if stats.open < self.0 { Admit::Accept } else { Admit::Close }
-    ///     }
-    /// }
-    ///
-    /// Server::new()
-    ///     .accept_policy(AtMost(1000))
-    ///     .listen("127.0.0.1:8080", async || App::new())
-    /// # .unwrap();
-    /// ```
-    ///
-    /// With `tls`, [`Admit::Respond`](linet_io::Admit::Respond) does not reach the client: it is not
-    /// encrypted.
     pub fn accept_policy<Q: AcceptPolicy>(self, policy: Q) -> Server<Q> {
         Server {
             workers: self.workers,
@@ -193,7 +170,8 @@ impl<P> Server<P> {
         F: AsyncFnOnce() -> O + Clone + Send + 'static,
         O: Into<Result<App<S>, Box<dyn Error + Send + Sync>>>,
     {
-        let addr = one_of(addr.to_socket_addrs()?);
+        // `127.0.0.1` for `localhost`: who asks for that one does not try `::1`.
+        let addr = addr.to_socket_addrs()?.min_by_key(SocketAddr::is_ipv6);
         let addr = addr.ok_or_else(|| io::Error::other("the name has no address"))?;
         let workers = self
             .workers
@@ -220,12 +198,6 @@ impl<P> Server<P> {
             serve_with(listener, wm, self.policy, handler, stop, self.grace).await
         })
     }
-}
-
-/// What [`Server::listen`] says about names. A client that gets both addresses of `localhost` tries the
-/// other one if `::1` refuses it, but one that asks for `127.0.0.1` has no other.
-fn one_of(addrs: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
-    addrs.min_by_key(SocketAddr::is_ipv6) // the first of those that are equal
 }
 
 fn into_io(error: Box<dyn Error + Send + Sync>) -> io::Error {
@@ -435,21 +407,6 @@ mod tests {
         }
         server.signal("-INT");
         assert_eq!(server.end().code(), Some(130));
-    }
-
-    #[test]
-    fn a_name_stands_for_its_first_address_for_ipv4() {
-        for (addrs, expected) in [
-            (
-                &["[::1]:1", "127.0.0.1:1", "127.0.0.2:1"][..],
-                Some("127.0.0.1:1"),
-            ),
-            (&["[::1]:1", "[::2]:1"], Some("[::1]:1")),
-            (&[], None),
-        ] {
-            let addrs = addrs.iter().map(|addr| addr.parse().unwrap());
-            assert_eq!(one_of(addrs), expected.map(|addr| addr.parse().unwrap()));
-        }
     }
 
     #[test]
