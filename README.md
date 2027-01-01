@@ -12,43 +12,36 @@ hyper, actix-web, ntex and uWebSockets.
 
 ```toml
 [dependencies]
-linet-http = { git = "https://github.com/vinxenc/linet" }
-linet-io = { git = "https://github.com/vinxenc/linet" }
-linet-rt-tokio = { git = "https://github.com/vinxenc/linet" }
-serde = { version = "1", features = ["derive"] }
+linet = { git = "https://github.com/vinxenc/linet" }
+serde = { version = "1", features = ["derive"] } # for JSON
 serde_json = "1"
-tokio = { version = "1", features = ["time"] } # for the example with a timer
+tokio = { version = "1", features = ["time"] } # for timers
 ```
 
 ```rust,no_run
-use std::{io, thread};
+use linet::App;
 
-use linet_http::{App, Http1};
-use linet_io::Watermarks;
-use linet_rt_tokio::{bind, run, serve};
-
-fn main() -> io::Result<()> {
-    let workers = thread::available_parallelism()?;
-    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
-    run(listeners, |listener| async move {
-        // Runs once per worker, each on its own thread.
+fn main() -> std::io::Result<()> {
+    linet::listen(8080, async || {
         let mut app = App::new();
         app.get("/", async |_, res| res.send("Hello, World!"));
         app.get("/hello/:name", async |req, res| match req.param("name") {
             Some(name) => res.send(format!("Hello, {name}!")),
             None => res.status(400).send("the name is not UTF-8"),
         });
-        let http = Http1::new(app.into_handler());
-        serve(listener, Watermarks::default(), || http.handler()).await
+        app
     })
 }
 ```
+
+`listen` starts one worker per core and serves clients from everywhere, as in Express. Ctrl-C and SIGTERM stop it
+once the open requests are answered. [Starting and stopping](#starting-and-stopping) has the settings.
 
 [`examples/app.rs`](examples/app.rs) is a larger one, with state, errors, middleware and a
 graceful stop:
 
 ```sh
-cargo run --release -p linet-http --example app
+cargo run --release -p linet --example app
 ```
 
 More of them: [`hello`](examples/hello.rs), [`upload`](examples/upload.rs) (files), [`notes`](examples/notes/src/main.rs) (JSON and
@@ -61,7 +54,7 @@ a database with sqlx), [`https`](examples/https.rs), [`auth`](examples/auth.rs) 
 In a path, `:name` stands for one segment, and `*name` at the end for all that is left.
 
 ```rust
-use linet_http::{App, Req, Res, Sent};
+use linet::{App, Req, Res, Sent};
 
 async fn not_found(_: Req, res: Res) -> Sent {
     res.status(404).send("nothing here")
@@ -100,7 +93,7 @@ The typed ones need no middleware. They fail with 400 if a value does not fit; `
 with 415 if the `Content-Type` is another one.
 
 ```rust
-use linet_http::App;
+use linet::App;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -132,7 +125,7 @@ A body is in memory before the handler starts, up to `max_body`. For a larger on
 with the head of the request, and it reads the body while that arrives:
 
 ```rust
-use linet_http::{App, Config};
+use linet::App;
 
 let mut app = App::new();
 app.on_upload("PUT", "/files/:name", async |mut req, res| {
@@ -142,7 +135,6 @@ app.on_upload("PUT", "/files/:name", async |mut req, res| {
     }
     Ok(res.status(201).send(format!("{size} bytes")))
 });
-let http = app.into_http1(Config::default()); // in place of `Http1::new(app.into_handler())`
 ```
 
 - `max_body` does not count: limit the size in the handler. `body_timeout` is for each part, and there is no limit for
@@ -172,7 +164,7 @@ which the handler must return: one that sends nothing, or twice, does not compil
 ```rust
 use std::time::Duration;
 
-use linet_http::App;
+use linet::App;
 
 fn routes(app: &mut App) {
     app.get("/count/:to", async |req, res| {
@@ -203,7 +195,7 @@ A handler returns `Sent` or `Result<Sent, HttpError>`. `?` turns any error into 
 `HttpError::new(status, source)` makes another status.
 
 ```rust
-use linet_http::{App, HttpError};
+use linet::{App, HttpError};
 use serde_json::json;
 
 fn routes(app: &mut App) {
@@ -226,13 +218,13 @@ the other connections go on.
 
 ## State
 
-Each worker has an `App` and a state of its own, so the state needs no lock: `Cell`, `RefCell` and
-`Rc` are fine. What all workers must share needs an `Arc`, a database or the like.
+The function given to `listen` runs once per worker. So each worker has an `App` and a state of its own, and the state
+needs no lock: `Cell`, `RefCell` and `Rc` are fine. But a counter or a list in it is not the same for all clients.
 
 ```rust
 use std::cell::Cell;
 
-use linet_http::App;
+use linet::App;
 
 fn app() -> App<Cell<u64>> {
     let mut app = App::with_state(Cell::new(0));
@@ -245,6 +237,29 @@ fn app() -> App<Cell<u64>> {
 }
 ```
 
+What all workers must share needs an `Arc` from outside, a database or the like. The function can await and fail, for
+example to connect to a database, and a handler can also use a variable directly, with `move`:
+
+```rust,no_run
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use linet::App;
+
+fn main() -> std::io::Result<()> {
+    let visitors = Arc::new(AtomicU64::new(0));
+    linet::listen(8080, async move || {
+        let motd = std::fs::read_to_string("motd.txt")?;
+        let mut app = App::with_state(visitors);
+        app.get("/", async move |req, res| {
+            let visitor = req.state().fetch_add(1, Relaxed) + 1;
+            res.send(format!("{motd}, visitor {visitor}"))
+        });
+        Ok(app) // or just `app`, if nothing can fail
+    })
+}
+```
+
 Handlers run on the thread of the event loop. They can await anything from tokio, but code that
 blocks or computes for long stops every connection of its worker: use `tokio::task::spawn_blocking`.
 
@@ -254,7 +269,7 @@ blocks or computes for long stops every connection of its worker: use `tokio::ta
 which is faster. A `Router` groups routes, and its middleware is only for the routes added after it.
 
 ```rust
-use linet_http::{App, Flow, HttpError, Next, Req, Res, Router, Sent};
+use linet::{App, Flow, HttpError, Next, Req, Res, Router, Sent};
 
 struct User(String);
 
@@ -282,6 +297,20 @@ fn routes(app: &mut App) {
 }
 ```
 
+A middleware with settings is a function that returns one. With `S` it fits every app, whatever its state is:
+
+```rust
+use linet::{App, HttpError, Next, Req, Res, Sent};
+
+fn tag<S: 'static>(name: String) -> impl AsyncFn(Req<S>, Res, Next<S>) -> Result<Sent, HttpError> {
+    async move |req, res, next: Next<S>| next.run(req, res.header("X-Tag", &name)).await
+}
+
+fn routes(app: &mut App) {
+    app.use_(tag("blue".to_owned()));
+}
+```
+
 ### CORS, a log and validation
 
 [`linet-plugins`](plugins/README.md) is a crate of its own, for those who need it: `cors(..)`, `logger(..)`, and
@@ -295,8 +324,8 @@ limits for connections](#metrics-and-limits-for-connections) needs. Its
 writes bytes. WebSocket will be built on it.
 
 ```rust
-use linet_http::App;
-use linet_io::{ConnectionHandler, IoContext, Readiness};
+use linet::App;
+use linet::{ConnectionHandler, IoContext, Readiness};
 
 /// Sends everything back.
 struct Echo;
@@ -332,9 +361,61 @@ fn routes(app: &mut App) {
 
 The timeouts of HTTP end there: set one with `io.set_timeout`, or a silent client stays forever.
 
-## Limits, timeouts and stopping
+## Starting and stopping
 
-`Http1::with_config` takes a `Config`. The defaults:
+`linet::listen(port, app)` is `Server::new().listen(("0.0.0.0", port), app)`. A `Server` has these settings:
+
+| | Default |
+| --- | --- |
+| `workers(n)` | One per core |
+| `config(Config { .. })` | See [Limits and timeouts](#limits-and-timeouts) |
+| `grace(time)` | 8 s: how long open requests may still take after a signal to stop |
+| `tls(tls)` | HTTP. See [HTTPS](#https) |
+
+```rust,no_run
+use linet::{App, Config, Server};
+
+fn main() -> std::io::Result<()> {
+    let config = Config {
+        max_body: 10 * 1024 * 1024,
+        ..Config::default()
+    };
+    Server::new()
+        .workers(2)
+        .config(config)
+        .listen("127.0.0.1:8080", async || App::new()) // only for clients on this machine
+}
+```
+
+After Ctrl-C or SIGTERM it stops accepting, answers the requests that have begun, and `listen` returns. A second
+signal ends the process at once.
+
+### By hand
+
+`listen` is made of parts that you can also put together yourself, for another way to stop, two ports, or an
+[`AcceptPolicy`](#metrics-and-limits-for-connections):
+
+```rust,no_run
+use std::{io, thread};
+
+use linet::{App, Config, Watermarks, bind, run, serve};
+
+fn main() -> io::Result<()> {
+    let workers = thread::available_parallelism()?;
+    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
+    run(listeners, |listener| async move {
+        let http = App::new().into_http1(Config::default());
+        serve(listener, Watermarks::default(), || http.handler()).await
+    })
+}
+```
+
+`serve_until` is `serve` with an end, and `bind_with` is `bind` with a backlog: how many clients the kernel keeps
+waiting for each worker (4096, unless the system allows less).
+
+## Limits and timeouts
+
+The fields of `Config`:
 
 | Field | Default | Answer when exceeded |
 | --- | --- | --- |
@@ -346,23 +427,6 @@ The timeouts of HTTP end there: set one with `io.set_timeout`, or a silent clien
 | `handler_timeout` | 60 s | 503, and the handler is dropped where it waits |
 | `idle_timeout` | 75 s | The connection is closed, also in the middle of a stream |
 
-```rust
-use linet_http::{App, Config, Http1};
-
-let config = Config {
-    max_body: 10 * 1024 * 1024,
-    ..Config::default()
-};
-let http = Http1::with_config(config, App::new().into_handler());
-```
-
-`serve_until` is `serve` with an end: it stops accepting, answers the requests that have begun, and
-returns after the last connection or a timeout. [`examples/app.rs`](examples/app.rs) calls it on
-SIGTERM and Ctrl-C.
-
-`bind` takes the number of workers, and `bind_with` also the backlog: how many clients the kernel keeps
-waiting for each worker (4096, unless the system allows less).
-
 ## Metrics and limits for connections
 
 `serve_with` is `serve_until` with an `AcceptPolicy`. It decides about each new client of a worker, and gets the
@@ -373,7 +437,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use linet_io::{AcceptPolicy, Admit, WorkerStats};
+use linet::{AcceptPolicy, Admit, WorkerStats};
 
 struct Policy {
     blocked: HashSet<IpAddr>,
@@ -404,15 +468,11 @@ makes numbers for Prometheus of them. For spans of `tracing`, see the
 
 ## HTTPS
 
-Turn on the feature `tls` of `linet-http`, which needs a C compiler, and put the handler of each connection
-behind TLS:
+Turn on the feature `tls` of `linet`, which needs a C compiler:
 
 ```rust,ignore
-let tls = Tls::from_pem_files("cert.pem", "key.pem")?; // once, for all workers
-run(listeners, move |listener| async move {
-    let http = Http1::new(app().into_handler());
-    serve(listener, Watermarks::default(), || tls.handler(http.handler())).await
-})
+let tls = Tls::from_pem_files("cert.pem", "key.pem")?;
+Server::new().tls(tls).listen("0.0.0.0:443", async || app())
 ```
 
 It speaks TLS 1.2 and 1.3, and clients resume their sessions with tickets. `Tls::new` takes a `ServerConfig` of

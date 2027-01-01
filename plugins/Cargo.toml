@@ -23,6 +23,7 @@ path = "../examples/metrics.rs"
 
 [dev-dependencies]
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+linet = { path = "../framework" }
 linet-rt-tokio = { path = "../rt-tokio" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

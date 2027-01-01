@@ -203,7 +203,7 @@ range of 5 runs of 2s in turns, 64 connections:
 
 ### With and without TLS
 
-`linet` is `examples/hello.rs`, `linet-tls` is `examples/https.rs`: the same handler and build, behind `Tls`.
+`linet` is `examples/http1.rs`, `linet-tls` is `examples/http1_tls.rs` (until 2026-12-31 `hello.rs` and `https.rs`): the same handler and build, behind `Tls`.
 
 ```sh
 SERVERS="linet linet-tls" LIMITS=1:2 benchmark/helloworld.sh

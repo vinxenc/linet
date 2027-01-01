@@ -1,0 +1,34 @@
+//! `http1.rs` behind TLS, for the benchmarks. See `https.rs` for how to write an application. The first command makes a certificate for tests:
+//!
+//! ```sh
+//! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+//!     -pkeyopt ec_param_enc:named_curve -nodes -days 30 -subj /CN=localhost \
+//!     -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
+//! cargo run --release -p linet-http --features tls --example http1_tls -- cert.pem key.pem
+//! curl -i --cacert cert.pem https://localhost:8443/
+//! ```
+
+use std::{env, io, thread};
+
+use linet_http::{Http1, Response, Tls};
+use linet_io::Watermarks;
+use linet_rt_tokio::{bind, run, serve};
+
+fn main() -> io::Result<()> {
+    let mut args = env::args().skip(1);
+    let (Some(cert), Some(key)) = (args.next(), args.next()) else {
+        return Err(io::Error::other("usage: http1_tls <cert.pem> <key.pem>"));
+    };
+    // Once for all workers: a client can resume its session with any of them.
+    let tls = Tls::from_pem_files(cert, key)?;
+    let workers = thread::available_parallelism()?;
+    let listeners = bind(([127, 0, 0, 1], 8443).into(), workers)?;
+    println!("listening on https://localhost:8443 with {workers} workers");
+    run(listeners, move |listener| async move {
+        let http = Http1::new(async |_| Response::text("Hello, World!"));
+        serve(listener, Watermarks::default(), || {
+            tls.handler(http.handler())
+        })
+        .await
+    })
+}

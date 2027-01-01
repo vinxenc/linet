@@ -28,8 +28,3 @@ pub use route_table::{Params, RouteTable};
 pub use rustls;
 #[cfg(feature = "tls")]
 pub use tls::Tls;
-
-/// Compiles and runs the examples of the README.
-#[cfg(doctest)]
-#[doc = include_str!("../../README.md")]
-struct Readme;

@@ -9,13 +9,13 @@ build() {
     export CARGO_TARGET_DIR=/build/target CARGO_HOME=/build/cargo
     # A copy, because /src is read-only and cargo writes next to the sources.
     mkdir -p /work/uws && cd /src
-    cp -r Cargo.toml Cargo.lock core examples http io plugins proto rt-tokio benchmark /work/
+    cp -r Cargo.toml Cargo.lock core examples framework http io plugins proto rt-tokio benchmark /work/
     cargo build --release --manifest-path /work/benchmark/Cargo.toml >&2
-    cargo build --release --manifest-path /work/Cargo.toml -p linet-http --example hello >&2
-    cp /build/target/release/examples/hello /build/target/release/linet
+    cargo build --release --manifest-path /work/Cargo.toml -p linet-http --example http1 >&2
+    cp /build/target/release/examples/http1 /build/target/release/linet
     # After linet, which is built without the feature `tls`.
-    cargo build --release --manifest-path /work/Cargo.toml -p linet-http --features tls --example https >&2
-    cp /build/target/release/examples/https /build/target/release/linet-tls
+    cargo build --release --manifest-path /work/Cargo.toml -p linet-http --features tls --example http1_tls >&2
+    cp /build/target/release/examples/http1_tls /build/target/release/linet-tls
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve \
         -nodes -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
         -addext basicConstraints=critical,CA:FALSE -keyout /build/key.pem -out /build/cert.pem

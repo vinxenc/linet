@@ -1,5 +1,5 @@
 use std::future::poll_fn;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use linet_http::{HttpError, Next, Req, Res, Sent};
@@ -13,8 +13,6 @@ pub struct SlowPoll<'a> {
     /// Without a wait, so no other connection of the worker went on.
     pub time: Duration,
 }
-
-type Answer = Pin<Box<dyn Future<Output = Result<Sent, HttpError>>>>;
 
 /// A middleware that calls `log` each time a handler runs for `limit` or longer without waiting:
 /// computing for long, or a blocking call, which belongs in `tokio::task::spawn_blocking`. The time
@@ -34,29 +32,26 @@ type Answer = Pin<Box<dyn Future<Output = Result<Sent, HttpError>>>>;
 /// written later.
 pub fn slow_polls<S: 'static>(
     limit: Duration,
-    log: impl Fn(SlowPoll) + Clone + 'static,
-) -> impl Fn(Req<S>, Res, Next<S>) -> Answer {
-    move |req, res, next| {
-        let log = log.clone();
+    log: impl Fn(SlowPoll) + 'static,
+) -> impl AsyncFn(Req<S>, Res, Next<S>) -> Result<Sent, HttpError> {
+    async move |req: Req<S>, res, next: Next<S>| {
         let (method, path) = (req.method().to_owned(), req.path().to_owned());
-        Box::pin(async move {
-            let check = |start: Instant| {
-                let time = start.elapsed();
-                if time >= limit {
-                    let (method, path) = (&method, &path);
-                    log(SlowPoll { method, path, time });
-                }
-            };
-            let mut start = Some(Instant::now()); // the first poll begins with the call itself
-            let mut rest = pin!(next.run(req, res));
-            poll_fn(|cx| {
-                let start = start.take().unwrap_or_else(Instant::now);
-                let result = rest.as_mut().poll(cx);
-                check(start);
-                result
-            })
-            .await
+        let check = |start: Instant| {
+            let time = start.elapsed();
+            if time >= limit {
+                let (method, path) = (&method, &path);
+                log(SlowPoll { method, path, time });
+            }
+        };
+        let mut start = Some(Instant::now()); // the first poll begins with the call itself
+        let mut rest = pin!(next.run(req, res));
+        poll_fn(|cx| {
+            let start = start.take().unwrap_or_else(Instant::now);
+            let result = rest.as_mut().poll(cx);
+            check(start);
+            result
         })
+        .await
     }
 }
 

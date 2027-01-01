@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::error::Error;
 use std::future::ready;
 use std::mem;
 use std::ops::Deref;
@@ -67,6 +68,13 @@ impl Default for App {
     }
 }
 
+/// So that a function that makes an app and cannot fail returns just the `App`.
+impl<S> From<App<S>> for Result<App<S>, Box<dyn Error + Send + Sync>> {
+    fn from(app: App<S>) -> Self {
+        Ok(app)
+    }
+}
+
 /// The methods that only pass their name to `on`.
 macro_rules! routes {
     () => {
@@ -88,10 +96,10 @@ macro_rules! routes {
     };
     ($($(#[$doc:meta])* $name:ident $method:expr,)+) => {$(
         $(#[$doc])*
-        pub fn $name<H, Fut>(&mut self, path: &str, handler: H)
+        pub fn $name<H, O>(&mut self, path: &str, handler: H)
         where
-            H: Fn(Req<S>, Res) -> Fut + 'static,
-            Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+            H: AsyncFn(Req<S>, Res) -> O + 'static,
+            O: Into<Result<Sent, HttpError>> + 'static,
         {
             self.on($method, path, handler);
         }
@@ -124,10 +132,10 @@ impl<S: 'static> App<S> {
     ///     result
     /// });
     /// ```
-    pub fn use_<M, Fut>(&mut self, middleware: M)
+    pub fn use_<M, O>(&mut self, middleware: M)
     where
-        M: Fn(Req<S>, Res, Next<S>) -> Fut + 'static,
-        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+        M: AsyncFn(Req<S>, Res, Next<S>) -> O + 'static,
+        O: Into<Result<Sent, HttpError>> + 'static,
     {
         self.layers.push(layer(middleware));
     }
@@ -200,10 +208,10 @@ impl<S: 'static> App<S> {
     ///
     /// # Panics
     /// If the path is not valid, or conflicts with an earlier one for this method.
-    pub fn on<H, Fut>(&mut self, method: &str, path: &str, handler: H)
+    pub fn on<H, O>(&mut self, method: &str, path: &str, handler: H)
     where
-        H: Fn(Req<S>, Res) -> Fut + 'static,
-        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+        H: AsyncFn(Req<S>, Res) -> O + 'static,
+        O: Into<Result<Sent, HttpError>> + 'static,
     {
         self.routes.add(method, path, (endpoint(handler), false));
     }
@@ -237,10 +245,10 @@ impl<S: 'static> App<S> {
     ///
     /// # Panics
     /// As for `on`.
-    pub fn on_upload<H, Fut>(&mut self, method: &str, path: &str, handler: H)
+    pub fn on_upload<H, O>(&mut self, method: &str, path: &str, handler: H)
     where
-        H: Fn(Req<S>, Res) -> Fut + 'static,
-        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+        H: AsyncFn(Req<S>, Res) -> O + 'static,
+        O: Into<Result<Sent, HttpError>> + 'static,
     {
         self.uploads = true;
         self.routes.add(method, path, (endpoint(handler), true));
@@ -377,10 +385,10 @@ impl<S: 'static> Router<S> {
 
     /// Adds a middleware for all routes that are added to this router from now on, as in Express.
     /// It runs after those of the app. Unlike in Express, not for a request without a route.
-    pub fn use_<M, Fut>(&mut self, middleware: M)
+    pub fn use_<M, O>(&mut self, middleware: M)
     where
-        M: Fn(Req<S>, Res, Next<S>) -> Fut + 'static,
-        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+        M: AsyncFn(Req<S>, Res, Next<S>) -> O + 'static,
+        O: Into<Result<Sent, HttpError>> + 'static,
     {
         self.layers.push(layer(middleware));
     }
@@ -412,10 +420,10 @@ impl<S: 'static> Router<S> {
     /// # Panics
     /// If the path does not start with `/`. What else can be wrong with it shows when the router
     /// is mounted in an app.
-    pub fn on<H, Fut>(&mut self, method: &str, path: &str, handler: H)
+    pub fn on<H, O>(&mut self, method: &str, path: &str, handler: H)
     where
-        H: Fn(Req<S>, Res) -> Fut + 'static,
-        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+        H: AsyncFn(Req<S>, Res) -> O + 'static,
+        O: Into<Result<Sent, HttpError>> + 'static,
     {
         self.add(method, join("", path), (endpoint(handler), false));
     }
@@ -424,10 +432,10 @@ impl<S: 'static> Router<S> {
     ///
     /// # Panics
     /// As for [`on`](Self::on).
-    pub fn on_upload<H, Fut>(&mut self, method: &str, path: &str, handler: H)
+    pub fn on_upload<H, O>(&mut self, method: &str, path: &str, handler: H)
     where
-        H: Fn(Req<S>, Res) -> Fut + 'static,
-        Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
+        H: AsyncFn(Req<S>, Res) -> O + 'static,
+        O: Into<Result<Sent, HttpError>> + 'static,
     {
         self.add(method, join("", path), (endpoint(handler), true));
     }
@@ -833,6 +841,51 @@ mod tests {
             let expected = (status, format!("text/plain: {body}"));
             assert_eq!(answer(&app, method, target), expected, "{method} {target}");
         }
+    }
+
+    #[test]
+    fn handlers_and_middleware_can_capture() {
+        let (name, greeting) = (String::from("X-Name"), String::from("hi"));
+        let mut app = App::new();
+        app.use_(async move |req, res, next| next.run(req, res.header(&name, "a")).await);
+        app.get("/", async move |_, res| res.send(greeting.clone()));
+        let app = app.into_handler();
+        for _ in 0..2 {
+            let response = respond(&app, "GET", "/");
+            assert_eq!(response.body.bytes(), b"hi");
+            assert_eq!(response.headers.as_slice().len(), 1);
+        }
+    }
+
+    #[test]
+    fn captured_values_are_dropped_with_the_app() {
+        thread_local!(static DROPPED: Cell<u32> = const { Cell::new(0) });
+        /// Has no size, so a closure that captures only this has none either.
+        struct Guard;
+        impl Guard {
+            fn touch(&self) {}
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DROPPED.set(DROPPED.get() + 1);
+            }
+        }
+
+        let (first, second) = (Guard, Guard);
+        let mut app = App::new();
+        app.use_(async move |req, res, next| {
+            first.touch();
+            next.run(req, res).await
+        });
+        app.get("/", async move |_, res| {
+            second.touch();
+            res.send("a")
+        });
+        let app = app.into_handler();
+        respond(&app, "GET", "/");
+        assert_eq!(DROPPED.get(), 0);
+        drop(app);
+        assert_eq!(DROPPED.get(), 2);
     }
 
     #[test]

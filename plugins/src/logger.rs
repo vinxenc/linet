@@ -1,5 +1,4 @@
 use std::fmt;
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use linet_http::{HttpError, Next, Req, Res, Sent};
@@ -23,8 +22,6 @@ impl fmt::Display for Entry<'_> {
     }
 }
 
-type Answer = Pin<Box<dyn Future<Output = Result<Sent, HttpError>>>>;
-
 /// A middleware that calls `log` after each request. Add it first, so that the time includes what
 /// the others take.
 ///
@@ -40,22 +37,19 @@ type Answer = Pin<Box<dyn Future<Output = Result<Sent, HttpError>>>>;
 /// called for requests without an answer from the app: those that [`Http1`](linet_http::Http1)
 /// refuses, and those whose handler panics, takes too long, or loses its client.
 pub fn logger<S: 'static>(
-    log: impl Fn(Entry) + Clone + 'static,
-) -> impl Fn(Req<S>, Res, Next<S>) -> Answer {
-    move |req, res, next| {
-        let log = log.clone();
+    log: impl Fn(Entry) + 'static,
+) -> impl AsyncFn(Req<S>, Res, Next<S>) -> Result<Sent, HttpError> {
+    async move |req: Req<S>, res, next: Next<S>| {
         let start = Instant::now();
         let (method, path) = (req.method().to_owned(), req.path().to_owned());
-        Box::pin(async move {
-            let result = next.run(req, res).await;
-            log(Entry {
-                method: &method,
-                path: &path,
-                status: result.as_ref().map_or_else(|e| e.status(), Sent::status),
-                time: start.elapsed(),
-            });
-            result
-        })
+        let result = next.run(req, res).await;
+        log(Entry {
+            method: &method,
+            path: &path,
+            status: result.as_ref().map_or_else(|e| e.status(), Sent::status),
+            time: start.elapsed(),
+        });
+        result
     }
 }
 

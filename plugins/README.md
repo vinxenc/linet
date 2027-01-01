@@ -14,7 +14,7 @@ pays nothing for it.
 For `#[derive(Validate)]`, add `validator = { version = "0.21", features = ["derive"] }` to your own dependencies.
 
 ```rust
-use linet_http::App;
+use linet::App;
 use linet_plugins::{Cors, Origins, cors, logger, valid};
 use serde::Deserialize;
 use validator::Validate;
@@ -52,7 +52,7 @@ cargo run --release -p linet-plugins --example auth
 `AcceptPolicy` the connections. A span of [tracing](https://docs.rs/tracing) for each request needs no plugin:
 
 ```rust
-use linet_http::App;
+use linet::App;
 use tracing::Instrument;
 
 let mut app: App = App::new();

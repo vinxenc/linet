@@ -10,11 +10,9 @@
 //!
 //! The notes are in `notes.db` in the current folder. `DATABASE_URL` changes that.
 
-use std::{env, io, thread};
+use std::env;
 
-use linet_http::{App, Http1, HttpError};
-use linet_io::Watermarks;
-use linet_rt_tokio::{bind, run, serve};
+use linet::{App, HttpError, Server};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
@@ -99,19 +97,15 @@ fn app(db: SqlitePool) -> App<SqlitePool> {
     app
 }
 
-fn main() -> io::Result<()> {
+fn main() -> std::io::Result<()> {
     let url = env::var("DATABASE_URL").unwrap_or("sqlite:notes.db?mode=rwc".to_owned());
-    let workers = thread::available_parallelism()?;
-    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
-    println!("listening on http://127.0.0.1:8080 with {workers} workers");
-    run(listeners, |listener| async move {
+    println!("listening on http://127.0.0.1:8080");
+    Server::new().listen("127.0.0.1:8080", async move || {
         // A pool for each worker: a connection belongs to the runtime that has opened it. So the
         // server has this many times the number of workers.
         let pool = SqlitePoolOptions::new().max_connections(2);
-        let db = pool.connect(&url).await.map_err(io::Error::other)?;
-        let table = sqlx::query(TABLE).execute(&db).await;
-        table.map_err(io::Error::other)?;
-        let http = Http1::new(app(db).into_handler());
-        serve(listener, Watermarks::default(), || http.handler()).await
+        let db = pool.connect(&url).await?;
+        sqlx::query(TABLE).execute(&db).await?;
+        Ok(app(db))
     })
 }
