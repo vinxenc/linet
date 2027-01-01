@@ -1356,10 +1356,13 @@ mod tests {
         // Also from a middleware that waits for what comes next, and without a route.
         let mut app = App::new();
         app.use_(async |req, res, next| {
-            let result = next.run(req, res.header("X-A", "\n")).await;
+            let res = res.header("X-Step", "added").header("X-A", "\n");
+            let result = next.run(req, res).await;
             result.inspect(|_| panic!("the answer cannot be sent"))
         });
-        assert_eq!(respond(&app.into_handler(), "GET", "/none").status, 500);
+        let response = respond(&app.into_handler(), "GET", "/none");
+        assert_eq!(response.status, 500);
+        assert!(response.headers.as_slice().is_empty(), "of the failed step");
     }
 
     #[test]

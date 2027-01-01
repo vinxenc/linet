@@ -29,7 +29,7 @@ impl<S> Next<S> {
     pub fn run(self, req: Req<S>, mut res: Res) -> impl Future<Output = Result<Sent, HttpError>> {
         match res.headers.check() {
             Ok(()) => (self.0)(req, res),
-            Err(error) => Box::pin(ready(Err(error.keep(res.headers)))),
+            Err(error) => Box::pin(ready(Err(error))),
         }
     }
 }
