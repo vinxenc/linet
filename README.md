@@ -471,7 +471,7 @@ The fields of `Config`:
 | Field | Default | Answer when exceeded |
 | --- | --- | --- |
 | `max_head` | 16 KiB | 431 |
-| `max_headers` | 32 | 431 |
+| `max_headers` | 100 | 431 |
 | `max_body` | 1 MiB | 413 |
 | `head_timeout` | 10 s | 408 |
 | `body_timeout` | 30 s | 408. For an [upload](#large-bodies), for each part |

@@ -83,12 +83,15 @@ impl BodyStream {
 }
 
 impl Written {
-    /// Takes all of it, so that the writer can go on.
-    pub(crate) fn take(&self) -> Vec<u8> {
-        if let Some(waker) = self.0.waker.take() {
+    /// Takes all of it, so that the writer can go on. True if it waited for that: then it has more
+    /// at once.
+    pub(crate) fn take(&self) -> (Vec<u8>, bool) {
+        let waker = self.0.waker.take();
+        let waited = waker.is_some();
+        if let Some(waker) = waker {
             waker.wake();
         }
-        self.0.bytes.take()
+        (self.0.bytes.take(), waited)
     }
 }
 

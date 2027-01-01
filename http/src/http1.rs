@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::Write;
 use std::mem::{self, MaybeUninit};
@@ -17,7 +18,7 @@ use linet_h1::{
 use linet_io::{ConnectionHandler, IoContext, MAX_INPUT, Readiness};
 
 use crate::body::{Arriving, End, LIMIT, Parts};
-use crate::{Body, BodyStream, Request, Response};
+use crate::{Body, Request, Response};
 
 /// The highest `Config::max_headers`: room for this many is on the stack.
 const MAX_HEADERS: usize = 128;
@@ -25,6 +26,12 @@ const MAX_HEADERS: usize = 128;
 const BATCH: usize = 16 * 1024;
 /// A buffer that grew beyond this is not kept for later.
 const KEEP_CAPACITY: usize = 4 * BATCH;
+/// A body of this size is sent from where it is, and not copied behind its head first.
+const LARGE: usize = 2 * BATCH;
+/// How many parts of a streamed body are sent, each up to about `BATCH`, before other connections
+/// get a turn. Each turn costs system calls of its own, but with 8 the others wait twice as long for
+/// little less CPU time.
+const STREAM_PARTS: usize = 4;
 
 /// The value of a `Date` header, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`: always this long.
 type DateText = [u8; 29];
@@ -63,7 +70,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_head: 16 * 1024,
-            max_headers: 32,
+            // A browser sends about 13, and every proxy on the way adds some.
+            max_headers: 100,
             max_body: 1024 * 1024,
             head_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(30),
@@ -410,6 +418,10 @@ enum Stop {
     Incomplete,
     /// The handler, or the body it streams, is not done. It has a waker.
     Running,
+    /// The same, but the body that it streams can go on as soon as the output is written.
+    More,
+    /// This body comes after the output. True if there may be more requests behind it.
+    Large(Cow<'static, [u8]>, bool),
     /// That was the last answer on this connection.
     Close,
     /// That too, but this handler goes on with the connection, and with the rest of the input.
@@ -776,7 +788,8 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             ..after
         };
         match write_response(out, response, date, after) {
-            Some(body) => {
+            Some(Body::Full(body)) => Some(Stop::Large(body, keep_alive)),
+            Some(Body::Stream(body)) => {
                 let streaming = Streaming {
                     body: body.into_parts(),
                     waker: io.waker(),
@@ -785,7 +798,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                 };
                 self.stream(streaming, out)
             }
-            None => (!keep_alive).then_some(Stop::Close),
+            _ => (!keep_alive).then_some(Stop::Close),
         }
     }
 
@@ -803,7 +816,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             length,
         } = body;
         let polled = caught(|| poll(future, &waker));
-        let mut data = written.take();
+        let (mut data, has_more) = written.take();
         let mut too_long = false;
         match &mut delimiter {
             Delimiter::Chunks => write_chunk(&data, out),
@@ -830,7 +843,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
                     delimiter,
                     keep_alive,
                 })));
-                Some(Stop::Running)
+                Some(if has_more { Stop::More } else { Stop::Running })
             }
             Some(Ok(Ok(()))) if !too_long && !matches!(delimiter, Delimiter::Length(1..)) => {
                 if matches!(delimiter, Delimiter::Chunks) {
@@ -859,6 +872,7 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
     fn run(&mut self, io: &mut dyn IoContext) {
         let mut out = self.shared.out.take();
         let (mut answered, mut fed, mut closing) = (false, false, false);
+        let mut parts = 0;
         // Hold back while output is queued: a small request can ask for a large response, so
         // a client that does not read could otherwise fill the memory. `on_writable` goes on.
         while io.readiness().contains(Readiness::WRITABLE) {
@@ -869,20 +883,28 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             io.consume(used);
             answered |= !out.is_empty();
             fed |= used > 0;
-            io.write(&out);
+            match &stop {
+                Stop::Large(body, _) => io.write_both(&out, body),
+                _ => io.write(&out),
+            }
             out.clear();
             match stop {
-                Stop::BatchFull => continue,
+                Stop::BatchFull | Stop::Large(_, true) => continue,
+                // Only if the client has taken the last part: what waits in memory is one at most.
+                Stop::More if parts < STREAM_PARTS - 1 => {
+                    parts += 1;
+                    continue;
+                }
                 // No timeout: that is up to the new handler now.
                 Stop::Upgrade(handler) => return io.upgrade(handler),
                 // Also if the peer has finished sending: it may still read.
-                Stop::Running => {}
+                Stop::Running | Stop::More => {}
                 // Unless the peer sends nothing more, so that the rest never becomes a request,
                 // or the server is stopping and no request has begun.
                 Stop::Incomplete
                     if !io.readiness().contains(Readiness::READ_CLOSED)
                         && !(self.draining && self.is_idle(io)) => {}
-                Stop::Incomplete | Stop::Close => {
+                Stop::Incomplete | Stop::Close | Stop::Large(_, false) => {
                     io.shutdown();
                     closing = true;
                 }
@@ -975,13 +997,14 @@ fn is_head(input: &[u8]) -> bool {
     input.starts_with(b"HEAD ")
 }
 
-/// Writes the head, and the body if that is in memory. Gives back a body to be streamed.
+/// Writes the head, and the body if that is in memory and not `LARGE`. Gives back a body that is
+/// still to be sent.
 fn write_response(
     out: &mut Vec<u8>,
     response: Response,
     date: &DateText,
     after: After,
-) -> Option<BodyStream> {
+) -> Option<Body> {
     // The client does not expect a body after these, and would read it as the next answer.
     let bodyless = [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&response.status);
     let headers = response.headers.as_slice();
@@ -1009,8 +1032,8 @@ fn write_response(
     // Nor after an answer to HEAD.
     let bodyless = bodyless || after.is_head;
     match response.body {
-        Body::Full(body) if !bodyless => out.extend_from_slice(&body),
-        Body::Stream(body) if !bodyless => return Some(body),
+        Body::Full(body) if !bodyless && body.len() < LARGE => out.extend_from_slice(&body),
+        body @ (Body::Full(_) | Body::Stream(_)) if !bodyless => return Some(body),
         // What a stream holds is of the application, and may panic when it is dropped.
         body => drop(caught(|| drop(body))),
     }
@@ -1757,11 +1780,23 @@ mod tests {
             handler.on_writable(&mut io);
         }
         assert!(io.closing);
-        assert_eq!(
-            http.0.out.take().capacity(),
-            0,
-            "a large buffer is not kept"
-        );
+    }
+
+    #[test]
+    fn a_large_output_buffer_is_not_kept() {
+        for (size, kept) in [(BATCH, true), (KEEP_CAPACITY + 1, false)] {
+            let http = Http1::new(move |_| {
+                ready(Response::stream(async move |body| {
+                    body.write(vec![b'x'; size]).await;
+                    Ok(())
+                }))
+            });
+            let mut io = fake_io(usize::MAX);
+            io.input = get("/").into();
+            http.handler().on_data(&mut io);
+            assert!(io.output.len() > size);
+            assert_eq!(http.0.out.take().capacity() > 0, kept, "{size}");
+        }
     }
 
     #[test]
@@ -2264,6 +2299,80 @@ mod tests {
         assert!(io.output.ends_with(b"\r\n0\r\n\r\n"));
         body += io.output.iter().filter(|&&b| b == b'x').count();
         assert_eq!(body, PARTS * PART);
+    }
+
+    #[test]
+    fn a_fast_client_gets_some_parts_of_a_stream_before_others_get_a_turn() {
+        let http = Http1::new(|_| {
+            ready(Response::stream(async |body| {
+                for _ in 0..3 * STREAM_PARTS {
+                    body.write([b'x'; BATCH]).await;
+                }
+                Ok(())
+            }))
+        });
+        let mut handler = http.handler();
+        let mut io = fake_io(usize::MAX);
+        let parts = |io: &mut FakeIo| {
+            assert!(io.wakes.0.swap(0, Ordering::Relaxed) > 0, "nobody goes on");
+            let output = mem::take(&mut io.output);
+            output.iter().filter(|&&b| b == b'x').count() / BATCH
+        };
+        io.input = get("/").into();
+        handler.on_data(&mut io);
+        assert_eq!(parts(&mut io), STREAM_PARTS);
+        io.room = 0; // now every write fills the socket
+        handler.on_wake(&mut io);
+        assert_eq!(parts(&mut io), 1);
+        (io.room, io.readiness) = (usize::MAX, WRITABLE);
+        handler.on_writable(&mut io);
+        assert_eq!(parts(&mut io), STREAM_PARTS);
+    }
+
+    #[test]
+    fn a_large_body_is_like_a_small_one() {
+        for size in [LARGE - 1, LARGE, LARGE + 1] {
+            let large = "x".repeat(size);
+            let body = large.clone();
+            let http = Http1::new(move |req: Request| {
+                ready(match req.target() {
+                    "/large" => Response::text(body.clone()),
+                    target => Response::text(target.to_owned()),
+                })
+            });
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {size}\r\n"
+            );
+            let mut handler = http.handler();
+            let mut io = fake_io(usize::MAX);
+            io.input = [get("/large"), get("/2")].concat().into();
+            handler.on_data(&mut io);
+            let output = sent(&mut io);
+            let next = output.strip_prefix(&format!("{head}\r\n{large}HTTP/1.1 200 OK\r\n"));
+            assert!(next.is_some_and(|n| n.ends_with("/2")), "{size}");
+
+            // The next one has to wait while the socket is full.
+            io.room = 0;
+            io.input = [get("/large"), get("/2")].concat().into();
+            handler.on_data(&mut io);
+            assert_eq!(sent(&mut io), format!("{head}\r\n{large}"));
+            assert_eq!(io.input, get("/2").as_bytes());
+            (io.room, io.readiness) = (usize::MAX, WRITABLE);
+            handler.on_writable(&mut io);
+            assert!(sent(&mut io).ends_with("/2"));
+
+            io.input = get("/large").replace("GET", "HEAD").into();
+            handler.on_data(&mut io);
+            assert_eq!(sent(&mut io), format!("{head}\r\n"));
+            assert!(!io.closing);
+            io.input = b"GET /large HTTP/1.0\r\n\r\n".to_vec();
+            handler.on_data(&mut io);
+            assert_eq!(
+                sent(&mut io),
+                format!("{head}Connection: close\r\n\r\n{large}")
+            );
+            assert!(io.closing);
+        }
     }
 
     #[test]

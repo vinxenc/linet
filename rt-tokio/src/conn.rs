@@ -1,4 +1,4 @@
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::mem;
 use std::net::{IpAddr, Shutdown};
 use std::task::Waker;
@@ -181,7 +181,7 @@ impl<S: Socket> Conn<S> {
         if self.out.is_empty() || !self.readiness.contains(Readiness::WRITABLE) {
             return false;
         }
-        let Some(sent) = send(&mut self.sock, &mut self.readiness, self.out.pending()) else {
+        let Some(sent) = send(&mut self.sock, &mut self.readiness, self.out.pending(), &[]) else {
             self.abort();
             return false;
         };
@@ -226,6 +226,11 @@ impl<S: Socket> Conn<S> {
             waker,
             next,
         }
+    }
+
+    /// True if a read may find something: no event will come for that.
+    pub fn is_readable(&self) -> bool {
+        self.readiness.contains(Readiness::READABLE)
     }
 
     /// True while output is queued: only then should the socket be watched for `WRITABLE`.
@@ -302,18 +307,25 @@ impl<S: Socket> IoContext for ConnIo<'_, S> {
     }
 
     fn write(&mut self, bytes: &[u8]) {
+        self.write_both(bytes, &[]);
+    }
+
+    fn write_both(&mut self, head: &[u8], body: &[u8]) {
         let c = &mut *self.conn;
         if c.stopped {
             return;
         }
         // Queued bytes go first, so write directly only when nothing is waiting.
         let sent = if c.out.is_empty() && c.readiness.contains(Readiness::WRITABLE) {
-            send(&mut c.sock, &mut c.readiness, bytes)
+            send(&mut c.sock, &mut c.readiness, head, body)
         } else {
             Some(0)
         };
         match sent {
-            Some(n) => c.out.push(&bytes[n..], self.wm),
+            Some(n) => {
+                c.out.push(&head[n.min(head.len())..], self.wm);
+                c.out.push(&body[n.saturating_sub(head.len())..], self.wm);
+            }
             None => c.abort(),
         }
     }
@@ -348,12 +360,24 @@ impl<S: Socket> IoContext for ConnIo<'_, S> {
     }
 }
 
-/// Writes until done or `WouldBlock`, which clears `WRITABLE`. Returns how many bytes the
-/// socket took, or `None` if it is broken.
-fn send(sock: &mut impl Write, readiness: &mut Readiness, bytes: &[u8]) -> Option<usize> {
+/// Writes `head` and then `body`, until done or `WouldBlock`, which clears `WRITABLE`. Returns how many
+/// bytes the socket took, or `None` if it is broken.
+fn send(
+    sock: &mut impl Write,
+    readiness: &mut Readiness,
+    head: &[u8],
+    body: &[u8],
+) -> Option<usize> {
     let mut sent = 0;
-    while sent < bytes.len() {
-        match sock.write(&bytes[sent..]) {
+    while sent < head.len() + body.len() {
+        let written = if sent >= head.len() {
+            sock.write(&body[sent - head.len()..])
+        } else if body.is_empty() {
+            sock.write(&head[sent..])
+        } else {
+            sock.write_vectored(&[IoSlice::new(&head[sent..]), IoSlice::new(body)])
+        };
+        match written {
             Ok(0) => return None,
             Ok(n) => sent += n,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -429,6 +453,11 @@ mod tests {
             self.room -= n;
             self.wire.extend_from_slice(&bytes[..n]);
             Ok(n)
+        }
+
+        fn write_vectored(&mut self, parts: &[IoSlice]) -> io::Result<usize> {
+            let all: Vec<u8> = parts.iter().flat_map(|part| part.to_vec()).collect();
+            self.write(&all)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -594,6 +623,23 @@ mod tests {
         assert_eq!(c.sock.wire, b"abcde");
         assert!(!c.wants_write());
         assert!(!c.flush(WM)); // nothing left
+    }
+
+    #[test]
+    fn a_body_follows_its_head_wherever_the_socket_stops() {
+        for room in 0..=7 {
+            let mut c = conn([], room);
+            c.sock.write_error = Some(ErrorKind::Interrupted);
+            let all = b"abcdefg";
+            c.io(WM, &[], &noop, &mut None).write_both(b"abc", b"defg");
+            assert_eq!(c.sock.wire, all[..room]);
+            assert_eq!(c.wants_write(), room < 7);
+            c.sock.room = 100;
+            c.io(WM, &[], &noop, &mut None).write_both(b"h", b"i"); // queued if something is
+            c.set_ready(Readiness::WRITABLE);
+            c.flush(WM);
+            assert_eq!(c.sock.wire, b"abcdefghi");
+        }
     }
 
     #[test]

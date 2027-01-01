@@ -79,6 +79,12 @@ M0 to M4 are done, except for the open items in their checklists. Try it: `cargo
   - Tried and left out: the head checked as UTF-8 once instead of each time a part is read (up to 200 less with only `Host`, but 230 more with the headers of a browser); no search in empty route trees (70 less, only for unknown paths); no decoding of a parameter without `%` (57 less); `RouteTable::find` inlined (slower).
 - [x] `Content-Length` without `write!` (`ResponseHead::write_to`): `format_into` of `std` saves 20 ns. In some builds `write!` took 37 ns more, spent on a single load in `default_write_fmt`, and any change of the code around it could switch that on or off. That made `Res::header` look slow, which had added only 12 instructions per request. So avoid `write!` for every request.
 - [x] `&` instead of `&&` in the search for a bare LF (`has_bare_lf`), so that the compiler can vectorize it: a request with the 13 headers of a browser takes 24% less CPU time. The benchmark did not show the problem, because it sent only `Host`; now it has such a load too.
+- [x] What no benchmark had sent before: large bodies, uploads, long streams, and headers together with middleware (2027-01-01). Numbers in `benchmark/README.md`.
+  - The headers of an answer are shared (`Rc`) and not copied for every step of the middleware. So `Res` is not `Send` any more.
+  - A body of 32 KiB or more goes out with `writev` (`IoContext::write_both`), not copied behind its head.
+  - Up to 4 parts of a stream per turn. Each is written before the next one is made, so a slow client still has one part at most in memory. Next to three streams without a pause, another client waits 0.14 ms instead of 0.05, and 0.26 with 8 parts.
+  - One read of 32 KiB per turn instead of two of 16. Two of 32 save twice as much for an upload, but then a client that pipelines without end makes the others wait 4.6 ms instead of 2.3.
+  - Tried and left out: no `poll` in a turn without an event (nothing on Linux), and two parts of a stream in one write (16 KiB more in memory for a slow client).
 
 ---
 
@@ -618,7 +624,7 @@ Milestones run in order from M0 to M6. io\_uring comes last and is only switched
 
 - [x] `Content-Length` bodies and a chunked decoder (`Chunked` in `proto/h1`: `httparse` reads the sizes and trailers, our checks are stricter). Extensions and trailers are checked, limited and dropped. A body is collected in memory, up to `Config::max_body`.
 - [x] Request smuggling defences (`parse_head`): both CL and TE, more than one CL, or any TE other than exactly `chunked` all return 400. A missing `Host` in HTTP/1.1, a repeated one or an invalid one also returns 400.
-- [x] Limits on head size, header count and body size, all in `Config`: 16 KiB, 32 headers and 1 MiB by default. The request line has no limit of its own: it counts towards the head, so a long one gets 431 and not 414.
+- [x] Limits on head size, header count and body size, all in `Config`: 16 KiB, 100 headers (32 until 2027-01-01) and 1 MiB by default. The request line has no limit of its own: it counts towards the head, so a long one gets 431 and not 414.
 - [x] `Expect: 100-continue`: answered once the head is accepted, unless a part of the body is already there. A body that is too long gets 413 instead.
 - [x] Header-read timeout (slowloris), idle keep-alive timeout and body-read timeout, all on the worker's timer wheel (`DelayQueue` of `tokio-util`, one entry per connection). A handler asks with `IoContext::set_timeout`. A client that takes nothing of its answer for the idle timeout is cut off too.
 - [x] Error responses 400, 408, 413 and 431, followed by a clean close.

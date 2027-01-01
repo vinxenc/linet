@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::mem;
 use std::net::IpAddr;
 use std::range::Range;
+use std::rc::Rc;
 
 use linet_core::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, DATE, TRANSFER_ENCODING, UPGRADE,
@@ -303,8 +304,11 @@ impl Response {
 ///
 /// Only a pointer, because answers are moved through several futures: with a `Vec` in its place,
 /// each request to an `App` took 12 ns (5%) longer, also without any header.
+///
+/// Shared, because every step keeps a clone for the case that it fails. The list is copied only if
+/// a step adds to it while there is such a clone.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Headers(Option<Box<Added>>);
+pub(crate) struct Headers(Option<Rc<Added>>);
 
 #[derive(Clone, Debug, Default)]
 struct Added {
@@ -322,7 +326,7 @@ impl Headers {
             ![CONNECTION, CONTENT_LENGTH, DATE, TRANSFER_ENCODING].contains(&name),
             "only the server sets {name}"
         );
-        let Added { list, invalid } = &mut **self.0.get_or_insert_default();
+        let Added { list, invalid } = Rc::make_mut(self.0.get_or_insert_default());
         let Ok(value) = HeaderValue::from_str(value) else {
             *invalid = Some(name);
             return;
@@ -335,7 +339,10 @@ impl Headers {
 
     /// Fails once if a value was not valid. The other headers can still be used after that.
     pub(crate) fn check(&mut self) -> Result<(), HttpError> {
-        let invalid = self.0.as_mut().and_then(|added| added.invalid.take());
+        let Some(added) = self.0.as_mut().filter(|added| added.invalid.is_some()) else {
+            return Ok(());
+        };
+        let invalid = Rc::make_mut(added).invalid.take();
         invalid.map_or(Ok(()), |name| {
             let text = format!("the value of the header {name} is not valid");
             Err(HttpError::new(500, text))
@@ -345,7 +352,9 @@ impl Headers {
     /// Without `Content-Type`, which belongs to a body that is not sent.
     pub(crate) fn without_content_type(mut self) -> Self {
         if let Some(added) = &mut self.0 {
-            added.list.retain(|(name, _)| name != CONTENT_TYPE);
+            Rc::make_mut(added)
+                .list
+                .retain(|(name, _)| name != CONTENT_TYPE);
         }
         self
     }

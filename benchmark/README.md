@@ -6,6 +6,7 @@ machine, the versions, and the CPU and memory limits of the server.
 | Benchmark | What it measures | Script |
 | --- | --- | --- |
 | [Instructions](#instructions-per-request) | Instructions per request, for each layer | `instructions.py` |
+| [Large bodies](#large-bodies-streams-and-middleware) | CPU time of what the others do not send | – |
 | [helloworld](#helloworld) | HTTP/1.1 overhead only: no routing, body or database. Also [with TLS](#with-and-without-tls) | `helloworld.sh` |
 | [idle-connections](#idle-connections) | Memory per silent keep-alive connection, also [with TLS](#idle-connections-with-and-without-tls) | `idle_connections.sh` |
 | [feed-api](#feed-api) | A small API with routes, JSON, JWT and Postgres | `feed_api.sh` |
@@ -28,6 +29,27 @@ is a layer: `/wait` has a handler that is woken once, `/param` a decoded paramet
 
 On macOS the runs differ by less than 0.5%. Most of the work without pipelining is in the kernel. Compare only numbers of the same
 system and compiler.
+
+## Large bodies, streams and middleware
+
+CPU time of the server per request, before (95adfe0) and after the changes of 2027-01-01: see the end of
+the list of optimizations in `ROADMAP.md`. One worker, and a load client of our own; median of 7 runs in turns (9 for uploads, 3 on macOS).
+Linux is a container in OrbStack on an M2, with the server on a CPU of its own.
+
+| Request | Linux, before | after | macOS, before | after |
+| --- | --- | --- | --- | --- |
+| 16 KiB answer | 6.6 µs | 6.8 µs | – | – |
+| 32 KiB answer | 8.1 µs | 7.3 µs | 14.6 µs | 13.8 µs |
+| 100 KiB answer | 12.1 µs | 8.1 µs (-33%) | 23.4 µs | 20.8 µs (-11%) |
+| 1 MiB answer | 70 µs | 50 µs (-28%) | 114 µs | 92 µs (-19%) |
+| 64 MiB stream | 21.3 ms | 18.2 ms (-15%) | 56.9 ms | 42.2 ms (-26%) |
+| 1 MiB upload | 100 µs | 90 µs (-10%) | 182 µs | 164 µs (-10%) |
+| 1 MiB upload, 3 connections | 116 µs | 110 µs (-5%) | – | – |
+| `cors` and two async middleware, without sockets | 380 ns | 305 ns (-20%) | 596 ns | 447 ns (-25%) |
+
+The ranges of the runs overlap for 16 and 32 KiB, and for the upload with 3 connections. `/` takes the same number of
+instructions as before, also with pipelining and with new connections. With TLS, large answers take the same time within
+3%: encryption is most of it. A handler that adds headers itself, without middleware, takes 1 to 4% longer (without sockets).
 
 ## helloworld
 
