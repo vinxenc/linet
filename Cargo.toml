@@ -1,6 +1,47 @@
+[package]
+name = "linet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# `examples/` also has those of the other crates.
+autoexamples = false
+
+[lints]
+workspace = true
+
+[features]
+# HTTPS. Not a default: it builds a crypto library written in C.
+tls = ["linet-http/tls"]
+
+[dependencies]
+linet-http = { path = "http" }
+linet-io = { path = "io" }
+linet-rt-tokio = { path = "rt-tokio" }
+tokio = { version = "1.55", features = ["macros", "rt", "signal", "sync"] }
+
+[[example]]
+name = "app"
+
+[[example]]
+name = "hello"
+
+[[example]]
+name = "https"
+required-features = ["tls"]
+
+[[example]]
+name = "upload"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["fs", "io-util", "time"] }
+
 [workspace]
 resolver = "3"
-members = ["core", "examples/feed-api", "examples/notes", "framework", "http", "io", "plugins", "proto/h1", "rt-tokio"]
+members = ["core", "examples/feed-api", "examples/notes", "http", "io", "plugins", "proto/h1", "rt-tokio"]
+# The same and `.`: else `cargo test` here is only for `linet`.
+default-members = [".", "core", "examples/feed-api", "examples/notes", "http", "io", "plugins", "proto/h1", "rt-tokio"]
 exclude = ["fuzz", "benchmark"]
 
 [workspace.package]
