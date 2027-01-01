@@ -25,6 +25,13 @@ pub trait IoContext {
     /// Sends bytes. The backend writes what the socket accepts and queues the rest.
     fn write(&mut self, bytes: &[u8]);
 
+    /// Sends `head`, then `body`. The same as two calls of [`write`](Self::write), but a backend can
+    /// do it with one system call: so a large `body` need not be copied behind its head for that.
+    fn write_both(&mut self, head: &[u8], body: &[u8]) {
+        self.write(head);
+        self.write(body);
+    }
+
     /// The address of the client, or of the proxy that has connected for it. One of IPv4 is always
     /// written as such, never as `::ffff:1.2.3.4`.
     fn peer_ip(&self) -> IpAddr;

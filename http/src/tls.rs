@@ -411,6 +411,15 @@ impl IoContext for TlsIo<'_> {
         }
     }
 
+    /// The head is encrypted together with the start of the body: it is too small for a record and a
+    /// system call of its own.
+    fn write_both(&mut self, head: &[u8], body: &[u8]) {
+        let room = CHUNK.saturating_sub(head.len());
+        let (start, rest) = body.split_at(room.min(body.len()));
+        self.write(&[head, start].concat());
+        self.write(rest);
+    }
+
     fn peer_ip(&self) -> IpAddr {
         self.io.peer_ip()
     }

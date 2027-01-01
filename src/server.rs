@@ -299,8 +299,9 @@ mod tests {
         }
 
         fn signal(&self, name: &str) {
-            let id = self.child.id().to_string();
-            let status = Command::new("kill").args([name, &id]).status().unwrap();
+            // The one of the shell: a small container has no program of that name.
+            let kill = format!("kill {name} {}", self.child.id());
+            let status = Command::new("sh").args(["-c", &kill]).status().unwrap();
             assert!(status.success());
         }
 

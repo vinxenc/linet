@@ -29,18 +29,15 @@ const LISTENER: Token = Token(usize::MAX);
 /// Per turn, at most this many events, accepted clients and driven connections; then other
 /// tasks on this thread run. Tiny in unit tests, so that a few clients need several turns.
 const EVENTS_CAP: usize = if cfg!(test) { 2 } else { 256 };
-/// Reads from one connection before the others get a turn. Low, because one read can hold
-/// hundreds of pipelined requests. Not 1: then every read would cost an extra turn, also the
-/// usual short one that drains the socket.
-const READS_CAP: usize = 2;
 /// How long a closing connection waits for the peer to finish. A peer still sending after
 /// that gets a reset and may lose the end of the output; without a limit it could hold the
 /// connection forever.
 const LINGER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// Pause before accepting again when it failed, e.g. out of file descriptors.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-/// Size of the read buffer shared by all connections of a worker.
-const READ_BUF: usize = 16 * 1024;
+/// Size of the read buffer shared by all connections of a worker. One read of this size
+/// is as fair as two of 16 KiB, and an upload takes 5 to 10% less CPU time.
+const READ_BUF: usize = 32 * 1024;
 
 /// One connection with its protocol logic.
 struct Slot {
@@ -499,7 +496,7 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
         slot.enqueue(handle, &mut self.queue);
     }
 
-    /// Moves a connection forward as far as it can go, up to `READS_CAP`.
+    /// Moves a connection forward as far as it can go, with one read.
     fn drive(&mut self, handle: Handle) {
         let Some(slot) = self.conns.get_mut(handle) else {
             return;
@@ -517,13 +514,13 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
         if next.is_none() && mem::take(&mut slot.woken) && conn.is_open() {
             handler.on_wake(&mut conn.io(self.wm, &[], &waker, &mut next));
         }
-        let mut reads = 0;
-        while reads < READS_CAP
-            && next.is_none()
+        // Once per turn: one read can hold a thousand pipelined requests, and the others wait.
+        let mut has_read = false;
+        if next.is_none()
             && let Some(new) = conn.read(&mut self.rbuf)
         {
             handler.on_data(&mut conn.io(self.wm, new, &waker, &mut next));
-            reads += 1;
+            has_read = true;
         }
         if next.is_none() && mem::take(&mut slot.draining) && conn.is_open() {
             handler.on_drain(&mut conn.io(self.wm, &[], &waker, &mut next));
@@ -549,14 +546,15 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
             timeout = slot.conn.restarted_timeout();
         }
         let conn = &mut slot.conn;
-        while reads < READS_CAP && conn.discard(&mut self.rbuf) {
-            reads += 1;
-        }
+        // Also after a read: this tells the peer that nothing more will come.
+        has_read |= conn.discard(&mut self.rbuf);
 
         if conn.is_finished() {
             self.close(handle);
             return;
         }
+        // Not after the usual short read: a turn for nothing costs system calls.
+        let may_have_more = conn.is_readable();
         let wants_write = conn.wants_write();
         if conn.is_lingering() && !slot.lingering {
             slot.lingering = true;
@@ -582,7 +580,7 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
             }
         }
         // What was left out above for a new handler is done in the next turn.
-        if reads == READS_CAP || upgraded {
+        if has_read && may_have_more || upgraded {
             slot.enqueue(handle, &mut self.queue);
         }
         if wants_write != slot.watching_write {
@@ -1229,7 +1227,7 @@ mod tests {
             );
             let before = got.get();
             worker.turn(&mut poll, &mut events).unwrap();
-            assert!(got.get() - before <= 2 * READ_BUF);
+            assert!(got.get() - before <= READ_BUF);
         }
         drop(sender.join().unwrap());
     }

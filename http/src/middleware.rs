@@ -136,7 +136,7 @@ fn attempt<Fut>(res: Res, step: impl FnOnce(Res) -> Fut) -> Answer
 where
     Fut: Future<Output: Into<Result<Sent, HttpError>>> + 'static,
 {
-    let headers = res.headers.clone(); // no allocation if there are none
+    let headers = res.headers.clone(); // shared, not copied
     let step = step(res);
     Box::pin(Attempt { step, headers })
 }

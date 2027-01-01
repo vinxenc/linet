@@ -83,12 +83,11 @@ impl BodyStream {
 }
 
 impl Written {
-    /// Takes all of it, so that the writer can go on.
-    pub(crate) fn take(&self) -> Vec<u8> {
-        if let Some(waker) = self.0.waker.take() {
-            waker.wake();
-        }
-        self.0.bytes.take()
+    /// Takes all of it, so that the writer can go on. True if it waited for that: then it has more
+    /// at once.
+    pub(crate) fn take(&self) -> (Vec<u8>, bool) {
+        let waited = self.0.waker.take().map(Waker::wake).is_some();
+        (self.0.bytes.take(), waited)
     }
 }
 
