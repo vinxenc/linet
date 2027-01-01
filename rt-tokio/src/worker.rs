@@ -61,6 +61,16 @@ struct Slot {
     timer: Timer,
 }
 
+impl Slot {
+    /// Puts this connection into the queue of its worker, unless it is there.
+    fn enqueue(&mut self, handle: Handle, queue: &mut VecDeque<Handle>) {
+        if !self.queued {
+            self.queued = true;
+            queue.push_back(handle);
+        }
+    }
+}
+
 /// The timeout of a connection, or the time it has to linger.
 enum Timer {
     Off,
@@ -291,10 +301,7 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
             slot.draining = true;
             // Maybe not true, then one read finds out. A request can be here without its event.
             slot.conn.set_ready(Readiness::READABLE);
-            if !slot.queued {
-                slot.queued = true;
-                self.queue.push_back(handle);
-            }
+            slot.enqueue(handle, &mut self.queue);
         }
     }
 
@@ -344,10 +351,7 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
             let handle = waker.handle;
             if let Some(slot) = self.conns.get_mut(handle) {
                 slot.woken = true;
-                if !slot.queued {
-                    slot.queued = true;
-                    self.queue.push_back(handle);
-                }
+                slot.enqueue(handle, &mut self.queue);
             }
         }
         for _ in 0..EVENTS_CAP {
@@ -380,10 +384,7 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
             }
             // Not at once: bytes that are already here count before the timeout does.
             slot.overdue = true;
-            if !slot.queued {
-                slot.queued = true;
-                self.queue.push_back(handle);
-            }
+            slot.enqueue(handle, &mut self.queue);
         }
         true
     }
@@ -495,10 +496,7 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
         if hung_up {
             slot.conn.set_hung_up();
         }
-        if !slot.queued {
-            slot.queued = true;
-            self.queue.push_back(handle);
-        }
+        slot.enqueue(handle, &mut self.queue);
     }
 
     /// Moves a connection forward as far as it can go, up to `READS_CAP`.
@@ -585,8 +583,7 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
         }
         // What was left out above for a new handler is done in the next turn.
         if reads == READS_CAP || upgraded {
-            slot.queued = true;
-            self.queue.push_back(handle);
+            slot.enqueue(handle, &mut self.queue);
         }
         if wants_write != slot.watching_write {
             slot.watching_write = wants_write;
