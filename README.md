@@ -54,22 +54,18 @@ a database with sqlx), [`https`](examples/https.rs), [`auth`](examples/auth.rs) 
 In a path, `:name` stands for one segment, and `*name` at the end for all that is left.
 
 ```rust
-use linet::{App, Req, Res, Sent};
-
-async fn not_found(_: Req, res: Res) -> Sent {
-    res.status(404).send("nothing here")
-}
+use linet::App;
 
 fn routes(app: &mut App) {
     app.get("/posts/:id", async |req, res| {
-        res.send(format!("post {:?}", req.param("id")))
+        let id: u64 = req.param_as("id")?; // or 400
+        Ok(res.send(format!("post {id}")))
     });
     app.get("/files/*path", async |req, res| {
         res.send(format!("file {:?}", req.param("path")))
     });
-    // A 404 of your own. Every other route wins over these two.
-    app.all("/*rest", not_found);
-    app.all("/", not_found);
+    // Without this, the answer is "Not Found".
+    app.not_found(async |_, res| res.status(404).send("nothing here"));
 }
 ```
 
@@ -84,6 +80,7 @@ fn routes(app: &mut App) {
 | --- | --- |
 | `req.method()`, `req.path()` | As they were sent |
 | `req.param("id")`, `req.query("page")`, `req.form("title")` | One value, decoded |
+| `req.param_as::<T>("id")` | One value from the path, as a number or whatever else can be parsed |
 | `req.header("accept")`, `req.header_all("cookie")` | Names in any case |
 | `req.body()` | The bytes |
 | `req.ip()` | The address of the client. Behind a proxy, the one of the proxy |
@@ -171,7 +168,7 @@ use linet::App;
 
 fn routes(app: &mut App) {
     app.get("/count/:to", async |req, res| {
-        let to: u32 = req.param("to").unwrap_or_default().parse()?;
+        let to: u32 = req.param_as("to")?;
         let res = res.header("Content-Type", "text/plain");
         Ok(res.stream(async move |body| {
             for n in 1..=to {
@@ -194,30 +191,36 @@ fn routes(app: &mut App) {
 
 ## Errors
 
-A handler returns `Sent` or `Result<Sent, HttpError>`. `?` turns any error into a 500, and
-`HttpError::new(status, source)` makes another status.
+A handler returns `Sent` or `linet::Result`, which is short for `Result<Sent, HttpError>`. `?` turns any error
+into a 500, and `HttpError::new(status, source)` makes another status.
 
 ```rust
-use linet::{App, HttpError};
+use linet::{App, HttpError, Req, Res};
 use serde_json::json;
 
+async fn motd(_: Req, res: Res) -> linet::Result {
+    let text = tokio::fs::read_to_string("motd.txt").await?; // 500
+    if text.is_empty() {
+        return Err(HttpError::new(404, "no message today"));
+    }
+    Ok(res.send(text))
+}
+
 fn routes(app: &mut App) {
-    app.get("/double/:n", async |req, res| {
-        let n = req.param("n").ok_or(HttpError::new(400, "not UTF-8"))?;
-        let n: u32 = n.parse().map_err(|e| HttpError::new(400, e))?;
-        Ok(res.send((u64::from(n) * 2).to_string()))
-    });
+    app.get("/motd", motd);
     // Optional: makes the answer to every error.
     app.on_error(|error, res| {
-        eprintln!("{error:?}");
-        res.status(error.status()).json(&json!({ "error": "sorry" }))
+        if error.status() >= 500 {
+            eprintln!("{error:?}");
+        }
+        res.status(error.status()).json(&json!({ "error": error.public_text() }))
     });
 }
 ```
 
 Without `on_error`, the client sees the text of an error below 500. For all others it gets only the
-name of the status, and the error goes to stderr. A handler that panics is answered with 500, and
-the other connections go on.
+name of the status, and the error goes to stderr. `error.public_text()` is the same text for an `on_error` of your
+own. A handler that panics is a 500 like any other: it goes to `on_error` too, and the server goes on.
 
 ## State
 
@@ -272,11 +275,11 @@ blocks or computes for long stops every connection of its worker: use `tokio::ta
 which is faster. A `Router` groups routes, and its middleware is only for the routes added after it.
 
 ```rust
-use linet::{App, Flow, HttpError, Next, Req, Res, Router, Sent};
+use linet::{App, Flow, HttpError, Next, Req, Res, Router};
 
 struct User(String);
 
-async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
+async fn auth(mut req: Req, res: Res, next: Next) -> linet::Result {
     let name = req.header("x-user").ok_or(HttpError::new(401, "who are you?"))?;
     let user = User(name.to_owned());
     req.locals.insert(user); // for the handler
@@ -300,12 +303,27 @@ fn routes(app: &mut App) {
 }
 ```
 
+`app.group` makes the router in place. It knows the state of the app, where a `Router` in a function of its own has to
+name it, e.g. `Router::<Cell<u64>>::new()`:
+
+```rust
+use std::cell::Cell;
+
+use linet::App;
+
+fn routes(app: &mut App<Cell<u64>>) {
+    app.group("/count", |count| {
+        count.get("/", async |req, res| res.send(req.state().get().to_string()));
+    });
+}
+```
+
 A middleware with settings is a function that returns one. With `S` it fits every app, whatever its state is:
 
 ```rust
-use linet::{App, HttpError, Next, Req, Res, Sent};
+use linet::{App, Next, Req, Res};
 
-fn tag<S: 'static>(name: String) -> impl AsyncFn(Req<S>, Res, Next<S>) -> Result<Sent, HttpError> {
+fn tag<S: 'static>(name: String) -> impl AsyncFn(Req<S>, Res, Next<S>) -> linet::Result {
     async move |req, res, next: Next<S>| next.run(req, res.header("X-Tag", &name)).await
 }
 
@@ -320,6 +338,32 @@ fn routes(app: &mut App) {
 `valid(req.json()?)?` for the rules of `#[derive(Validate)]`, and what [Metrics and
 limits for connections](#metrics-and-limits-for-connections) needs. Its
 [`examples/auth.rs`](examples/auth.rs) also has a guard that checks a JWT.
+
+## Testing
+
+`TestClient` sends requests to an app without a port, like `supertest` for Express:
+
+```rust
+use linet::{App, TestClient};
+use serde_json::{Value, json};
+
+fn app() -> App {
+    let mut app = App::new();
+    app.post("/posts", async |req, res| {
+        let post: Value = req.json()?;
+        Ok(res.status(201).json(&post["title"]))
+    });
+    app
+}
+
+#[tokio::test] // needs the feature `macros` of tokio
+async fn makes_a_post() {
+    let client = TestClient::new(app());
+    let answer = client.post("/posts").json(&json!({ "title": "a" })).await;
+    assert_eq!(answer.status(), 201);
+    assert_eq!(answer.json::<String>(), "a");
+}
+```
 
 ## Another protocol
 

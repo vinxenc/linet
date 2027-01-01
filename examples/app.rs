@@ -11,7 +11,7 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use linet::{App, Flow, HttpError, Router};
+use linet::{App, Flow, HttpError};
 use serde_json::json;
 
 fn main() -> std::io::Result<()> {
@@ -20,13 +20,11 @@ fn main() -> std::io::Result<()> {
         // Runs once per worker, so the state needs no lock. Each worker counts on its own.
         let mut app = App::with_state(Cell::new(0));
         app.on_error(|error, res| {
-            let text = if error.status() < 500 {
-                error.to_string()
-            } else {
+            if error.status() >= 500 {
                 eprintln!("{error:?}"); // may tell too much, so not for the client
-                "internal error".to_owned()
-            };
-            res.status(error.status()).json(&json!({ "error": text }))
+            }
+            res.status(error.status())
+                .json(&json!({ "error": error.public_text() }))
         });
         app.use_(async |req, res, next| {
             let line = format!("{} {}", req.method(), req.path());
@@ -37,8 +35,7 @@ fn main() -> std::io::Result<()> {
         });
         app.get("/", async |_, res| res.send("Hello, World!"));
         app.get("/hello/:name", async |req, res| {
-            let name = req.param("name");
-            let name = name.ok_or(HttpError::new(400, "invalid name"))?;
+            let name: String = req.param_as("name")?;
             let greeting = req.query("greeting").unwrap_or("Hello".into());
             let count = req.state().get() + 1;
             req.state().set(count);
@@ -58,25 +55,21 @@ fn main() -> std::io::Result<()> {
                 Ok(())
             })
         });
-        app.use_path("/count", count());
+        // `auth.rs` has a `Router` in a function of its own.
+        app.group("/count", |count| {
+            count.get("/", async |req, res| {
+                res.json(&json!({ "count": req.state().get() }))
+            });
+            // Only for the routes of this group that come after it.
+            count.use_sync(|req, res| match req.header("authorization") {
+                Some("Bearer secret") => Ok(Flow::Continue(res)),
+                _ => Err(HttpError::new(401, "a token is needed")),
+            });
+            count.delete("/", async |req, res| {
+                req.state().set(0);
+                res.status(204).end()
+            });
+        });
         app
     })
-}
-
-/// Routes for `/count`, as they could be in a module of their own.
-fn count() -> Router<Cell<i32>> {
-    let mut count = Router::<Cell<i32>>::new();
-    count.get("/", async |req, res| {
-        res.json(&json!({ "count": req.state().get() }))
-    });
-    // Only for the routes of this router that come after it.
-    count.use_sync(|req, res| match req.header("authorization") {
-        Some("Bearer secret") => Ok(Flow::Continue(res)),
-        _ => Err(HttpError::new(401, "a token is needed")),
-    });
-    count.delete("/", async |req, res| {
-        req.state().set(0);
-        res.status(204).end()
-    });
-    count
 }

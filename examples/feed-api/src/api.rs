@@ -114,8 +114,7 @@ pub fn app(state: State) -> App<State> {
     app.get("/health", health);
     app.get("/feed", feed);
     app.use_path("/posts", posts());
-    app.all("/", not_found);
-    app.all("/*rest", not_found);
+    app.not_found(async |_, _| Err(HttpError::new(404, "not found")));
     app
 }
 
@@ -128,11 +127,7 @@ fn posts() -> Router<State> {
     posts
 }
 
-async fn not_found(_: Req<State>, _: Res) -> Result<Sent, HttpError> {
-    Err(HttpError::new(404, "not found"))
-}
-
-fn auth(req: &mut Req<State>, res: Res) -> Result<Flow, HttpError> {
+fn auth(req: &mut Req<State>, res: Res) -> linet_http::Result<Flow> {
     let header = req.header("authorization").unwrap_or_default();
     let token = header.strip_prefix("Bearer ");
     let token = token.ok_or_else(|| HttpError::new(401, "missing bearer token"))?;
@@ -156,7 +151,7 @@ fn user(req: &Req<State>) -> &User {
     req.locals.get().expect("`auth` has set it")
 }
 
-fn post_id(req: &Req<State>) -> Result<i64, HttpError> {
+fn post_id(req: &Req<State>) -> linet_http::Result<i64> {
     let id = req.param("id").and_then(|id| parse_id(&id));
     id.ok_or_else(|| HttpError::new(400, "invalid post id"))
 }
@@ -181,14 +176,14 @@ async fn health(req: Req<State>, res: Res) -> Sent {
     }
 }
 
-async fn feed(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
+async fn feed(req: Req<State>, res: Res) -> linet_http::Result {
     let conn = req.state().db.conn()?;
     let rows = conn.client.query(&conn.feed, &[]).await?;
     let posts: Vec<Post> = rows.iter().map(Post::from).collect();
     Ok(res.json(&HashMap::from([("posts", posts)])))
 }
 
-async fn post(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
+async fn post(req: Req<State>, res: Res) -> linet_http::Result {
     let id = post_id(&req)?;
     let conn = req.state().db.conn()?;
     let row = conn.client.query_opt(&conn.post, &[&id]).await?;
@@ -197,7 +192,7 @@ async fn post(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
     Ok(res.json(&HashMap::from([("post", post)])))
 }
 
-async fn create(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
+async fn create(req: Req<State>, res: Res) -> linet_http::Result {
     // Not a type of its own: `{"body":5}` is valid JSON here, but has another error.
     let json: Value = match req.json() {
         Ok(json) => json,
@@ -226,7 +221,7 @@ async fn create(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
     Ok(res.status(201).json(&HashMap::from([("post", post)])))
 }
 
-async fn like(req: Req<State>, res: Res) -> Result<Sent, HttpError> {
+async fn like(req: Req<State>, res: Res) -> linet_http::Result {
     let post_id = post_id(&req)?;
     let conn = req.state().db.conn()?;
     let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&user(&req).id, &post_id];

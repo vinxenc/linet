@@ -1,10 +1,11 @@
 use std::borrow::Cow;
 use std::error::Error;
-use std::future::ready;
+use std::fmt::Display;
 use std::mem;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::str::FromStr;
 use std::task::{Context, Poll, ready};
 
 use linet_core::StatusCode;
@@ -37,9 +38,8 @@ use crate::{
 /// let http = Http1::new(app.into_handler());
 /// ```
 ///
-/// [`RouteTable`] describes the paths, and which route wins. A request without a route gets a 404.
-/// For one of your own, add `app.all("/*rest", handler)`, and the same for `/`, which `/*rest`
-/// leaves out: any other route wins over them.
+/// [`RouteTable`] describes the paths, and which route wins. A request without a route gets a 404:
+/// see [`not_found`](Self::not_found) for one of your own.
 /// A [`Router`] groups routes.
 ///
 /// A handler returns the [`Sent`] of its answer, or a `Result` with it: see [`HttpError`].
@@ -50,6 +50,8 @@ pub struct App<S = ()> {
     uploads: bool,
     /// In front of all routes.
     layers: Vec<Layer<S>>,
+    /// For a request without a route.
+    not_found: Endpoint<S>,
     on_error: Box<dyn Fn(HttpError, Res) -> Sent>,
 }
 
@@ -114,6 +116,7 @@ impl<S: 'static> App<S> {
             routes: RouteTable::default(),
             uploads: false,
             layers: Vec::new(),
+            not_found: endpoint(async |_, res: Res| res.status(404).send("Not Found")),
             on_error: Box::new(HttpError::answer),
         }
     }
@@ -174,6 +177,38 @@ impl<S: 'static> App<S> {
         }
     }
 
+    /// [`use_path`](Self::use_path) for a router that is made in place. It knows the state of the app,
+    /// so its type need not be named.
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::with_state(7);
+    /// app.group("/posts", |posts| {
+    ///     posts.get("/", async |req, res| res.send(format!("{} posts", req.state())));
+    ///     posts.get("/:id", async |_, res| res.send("one post"));
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    /// As for `use_path`.
+    pub fn group(&mut self, prefix: &str, routes: impl FnOnce(&mut Router<S>)) {
+        self.use_path(prefix, Router::with(routes));
+    }
+
+    /// Sets what answers a request without a route, in place of the one before. The middleware of the
+    /// app runs first. Not only for unknown paths: also for a known one with another method.
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// app.not_found(async |_, res| res.status(404).send("nothing here"));
+    /// ```
+    pub fn not_found<H, O>(&mut self, handler: H)
+    where
+        H: AsyncFn(Req<S>, Res) -> O + 'static,
+        O: Into<Result<Sent, HttpError>> + 'static,
+    {
+        self.not_found = endpoint(handler);
+    }
+
     /// Sets what answers when a handler or a middleware returns an error, in place of the one
     /// before. A middleware sees the error first, and may answer itself.
     ///
@@ -184,7 +219,9 @@ impl<S: 'static> App<S> {
     /// Without this, a status below 500 is sent with the text of the error. For all others the
     /// client only gets the name of the status, and the error goes to stderr.
     ///
-    /// A panic does not come here: see [`Http1`](crate::Http1).
+    /// A handler or a middleware that panics is an error with the status 500 too. Not so a body that is
+    /// streamed, `answer` itself, or a plain `fn` that panics before it returns its future: see
+    /// [`Http1`](crate::Http1).
     ///
     /// ```
     /// # let mut app = linet_http::App::new();
@@ -194,8 +231,10 @@ impl<S: 'static> App<S> {
     ///     if error.source().is::<std::num::ParseIntError>() {
     ///         return res.status(400).json(&json!({ "error": "not a number" }));
     ///     }
-    ///     eprintln!("{error:?}");
-    ///     res.status(error.status()).json(&json!({ "error": "sorry" }))
+    ///     if error.status() >= 500 {
+    ///         eprintln!("{error:?}");
+    ///     }
+    ///     res.status(error.status()).json(&json!({ "error": error.public_text() }))
     /// });
     /// ```
     pub fn on_error(&mut self, answer: impl Fn(HttpError, Res) -> Sent + 'static) {
@@ -305,10 +344,8 @@ impl<S: 'static> App<S> {
 /// Calls the handler for a request, with the middleware of its own.
 fn route<S>(req: Req<S>, res: Res) -> Answer {
     let found = req.app.routes.find(req.method(), req.path());
-    match found.map(|((endpoint, _), _)| endpoint.clone()) {
-        Some(endpoint) => endpoint(req, res),
-        None => Box::pin(ready(Ok(res.status(404).send("Not Found")))),
-    }
+    let endpoint = found.map_or(&req.app.not_found, |((endpoint, _), _)| endpoint);
+    endpoint.clone()(req, res)
 }
 
 /// The future of [`App::into_handler`]: takes an error to `on_error`. By hand, because an `async`
@@ -335,11 +372,11 @@ impl<S> Future for Responding<S> {
 /// mounted with [`App::use_path`].
 ///
 /// ```
-/// use linet_http::{App, HttpError, Next, Req, Res, Router, Sent};
+/// use linet_http::{App, HttpError, Next, Req, Res, Router};
 ///
 /// struct User(String);
 ///
-/// async fn auth(mut req: Req, res: Res, next: Next) -> Result<Sent, HttpError> {
+/// async fn auth(mut req: Req, res: Res, next: Next) -> linet_http::Result {
 ///     let name = req.header("x-user").ok_or(HttpError::new(401, "who are you?"))?;
 ///     let user = User(name.to_owned());
 ///     req.locals.insert(user);
@@ -362,7 +399,8 @@ impl<S> Future for Responding<S> {
 /// app.use_path("/posts", posts());
 /// ```
 ///
-/// If its handlers use the state of the app, name its type: `Router::<State>::new()`.
+/// If its handlers use the state of the app, name its type: `Router::<State>::new()`. Or use
+/// [`App::group`], which knows it.
 pub struct Router<S = ()> {
     /// Method, path, and the handler with its middleware.
     routes: Vec<(String, String, Route<S>)>,
@@ -381,6 +419,12 @@ impl<S> Default for Router<S> {
 impl<S: 'static> Router<S> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn with(routes: impl FnOnce(&mut Self)) -> Self {
+        let mut router = Self::new();
+        routes(&mut router);
+        router
     }
 
     /// Adds a middleware for all routes that are added to this router from now on, as in Express.
@@ -410,6 +454,14 @@ impl<S: 'static> Router<S> {
         for (method, path, route) in router.routes {
             self.add(&method, join(prefix, &path), route);
         }
+    }
+
+    /// [`App::group`] for a router inside this one.
+    ///
+    /// # Panics
+    /// As for [`use_path`](Self::use_path).
+    pub fn group(&mut self, prefix: &str, routes: impl FnOnce(&mut Self)) {
+        self.use_path(prefix, Self::with(routes));
     }
 
     routes! {}
@@ -475,6 +527,27 @@ impl<S> Req<S> {
         // would cost an allocation in each request, also if nobody asks for them.
         let (_, params) = self.app.routes.find(self.method(), self.path())?;
         percent_decode_str(params.get(name)?).decode_utf8().ok()
+    }
+
+    /// One [`param`](Self::param), turned into a number or whatever else can be parsed. For several at
+    /// once there is [`params_as`](Self::params_as).
+    ///
+    /// ```
+    /// # let mut app = linet_http::App::new();
+    /// app.get("/posts/:id", async |req, res| {
+    ///     let id: u64 = req.param_as("id")?;
+    ///     Ok(res.send(format!("post {id}")))
+    /// });
+    /// ```
+    ///
+    /// # Errors
+    /// 400 if the value does not fit or is not UTF-8. Also if the route has no such name.
+    pub fn param_as<T: FromStr<Err: Display>>(&self, name: &str) -> Result<T, HttpError> {
+        let invalid =
+            |why: &dyn Display| HttpError::new(400, format!("invalid param {name}: {why}"));
+        let value = self.param(name);
+        let value = value.ok_or_else(|| invalid(&"missing or not UTF-8"))?;
+        value.parse().map_err(|e| invalid(&e))
     }
 
     /// The body, read as JSON. `T` may borrow from it.
@@ -769,7 +842,7 @@ impl Res {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::mem::MaybeUninit;
     use std::pin::pin;
     use std::task::Waker;
@@ -923,8 +996,7 @@ mod tests {
             res.status(404).send("own")
         }
         let mut app = App::new();
-        app.all("/*rest", not_found);
-        app.all("/", not_found);
+        app.not_found(not_found);
         app.get("/a", async |_, res| res.send("a"));
         app.get("/files/*path", async |_, res| res.send("file"));
         let app = app.into_handler();
@@ -936,11 +1008,109 @@ mod tests {
             ("GET", "/b/c?d=e", 404, "own"),
             ("POST", "/a", 404, "own"),
             // Not a path, so no route can have it.
-            ("OPTIONS", "*", 404, "Not Found"),
+            ("OPTIONS", "*", 404, "own"),
         ] {
             let expected = (status, format!("text/plain: {body}"));
             assert_eq!(answer(&app, method, target), expected, "{method} {target}");
         }
+    }
+
+    #[test]
+    fn one_param_as_a_type() {
+        let mut app = App::new();
+        app.get("/number/:n", async |req, res| {
+            let n: u8 = req.param_as("n")?;
+            Ok(res.send(n.to_string()))
+        });
+        app.get("/text/:text", async |req, res| {
+            Ok(res.send(req.param_as::<String>("text")?))
+        });
+        app.get("/none", async |req, res| {
+            Ok(res.send(req.param_as::<String>("n")?))
+        });
+        let app = app.into_handler();
+        for (target, status, body) in [
+            ("/number/7", 200, "7"),
+            ("/number/%37", 200, "7"),
+            (
+                "/number/a",
+                400,
+                "invalid param n: invalid digit found in string",
+            ),
+            (
+                "/number/256",
+                400,
+                "invalid param n: number too large to fit in target type",
+            ),
+            ("/text/a%20b", 200, "a b"),
+            ("/text/%ff", 400, "invalid param text: missing or not UTF-8"),
+            ("/none", 400, "invalid param n: missing or not UTF-8"),
+        ] {
+            let expected = (status, format!("text/plain: {body}"));
+            assert_eq!(answer(&app, "GET", target), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn groups_know_the_state_and_have_their_own_middleware() {
+        let mut app = App::with_state("state");
+        app.group("/posts", |posts| {
+            posts.get("/", async |req, res| res.send(*req.state()));
+            posts.use_sync(trace("posts"));
+            posts.group("/:id/comments", |comments| {
+                comments.use_sync(trace("comments"));
+                comments.get("/", async |req, res| {
+                    res.send(req.param("id").unwrap().into_owned())
+                });
+            });
+        });
+        let app = app.into_handler();
+        for (target, body, expected) in [
+            ("/posts", "state", &[][..]),
+            ("/posts/7/comments", "7", &["posts", "comments"]),
+        ] {
+            let response = respond(&app, "GET", target);
+            assert_eq!(response.body.bytes(), body.as_bytes(), "{target}");
+            assert_eq!(traced(&response), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn a_panic_is_an_error_like_any_other() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut app = App::new();
+        app.on_error(|error, res| {
+            let text = format!("{}: {error}", error.public_text());
+            res.status(error.status()).send(text)
+        });
+        app.use_sync(trace("kept"));
+        let log = seen.clone();
+        app.use_(async move |req, res, next| {
+            let result = next.run(req, res).await;
+            let status = result.as_ref().map_or_else(|e| e.status(), Sent::status);
+            log.borrow_mut().push(status);
+            result
+        });
+        app.get("/handler", async |_, _| -> Sent { panic!("for the test") });
+        app.not_found(async |_, _| -> Sent { panic!("for the test") });
+        app.group("/sync", |router| {
+            router.use_sync(|_, _| panic!("for the test"));
+            router.get("/", async |_, res| res.end());
+        });
+        app.group("/async", |router| {
+            router.use_(async |_, _, _| -> Sent { panic!("for the test") });
+            router.get("/", async |_, res| res.end());
+        });
+        let app = app.into_handler();
+        for target in ["/handler", "/none", "/sync", "/async"] {
+            let response = respond(&app, "GET", target);
+            assert_eq!(response.status, 500, "{target}");
+            let text = str::from_utf8(response.body.bytes()).unwrap();
+            let expected = "Internal Server Error: a handler or a middleware panicked";
+            assert_eq!(text, expected, "{target}");
+            assert_eq!(traced(&response), ["kept"], "{target}");
+        }
+        assert_eq!(*seen.borrow(), [500; 4]);
     }
 
     #[test]

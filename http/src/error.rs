@@ -1,11 +1,25 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::error::Error;
-use std::fmt;
+use std::{fmt, result};
 
 use linet_core::StatusCode;
 
 use crate::message::Headers;
 use crate::{Res, Sent};
+
+/// What a handler or a middleware returns if it can fail. With another type than [`Sent`] for a function
+/// that they use, e.g. `Result<User>`.
+///
+/// ```
+/// use linet_http::{Req, Res};
+///
+/// async fn post(req: Req, res: Res) -> linet_http::Result {
+///     let id: u64 = req.param_as("id")?;
+///     Ok(res.send(format!("post {id}")))
+/// }
+/// ```
+pub type Result<T = Sent, E = HttpError> = result::Result<T, E>;
 
 /// Why a handler or a middleware has no answer. [`App::on_error`](crate::App::on_error) makes one
 /// from it.
@@ -16,10 +30,10 @@ use crate::{Res, Sent};
 /// use linet_http::{App, HttpError};
 ///
 /// let mut app = App::new();
-/// app.get("/double/:n", async |req, res| {
-///     let n = req.param("n").ok_or(HttpError::new(400, "not UTF-8"))?;
+/// app.get("/even", async |req, res| {
+///     let n = req.query("n").ok_or(HttpError::new(400, "n is missing"))?;
 ///     let n: u32 = n.parse().map_err(|e| HttpError::new(400, e))?;
-///     Ok(res.send((u64::from(n) * 2).to_string()))
+///     Ok(res.send((n % 2 == 0).to_string()))
 /// });
 /// ```
 ///
@@ -84,6 +98,18 @@ impl HttpError {
         self.status.as_u16()
     }
 
+    /// What the client may see, also without an `on_error`: the text of the error if the status is below
+    /// 500. Else only the name of the status, as the text may tell about the inside of the application.
+    pub fn public_text(&self) -> Cow<'static, str> {
+        if self.status() >= 500 {
+            return self.status.canonical_reason().unwrap_or_default().into();
+        }
+        match self.source {
+            Source::Text(Text(text)) => text.into(),
+            Source::Other(ref error) => error.to_string().into(),
+        }
+    }
+
     /// The error that this one was made from. `downcast_ref` tells which type it has.
     pub fn source(&self) -> &(dyn Error + 'static) {
         match &self.source {
@@ -107,16 +133,12 @@ impl HttpError {
 
     /// The answer without an `on_error`.
     pub(crate) fn answer(self, res: Res) -> Sent {
-        let status = self.status;
-        let text = if status.as_u16() >= 500 {
-            // Not for the client: it may tell about the inside of the application. Like a panic,
-            // it must not get lost. `Debug` keeps a line break in a text from faking a line.
-            eprintln!("{status}: {:?}", self.source());
-            status.canonical_reason().unwrap_or_default().to_owned()
-        } else {
-            self.to_string()
-        };
-        res.status(status.as_u16()).send(text)
+        if self.status() >= 500 {
+            // The client does not see it, and it must not get lost. `Debug` keeps a line break in a
+            // text from faking a line.
+            eprintln!("{}: {:?}", self.status, self.source());
+        }
+        res.status(self.status()).send(self.public_text())
     }
 }
 
@@ -150,6 +172,22 @@ mod tests {
             format!("{:?}", made.source())
         );
         assert_eq!(fixed.source().to_string(), "a\nb");
+        for error in [fixed, made] {
+            assert_eq!(error.public_text(), "a\nb");
+        }
+    }
+
+    #[test]
+    fn the_text_of_an_error_of_the_server_is_not_public() {
+        for (status, text) in [
+            (499, "a secret"),
+            (500, "Internal Server Error"),
+            (503, "Service Unavailable"),
+            (600, ""), // it has no name
+        ] {
+            let error = HttpError::new(status, "a secret");
+            assert_eq!(error.public_text(), text, "{status}");
+        }
     }
 
     #[test]

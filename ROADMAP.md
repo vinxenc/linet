@@ -34,7 +34,7 @@ M0 to M4 are done, except for the open items in their checklists. Try it: `cargo
 
 **Core mechanisms still missing** (from the express-opt review)
 
-- [x] `catch_unwind` around the synchronous handler: 500, then close; the other connections go on.
+- [x] `catch_unwind` around the synchronous handler: 500, then close; the other connections go on. With an `App`, this connection goes on too (see M3).
 - [x] The same around every poll of an async handler, and around dropping one.
 - [x] Handler timeout: the handler is dropped and the answer is 503 (`Config::handler_timeout`).
 - [x] Keep-alive timeout, header read timeout from the first byte, and body read timeout from the end of the head (slowloris).
@@ -694,10 +694,12 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] ~~`json()` and `urlencoded()` middleware~~: not needed, `req.json()` and `req.form_as()` do it where the value is used.
 - [x] Validation: `valid(req.json()?)?` in `plugins`, for any type with `#[derive(validator::Validate)]`, and the same for `query_as`, `params_as` and `form_as`. See `docs/adr/0009-validator.md`. Instead of the middleware of the prototype (`validate::<T>()` and `req.valid::<T>()`), for the same reason as `req.json()` instead of `json()`: a handler checks the value where it uses it, and a route cannot have middleware of its own without a `Router`. `map_err` does what `.on_invalid(...)` did. No `de::js_id`: the challenge wants only digits now.
 - [x] 204 and 304 semantics (no body, no `Content-Length`; `HEAD` done in M1).
-- [x] A 404 of your own for unknown paths: `app.all("/*rest", handler)` and `app.all("/", handler)`. Every other route wins over them. No API of its own. Not for `OPTIONS *`, which has no path: middleware can answer that.
+- [x] A 404 of your own for unknown paths: `app.not_found(handler)` (2027-01-01), also for `OPTIONS *`. Before, it took `app.all("/*rest", handler)` and the same for `/`, which was easy to forget.
 - [x] Handlers and middleware are `AsyncFn` (2026-12-31), so `async move |req, res|` can use variables from outside. One that captures nothing costs what it did before; one that does, about 50 instructions more per request, and so does each such middleware (callgrind: `/` 5,453 → 5,504, 16 at a time 2,567 → 2,617). What returns a middleware must say `impl AsyncFn(..)`: Rust does not take an `impl Fn(..) -> Future` for one.
 - [x] Graceful shutdown (`linet_rt_tokio::serve_until`): stops accepting, answers the requests that have begun with `Connection: close`, and ends after the last connection or a timeout. A client that does not close its side holds it up for at most 5 s. Pipelined requests behind the one that has begun, and those still on the way, are not answered.
-- [x] `catch_unwind` around handlers answers 500.
+- [x] `catch_unwind` around handlers answers 500. With an `App`, a panic of a handler or a middleware is an error of its step (2027-01-01): so it goes to `on_error`, the answer keeps the headers of middleware, as those for CORS, `logger` sees it, and the connection goes on. It costs nothing that can be measured: `/` has 56,817 instructions before and 56,704 after, and 6,820 and 6,827 pipelined (`benchmark/instructions.py` on an M2, median of 3, ± 220). `Http1` still catches what an `App` cannot, such as a panic of `on_error`.
+- [x] Less to write for what most handlers do (2027-01-01): `req.param_as::<T>(name)`, `app.group(prefix, |router| ..)`, which knows the type of the state, `linet::Result`, and `error.public_text()` for an `on_error` that hides the text of a 5xx.
+- [x] `TestClient` (2027-01-01): sends requests to an `App` in a test without a port, through all of `Http1`. In `http`, because it needs nothing that is not there already; the plugins test themselves with it.
 - [x] Async handlers on any tokio library, without a task: `IoContext::waker` and `ConnectionHandler::on_wake` lead from a waker back to the connection. One request per connection at a time, so pipelined answers stay in order.
 - [x] `Upgrade` hook: `res.upgrade(protocol, handler)` answers 101, and the worker swaps the handler of the connection (`IoContext::upgrade`). The new one gets the bytes behind the request, no timeout of the old one, and the stop of the server also if that came first. `req.wants_upgrade(protocol)` tells if the client asked for it.
 - [x] Acceptance: the Feed API on this API (`examples/feed-api`).
