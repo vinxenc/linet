@@ -79,7 +79,8 @@ impl TestClient {
 /// A request of a [`TestClient`]. To `await` it sends it.
 ///
 /// # Panics
-/// To `await` it panics if the body of the answer is not complete, because a stream has failed.
+/// To `await` it panics if the body of the answer is not complete, because a stream has failed. Also if
+/// there is no answer, because the body is shorter than a `Content-Length` of your own.
 #[must_use = "it is not sent until it is awaited"]
 pub struct TestRequest<'a> {
     client: &'a TestClient,
@@ -90,7 +91,8 @@ pub struct TestRequest<'a> {
 }
 
 impl TestRequest<'_> {
-    /// Adds a header. `Host`, `Content-Length` and `Connection: close` are there without it.
+    /// Adds a header. `Connection: close` is always there. So are `Host` and `Content-Length`, unless they
+    /// are added here, or a `Transfer-Encoding` in place of the length: then `body` is sent as it is.
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
@@ -108,15 +110,21 @@ impl TestRequest<'_> {
     }
 
     async fn send(mut self) -> TestAnswer {
-        let has_host = |(name, _): &(String, String)| name.eq_ignore_ascii_case("host");
-        if !self.headers.iter().any(has_host) {
+        let has = |name: &str| {
+            let mut headers = self.headers.iter();
+            headers.any(|(n, _)| n.eq_ignore_ascii_case(name))
+        };
+        let has_host = has("host");
+        let has_length = has("content-length") || has("transfer-encoding");
+        if !has_host {
             self = self.header("Host", "localhost");
         }
-        let length = self.body.len().to_string();
+        if !has_length {
+            let length = self.body.len().to_string();
+            self = self.header("Content-Length", &length);
+        }
         // So the end of the connection is the end of the answer.
-        self = self
-            .header("Content-Length", &length)
-            .header("Connection", "close");
+        self = self.header("Connection", "close");
         let mut input = format!("{} {} HTTP/1.1\r\n", self.method, self.target);
         for (name, value) in &self.headers {
             input += &format!("{name}: {value}\r\n");
@@ -171,9 +179,11 @@ pub struct TestAnswer {
 impl TestAnswer {
     fn parse(output: &[u8], is_head: bool) -> Self {
         let end = output.windows(4).position(|bytes| bytes == b"\r\n\r\n");
-        let (head, rest) = output.split_at(end.expect("an answer has a head") + 4);
+        let end = end.expect("no answer: the request is not complete");
+        let (head, rest) = output.split_at(end + 4);
         let head = str::from_utf8(head).expect("only ASCII can be in a header");
-        let mut lines = head.trim_end().lines();
+        // Not `trim_end`: the last header may be empty, and ends with a space then.
+        let mut lines = head.trim_end_matches("\r\n").lines();
         let status = lines.next().and_then(|line| line.split(' ').nth(1));
         let status = status.and_then(|status| status.parse().ok());
         let headers = lines.filter_map(|line| line.split_once(": "));
@@ -257,7 +267,8 @@ impl IoContext for Io {
     }
 
     fn readiness(&self) -> Readiness {
-        Readiness::WRITABLE
+        // All of the request is here: one that is not complete must not wait for the rest.
+        Readiness::WRITABLE | Readiness::READ_CLOSED
     }
 
     fn set_timeout(&mut self, _after: Duration) {}
@@ -305,7 +316,7 @@ mod tests {
             let text = format!("{} {} {}", req.method(), req.target(), req.ip());
             let host = req.header("host").unwrap_or_default();
             let res = res.header("X-Host", host).header("X-A", "1");
-            res.header("X-A", "2").send(text)
+            res.header("X-A", "2").header("X-Empty", "").send(text)
         });
         app.get("/stream", async |_, res| {
             res.stream(async |body| {
@@ -348,6 +359,7 @@ mod tests {
             let answer = request.await;
             assert_eq!((answer.status(), answer.text()), (200, text));
             assert_eq!(answer.header("X-HOST"), Some("localhost"));
+            assert_eq!(answer.header("x-empty"), Some(""));
             let all = answer.headers().filter(|(name, _)| *name == "x-a");
             assert!(all.eq([("x-a", "1"), ("x-a", "2")]));
         }
@@ -363,6 +375,16 @@ mod tests {
         let answer = client.post("/json").json(&value).await;
         assert_eq!(answer.json::<Value>(), value);
         assert_eq!(client.post("/json").body("{}").await.status(), 415);
+        // With a length, or chunks, of the test itself.
+        for (name, value, body) in [
+            ("content-length", "3", "abc"),
+            ("transfer-encoding", "chunked", "3\r\nabc\r\n0\r\n\r\n"),
+        ] {
+            let answer = client.put("/size").header(name, value).body(body).await;
+            assert_eq!((answer.status(), answer.text()), (200, "3"), "{name}");
+        }
+        let short = client.put("/size").header("content-length", "9");
+        assert_eq!(short.body("abc").await.status(), 400);
         // More than what may wait for the handler.
         let answer = client.put("/size").body(vec![0; 100_000]).await;
         assert_eq!(answer.text(), "100000");
@@ -383,6 +405,14 @@ mod tests {
     #[should_panic(expected = "not complete")]
     async fn nor_is_one_that_is_too_short() {
         client().get("/short").await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "no answer")]
+    async fn a_request_that_is_too_short_has_no_answer() {
+        let client = client();
+        let request = client.post("/json").header("content-length", "9");
+        request.body("{}").await;
     }
 
     /// `on_error` cannot help there, so `Http1` does.

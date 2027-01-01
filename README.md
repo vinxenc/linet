@@ -199,7 +199,8 @@ use linet::{App, HttpError, Req, Res};
 use serde_json::json;
 
 async fn motd(_: Req, res: Res) -> linet::Result {
-    let text = tokio::fs::read_to_string("motd.txt").await?; // 500
+    // Needs the feature `fs` of tokio. If it fails, the answer is a 500.
+    let text = tokio::fs::read_to_string("motd.txt").await?;
     if text.is_empty() {
         return Err(HttpError::new(404, "no message today"));
     }
