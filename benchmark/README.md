@@ -48,8 +48,9 @@ Linux is a container in OrbStack on an M2, with the server on a CPU of its own.
 | `cors` and two async middleware, without sockets | 380 ns | 305 ns (-20%) | 596 ns | 447 ns (-25%) |
 
 The ranges of the runs overlap for 16 and 32 KiB, and for the upload with 3 connections. `/` takes 0.1 to
-0.2% more instructions than before, also with new connections, and less than 1% more with pipelining. With TLS, large answers take the same time within
-3%: encryption is most of it. A handler that adds headers itself, without middleware, takes 1 to 4% longer (without sockets).
+0.2% more instructions than before, also with new connections, and less than 1% more with pipelining. But with 64
+connections of `wrk`, pipelined ones take 3 to 4% more CPU time: see [what made linet slower](#what-made-linet-slower).
+With TLS, large answers take the same time within 3%: encryption is most of it. A handler that adds headers itself, without middleware, takes 1 to 4% longer (without sockets).
 
 ## helloworld
 
@@ -73,20 +74,21 @@ pipelining, and requests with the 13 headers of a browser, without pipelining.
   near its maximum (100% per thread) instead, the server could do more.
 - Peak RSS is the memory of the server process, without the socket buffers of the kernel.
 - No latency with pipelining: `wrk` drops samples there and reports wrong percentiles.
+- `linet` is `examples/http1.rs`, the HTTP layer alone. An `App` with one route and no plugins takes 1659 ns of CPU time per
+  request instead of 1522, and 315 instead of 197 with pipelining (2027-01-02, median of 6 runs of 1s in turns).
 - A laptop VM: macOS may move the CPUs between fast and slow cores. Compare servers within one
   table, not with numbers from other machines.
 
-### Results: 2026-12-28 with 1 CPU, 2026-12-24 with 2 CPUs
+### Results: 2027-01-02 with 1 CPU, 2026-12-24 with 2 CPUs
 
-Docker had only 4 CPUs on 2026-12-28, too few for a server with 2 and `wrk`. So the tables with 2 CPUs are
+Docker had only 4 CPUs on 2027-01-02, too few for a server with 2 and `wrk`. So the tables with 2 CPUs are
 older: linet had no bodies, timeouts or async handlers yet, and there was no load with 13 headers.
 
 What the tables show:
 
-- **1 CPU, without pipelining:** linet is first, 5% ahead of uWebSockets and 22% ahead of hyper. Its slowest
-  run was behind uWebSockets.
-- **1 CPU, with pipelining:** linet is first, 44% ahead of uWebSockets and twice as fast as hyper.
-- **1 CPU, 13 headers:** linet is first, 4% ahead of uWebSockets and 46% ahead of ntex, the next one.
+- **1 CPU, without pipelining:** linet and uWebSockets are equally fast, and 15% ahead of hyper, the next one.
+- **1 CPU, with pipelining:** linet is first, 27% ahead of uWebSockets and 79% ahead of hyper.
+- **1 CPU, 13 headers:** linet is first, 6% ahead of uWebSockets and 46% ahead of actix-web, the next one.
 - **2 CPUs:** linet is first in both, but only 3% ahead of uWebSockets without pipelining. With pipelining it
   used only 173% of its 200%, so its number is a lower bound.
 - With 2 CPUs every server had runs far slower than its others. The cause is not known.
@@ -102,6 +104,8 @@ and by up to 7% with 2 CPUs:
 | Bodies, timeouts, async handlers, owned `Request`, `App` (8c93d31) | 593645 (-16%) | 3365058 (-49%) | – | – |
 | Three optimizations (40abfe0) | 679659 (+14%) | 4905924 (+46%) | – | – |
 | Vectorized search for a bare LF (1bb2786) | 694884 (+2%) | 5622180 (+15%) | – | – |
+| The address of the client, TLS and more (d11f21e, 2027-01-01) | 634708 (-9%) | 5119111 (-9%) | – | – |
+| Plugins (2027-01-02) | 647113 (+2%) | 5049552 (-1%) | – | – |
 
 The row of `httparse` also changed how linet is built (the `hello` example). Built in the same way and run in
 turns, `httparse` costs about 6% with 1 CPU without pipelining, and nothing with it. Not filling the
@@ -130,6 +134,26 @@ many headers, which no benchmark sent before. Measured in the same way, but with
 | --- | --- | --- | --- |
 | ac59391, before | 1458 ns (1456 – 1473) | 206 ns (203 – 207) | 2352 ns (2336 – 2368) |
 | 1bb2786, `&` instead of `&&` | 1427 ns (1410 – 1445) | 177 ns (175 – 195) | 1790 ns (1767 – 1815) |
+
+#### What made linet slower
+
+Old versions, built again with the same compiler (2027-01-01). CPU time of the server per request, median and range of 6 runs of 1s
+in turns, in two rounds of their own, 1 CPU, 64 connections:
+
+| linet | No pipelining | Pipelining 16 |
+| --- | --- | --- |
+| Round 1: 1bb2786, 2026-12-28 | 1486 ns (1454 – 1496) | 175 ns (168 – 182) |
+| 95adfe0 | 1541 ns (1521 – 1617) | 191 ns (190 – 196) |
+| d11f21e, large bodies and shared headers | 1567 ns (1546 – 1585) | 197 ns (195 – 198) |
+| Round 2: 9e34455 | 1479 ns (1464 – 1505) | 175 ns (169 – 183) |
+| 2b8d2f4, `req.ip`, `accept_policy`, IPv6, check of headers | 1549 ns (1537 – 1581) | 191 ns (184 – 199) |
+| 95adfe0 | 1546 ns (1540 – 1557) | 190 ns (186 – 192) |
+| d11f21e | 1556 ns (1538 – 1574) | 197 ns (192 – 202) |
+
+- 1bb2786 got 662225 requests/s that day, not 694884: so about half of the 9% in the table above is the machine.
+- 2b8d2f4 costs most, 5% and 9%, and d11f21e 3 to 4% more with pipelining. Which lines do that is not known.
+- Since `req.ip` is a plugin and not in use here, it is 1522 ns instead of 1561 without pipelining, and 197 instead of 201
+  with it, where the ranges overlap (2027-01-02, 6 runs in turns). For an `App` nothing changed: 1657 and 1659 ns.
 
 The same servers on macOS itself, without Docker (2026-12-27): older versions of linet were built again,
 so that this table compares them under the same conditions. Not comparable with the tables from
@@ -164,9 +188,11 @@ range of 5 runs of 2s in turns, 64 connections:
 | `Host` only, pipelining 16 | 251 ns (246 – 255) | 264 ns (260 – 265), +5% |
 | 13 headers | 1868 ns (1839 – 1930) | 1891 ns (1879 – 1903), +1%, within the spread |
 
-- 1 CPU: date 2026-12-28, linet 1bb2786, Docker host with 4 CPUs and 8004 MiB
-- 2 CPUs: date 2026-12-24, linet 4deed23, Docker host with 8 CPUs and 5992 MiB
-- Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
+- 1 CPU: date 2027-01-02, linet d11f21e with the plugins of the next commit, none of them in use. Docker host with 4 CPUs
+  and 8034 MiB, Linux 7.3.7-orbstack aarch64, on battery
+- 2 CPUs: date 2026-12-24, linet 4deed23, Docker host with 8 CPUs and 5992 MiB, Linux
+  7.2.12-orbstack-00394-gbecdd6130068 aarch64
+- rustc 1.100.1 (20ddd0171 2026-11-25)
 - actix-web 4.24.2
 - hyper 1.13.1
 - ntex 4.13.4
@@ -177,31 +203,31 @@ range of 5 runs of 2s in turns, 64 connections:
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 694884 | 646014 – 702330 | 88 / 122 | 100% | 181% | 2 MiB | 0 |
-| hyper | 570599 | 529418 – 576514 | 107 / 158 | 100% | 163% | 3 MiB | 0 |
-| actix | 461431 | 458024 – 463033 | 134 / 169 | 100% | 141% | 4 MiB | 0 |
-| ntex | 469699 | 465014 – 474212 | 128 / 448 | 100% | 130% | 6 MiB | 0 |
-| uws | 662203 | 654954 – 670828 | 78 / 189 | 99% | 174% | 3 MiB | 0 |
+| linet | 647113 | 638441 – 654889 | 94 / 629 | 98% | 168% | 2 MiB | 0 |
+| hyper | 564398 | 560539 – 564746 | 108 / 1380 | 97% | 148% | 3 MiB | 0 |
+| actix | 468168 | 454602 – 473874 | 134 / 1330 | 97% | 128% | 4 MiB | 0 |
+| ntex | 477676 | 466469 – 479408 | 129 / 175 | 98% | 121% | 6 MiB | 0 |
+| uws | 645674 | 630618 – 653348 | 88 / 190 | 97% | 167% | 3 MiB | 0 |
 
 #### 1 CPU, 2 GiB RAM, pipelining 16 (wrk: 2 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 5622180 | 5501258 – 5658055 | – | 100% | 193% | 2 MiB | 0 |
-| hyper | 2757974 | 2734191 – 2781860 | – | 100% | 125% | 3 MiB | 0 |
-| actix | 1855053 | 1816131 – 1863967 | – | 100% | 82% | 5 MiB | 0 |
-| ntex | 2429256 | 2098059 – 2515869 | – | 100% | 87% | 6 MiB | 0 |
-| uws | 3916788 | 3760038 – 4006564 | – | 99% | 171% | 3 MiB | 0 |
+| linet | 5049552 | 4970833 – 5072837 | – | 99% | 182% | 2 MiB | 0 |
+| hyper | 2816939 | 2797882 – 2848271 | – | 99% | 117% | 3 MiB | 0 |
+| actix | 1928449 | 1832145 – 1930607 | – | 97% | 73% | 5 MiB | 0 |
+| ntex | 2474464 | 2434652 – 2491461 | – | 100% | 85% | 6 MiB | 0 |
+| uws | 3983291 | 3932249 – 4101536 | – | 99% | 170% | 3 MiB | 0 |
 
 #### 1 CPU, 2 GiB RAM, 13 headers (wrk: 2 threads)
 
 | Server | Requests/s | min – max | p50 / p99 µs | Server CPU | wrk CPU | Peak RSS | Failed runs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| linet | 557424 | 533729 – 560420 | 110 / 135 | 99% | 164% | 2 MiB | 0 |
-| hyper | 373644 | 367730 – 385233 | 168 / 204 | 99% | 111% | 3 MiB | 0 |
-| actix | 368059 | 363597 – 374075 | 170 / 204 | 100% | 109% | 5 MiB | 0 |
-| ntex | 381474 | 355083 – 390656 | 158 / 214 | 100% | 102% | 6 MiB | 0 |
-| uws | 534748 | 531393 – 537750 | 107 / 230 | 99% | 163% | 3 MiB | 0 |
+| linet | 547037 | 534226 – 549641 | 112 / 950 | 97% | 151% | 2 MiB | 0 |
+| hyper | 373160 | 365082 – 383418 | 170 / 198 | 98% | 104% | 3 MiB | 0 |
+| actix | 374801 | 362773 – 383030 | 169 / 202 | 99% | 102% | 5 MiB | 0 |
+| ntex | 374285 | 368747 – 377907 | 162 / 231 | 99% | 99% | 6 MiB | 0 |
+| uws | 515372 | 509669 – 518819 | 113 / 241 | 97% | 155% | 3 MiB | 0 |
 
 #### 2 CPUs, 4 GiB RAM, pipelining 1 (wrk: 4 threads)
 
@@ -291,39 +317,39 @@ The machine and Docker are those of [helloworld](#helloworld).
 Kernel memory (socket buffers) is not included: OrbStack does not count it per container. It is
 needed by every server, and was about 4 KB per socket in the M0 prototype.
 
-### Results: 2026-12-24
+### Results: 2027-01-02, the other servers 2027-01-01
 
-linet needs about half the memory of uWebSockets per connection. hyper and actix need about 80 times
-as much as linet, ntex almost 100 times. Measured before the switch to `httparse`
-and before linet had timeouts, which add to it.
+linet needs 18% less memory than uWebSockets per connection. hyper and actix need about 50 times as much as linet, ntex
+63 times. Until 2026-12-24 linet needed 135 B: since then it got bodies, timeouts and async handlers. With the
+plugin `ClientIp` it is 16 B more: 225 B instead of 209 with 30 000 connections.
 
-- Date 2026-12-24, linet 76c7664-dirty
-- Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
+- linet d11f21e with the plugins of the next commit, none of them in use
+- Linux 7.3.7-orbstack aarch64, rustc 1.100.1 (20ddd0171 2026-11-25)
 - actix-web 4.24.2
 - hyper 1.13.1
 - ntex 4.13.4
 - uWebSockets v20.81.0
-- Docker host: 8 CPUs, 5992 MiB in total
+- Docker host: 4 CPUs, 8034 MiB in total
 - Median of 3 runs
 
 #### 1 CPU, 2 GiB RAM, 10000 idle connections
 
 | Server | Server memory per connection | min – max |
 | --- | --- | --- |
-| linet | 136 B | 136 – 136 |
+| linet | 208 B | 207 – 208 |
 | hyper | 10651 B | 10651 – 10651 |
 | actix | 10252 B | 10252 – 10252 |
-| ntex | 13081 B | 13079 – 13082 |
+| ntex | 13083 B | 13080 – 13083 |
 | uws | 255 B | 255 – 255 |
 
 #### 1 CPU, 2 GiB RAM, 50000 idle connections
 
 | Server | Server memory per connection | min – max |
 | --- | --- | --- |
-| linet | 135 B | 135 – 136 |
-| hyper | 10684 B | 10649 – 10994 |
-| actix | 11297 B | 11297 – 11426 |
-| ntex | 13081 B | 13075 – 13498 |
+| linet | 208 B | 207 – 208 |
+| hyper | 10649 B | 10649 – 10649 |
+| actix | 11297 B | 11297 – 11297 |
+| ntex | 13079 B | 13077 – 13080 |
 | uws | 255 B | 255 – 255 |
 
 ### Idle connections with and without TLS
@@ -333,9 +359,7 @@ SERVERS="linet linet-tls" benchmark/idle_connections.sh
 ```
 
 Results of 2026-12-31. A connection with TLS needs 3.9 KB, 3.7 KB more than one without. What takes them is
-not measured. Without TLS it is 207 B now, not 135 B as on 2026-12-24: since then linet got bodies, timeouts and
-async handlers. On 2027-01-01 the address of the client was added: 226 B instead of 210 B, with 30000 connections
-(median of 3 runs of each, without TLS).
+not measured.
 
 - linet b0cb4a1, with the client of the next commit
 - Linux 7.3.7-orbstack aarch64, rustc 1.100.1 (20ddd0171 2026-11-25), rustls 0.23.49, aws-lc-rs 1.20.0
@@ -480,6 +504,23 @@ by Postgres. Why its CPU time with the users is lower with the slower query is n
 | gin | 129.6 µs | 72.8 µs | 31% | 385 MiB | 761 MiB |
 | fastify | 182.4 µs | 99.6 µs | 42% | 99 MiB | 203 MiB |
 | aspnet | 253.5 µs | 100.1 µs | 42% | 147 MiB | 273 MiB |
+
+### Again: 2027-01-02, linet and axum
+
+linet without plugins. All CPU times and requests/s are within 6% of 2026-12-30. The p99 of linet for `GET /posts/:id` is
+still longer than that of axum, which does not bring Postgres to its limit.
+
+| Load | Server | Requests/s | Server CPU per request | p50 / p99 ms | Postgres CPU (of 200%) |
+| --- | --- | --- | --- | --- | --- |
+| 10 000 users | linet | 2127 | 91.1 µs (89.3 – 91.8) | 0.66 / 4.37 | 57% |
+| 10 000 users | axum | 2115 | 116.0 µs (115.4 – 118.5) | 0.79 / 3.58 | 65% |
+| `GET /posts/:id` | linet | 73410 | 9.2 µs (9.2 – 9.3) | 5.88 / 39.00 | 200% |
+| `GET /posts/:id` | axum | 39665 | 21.7 µs (21.5 – 22.0) | 12.72 / 17.09 | 171% |
+| `GET /feed` | linet | 35422 | 22.4 µs (22.1 – 22.5) | 11.48 / 61.54 | 200% |
+| `GET /feed` | axum | 11653 | 49.3 µs (49.0 – 49.5) | 43.11 / 63.12 | 184% |
+
+- As on 2026-12-30, but linet d11f21e with the plugins of the next commit, and rustc 1.101.0 (4fe83d837 2026-12-22)
+- Both passed the 42 tests. Median of 3 runs, no failed requests
 
 ### Where the p99 comes from
 
