@@ -9,7 +9,7 @@ build() {
     export CARGO_TARGET_DIR=/build/target CARGO_HOME=/build/cargo
     # A copy, because /src is read-only and cargo writes next to the sources.
     mkdir -p /work/uws && cd /src
-    cp -r Cargo.toml Cargo.lock core examples framework http io plugins proto rt-tokio benchmark /work/
+    cp -r Cargo.toml Cargo.lock core examples http io plugins proto rt-tokio src benchmark /work/
     cargo build --release --manifest-path /work/benchmark/Cargo.toml >&2
     cargo build --release --manifest-path /work/Cargo.toml -p linet-http --example http1 >&2
     cp /build/target/release/examples/http1 /build/target/release/linet
