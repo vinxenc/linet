@@ -1,20 +1,21 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use linet_http::{App, Plugin};
 use linet_io::{AcceptPolicy, Admit, WorkerStats};
 
 const WINDOW: Duration = Duration::from_secs(1);
 const FULL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
     Content-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n";
 
-/// Limits the clients of one worker. For `Server::accept_policy` of `linet`, which gives each worker one
-/// of its own, or for
-/// [`serve_with`](https://github.com/vinxenc/linet/blob/master/rt-tokio/src/worker.rs).
+/// Limits the clients of one worker. So divide a limit for the whole server by the number of workers.
 ///
 /// ```
+/// use linet_http::App;
 /// use linet_plugins::AcceptLimits;
 ///
-/// let limits = AcceptLimits::new(10_000, 500);
+/// let mut app = App::new();
+/// app.use_plugin(AcceptLimits::new(10_000, 500));
 /// ```
 #[derive(Clone, Debug)]
 pub struct AcceptLimits {
@@ -62,6 +63,12 @@ impl AcceptPolicy for AcceptLimits {
         };
         self.start = None; // the next client comes after the pause
         Admit::Pause(rest)
+    }
+}
+
+impl<S: 'static> Plugin<S> for AcceptLimits {
+    fn install(self, app: &mut App<S>) {
+        app.accept_policy(self);
     }
 }
 

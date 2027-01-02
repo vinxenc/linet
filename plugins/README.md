@@ -1,21 +1,24 @@
 # linet-plugins
 
-Optional middleware and connection limits for [linet](../README.md). An application that does not depend on this crate
-pays nothing for it.
+Optional parts for [linet](../README.md), all added with `app.use_plugin(..)`. What you do not add costs nothing.
+They are for the whole app: for a group of routes or one handler, use a
+[middleware](../README.md#plugin-or-middleware).
 
 | | |
 | --- | --- |
-| `cors(Cors { .. })` | Lets pages of other sites use the server, and answers preflight requests |
-| `logger(\|entry\| ...)` | Method, path, status and time of each request |
-| `slow_polls(limit, \|slow\| ...)` | Finds handlers that hold up the event loop: they compute for long, or block |
-| `AcceptLimits::new(open, per_second)` | How many clients a worker has, and takes per second. For `Server::accept_policy` or `serve_with` |
-| `valid(value)` | Checks the rules of `#[derive(Validate)]` from [validator](https://docs.rs/validator): 400 if one is broken |
+| `Cors { .. }` | Lets pages of other sites use the server, and answers preflight requests |
+| `Logger::new(\|entry\| ...)` | Method, path, status and time of each request |
+| `SlowPolls::new(limit, \|slow\| ...)` | Finds handlers that hold up the event loop: they compute for long, or block |
+| `AcceptLimits::new(open, per_second)` | How many clients a worker has, and takes per second |
+| `ClientIp` | `req.ip()`: the address of the client |
 
-For `#[derive(Validate)]`, add `validator = { version = "0.21", features = ["derive"] }` to your own dependencies.
+`valid(value)` is no plugin, but a function for handlers. It checks the rules of `#[derive(Validate)]` from
+[validator](https://docs.rs/validator), and fails with 400 if one is broken. Add
+`validator = { version = "0.21", features = ["derive"] }` to your own dependencies for that.
 
 ```rust
 use linet::App;
-use linet_plugins::{Cors, Origins, cors, logger, valid};
+use linet_plugins::{AcceptLimits, ClientIp, Cors, Logger, Origins, valid};
 use serde::Deserialize;
 use validator::Validate;
 
@@ -27,11 +30,13 @@ struct NewPost {
 
 fn app() -> App {
     let mut app = App::new();
-    app.use_(logger(|entry| println!("{entry}"))); // GET /posts 200 0.123ms
-    app.use_sync(cors(Cors {
-        origins: Origins::List(vec!["https://example.com".to_owned()]),
-        ..Cors::default()
-    }));
+    app.use_plugin(Logger::new(|entry| println!("{entry}"))) // GET /posts 200 0.123ms
+        .use_plugin(Cors {
+            origins: Origins::List(vec!["https://example.com".to_owned()]),
+            ..Cors::default()
+        })
+        .use_plugin(ClientIp)
+        .use_plugin(AcceptLimits::new(10_000, 500));
     app.post("/posts", async |req, res| {
         let post: NewPost = valid(req.json()?)?;
         Ok(res.status(201).send(post.title))
@@ -48,8 +53,8 @@ cargo run --release -p linet-plugins --example auth
 
 ## Metrics and tracing
 
-[`examples/metrics.rs`](../examples/metrics.rs) has numbers for Prometheus: `logger` counts the requests, and an
-`AcceptPolicy` the connections. A span of [tracing](https://docs.rs/tracing) for each request needs no plugin:
+[`examples/metrics.rs`](../examples/metrics.rs) has numbers for Prometheus, as a plugin of its own: it uses
+`Logger` to count the requests, and an `AcceptPolicy` for the connections. A span of [tracing](https://docs.rs/tracing) for each request needs no plugin:
 
 ```rust
 use linet::App;

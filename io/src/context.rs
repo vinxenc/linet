@@ -1,3 +1,4 @@
+use std::io;
 use std::net::IpAddr;
 use std::task::Waker;
 use std::time::Duration;
@@ -34,7 +35,10 @@ pub trait IoContext {
 
     /// The address of the client, or of the proxy that has connected for it. One of IPv4 is always
     /// written as such, never as `::ffff:1.2.3.4`.
-    fn peer_ip(&self) -> IpAddr;
+    ///
+    /// Asks the system each time, so that a connection need not keep what few handlers use: if yours
+    /// does for every request, ask in `on_open`. An error if the connection is gone already.
+    fn peer_ip(&self) -> io::Result<IpAddr>;
 
     /// Last readiness reported for the socket, e.g. `READ_CLOSED` once the peer is done.
     fn readiness(&self) -> Readiness;

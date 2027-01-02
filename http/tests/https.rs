@@ -13,7 +13,7 @@ use linet_http::rustls::pki_types::PrivateKeyDer;
 use linet_http::rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned,
 };
-use linet_http::{Config, Http1, Request, Response, Tls};
+use linet_http::{App, Config, Tls};
 use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve};
 
@@ -48,11 +48,14 @@ fn start() -> (SocketAddr, Arc<ClientConfig>) {
                 max_body: 10_000_000,
                 ..Config::default()
             };
-            let http = Http1::with_config(config, async |req: Request| match req.target() {
-                "/large" => Response::text("x".repeat(20_000_000)),
-                "/ip" => Response::text(req.ip().to_string()),
-                _ => Response::text(str::from_utf8(req.body()).unwrap().to_owned()),
+            let mut app = App::new();
+            app.client_ip();
+            app.get("/large", async |_, res| res.send("x".repeat(20_000_000)));
+            app.get("/ip", async |req, res| res.send(req.ip().to_string()));
+            app.all("/", async |req, res| {
+                res.send(str::from_utf8(req.body()).unwrap().to_owned())
             });
+            let http = app.into_http1(config);
             let wm = Watermarks::default();
             serve(listener, wm, || tls.handler(http.handler())).await
         })

@@ -7,7 +7,7 @@ use std::{io, process, thread};
 #[cfg(feature = "tls")]
 use linet_http::Tls;
 use linet_http::{App, Config};
-use linet_io::{AcceptPolicy, Watermarks};
+use linet_io::Watermarks;
 use linet_rt_tokio::{bind, run, serve_with};
 use tokio::runtime;
 use tokio::signal::unix::{SignalKind, signal};
@@ -51,11 +51,10 @@ where
 /// ```
 #[derive(Clone, Debug)]
 #[must_use = "it does nothing until `listen`"]
-pub struct Server<P = ()> {
+pub struct Server {
     workers: Option<NonZeroUsize>,
     config: Config,
     grace: Duration,
-    policy: P,
     #[cfg(feature = "tls")]
     tls: Option<Tls>,
 }
@@ -67,7 +66,6 @@ impl Default for Server {
             config: Config::default(),
             // Less than the 10 s after which `docker stop` kills.
             grace: Duration::from_secs(8),
-            policy: (),
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -78,9 +76,7 @@ impl Server {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-impl<P> Server<P> {
     /// How many threads serve clients, each with an app of its own. The default is one per core.
     ///
     /// # Panics
@@ -100,23 +96,6 @@ impl<P> Server<P> {
     pub fn grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
         self
-    }
-
-    /// Decides about each new client, for example to limit how many connections there are: without one,
-    /// only the system limits them, and each can hold a body of [`Config::max_body`]. `AcceptLimits` of
-    /// `linet-plugins` is a ready one.
-    ///
-    /// Every worker gets a clone, and counts only its own connections. So a limit for the whole server
-    /// has to be divided by the number of workers.
-    pub fn accept_policy<Q: AcceptPolicy>(self, policy: Q) -> Server<Q> {
-        Server {
-            workers: self.workers,
-            config: self.config,
-            grace: self.grace,
-            policy,
-            #[cfg(feature = "tls")]
-            tls: self.tls,
-        }
     }
 
     /// HTTPS instead of HTTP.
@@ -165,7 +144,6 @@ impl<P> Server<P> {
     /// If `app` panics, or a value of the [`Config`] is not possible.
     pub fn listen<S, F, O>(self, addr: impl ToSocketAddrs, app: F) -> io::Result<()>
     where
-        P: AcceptPolicy + Clone + Send + 'static,
         S: 'static,
         F: AsyncFnOnce() -> O + Clone + Send + 'static,
         O: Into<Result<App<S>, Box<dyn Error + Send + Sync>>>,
@@ -180,11 +158,12 @@ impl<P> Server<P> {
         let stopping = stop_signal()?;
         run(listeners, move |listener| async move {
             let mut stopping = stopping;
-            let app = tokio::select! {
+            let mut app = tokio::select! {
                 app = app() => app.into().map_err(into_io)?,
                 // Else Ctrl-C would do nothing while `app` waits for a database that is down.
                 _ = stopping.wait_for(|&stop| stop) => return Ok(()),
             };
+            let policies = app.take_accept_policies();
             let http = app.into_http1(self.config);
             let handler = || {
                 #[cfg(feature = "tls")]
@@ -195,7 +174,7 @@ impl<P> Server<P> {
             };
             let stop = async { drop(stopping.wait_for(|&stop| stop).await) };
             let wm = Watermarks::default();
-            serve_with(listener, wm, self.policy, handler, stop, self.grace).await
+            serve_with(listener, wm, policies, handler, stop, self.grace).await
         })
     }
 }
@@ -246,7 +225,7 @@ mod tests {
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::Arc;
 
-    use linet_io::{Admit, WorkerStats};
+    use linet_io::{AcceptPolicy, Admit, WorkerStats};
 
     use super::*;
 
@@ -310,7 +289,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
     struct AtMost(usize);
 
     impl AcceptPolicy for AtMost {
@@ -337,13 +315,13 @@ mod tests {
         };
         let port: u16 = std::env::var("LINET_TEST_PORT").unwrap().parse().unwrap();
         let server = Server::new().workers(1).grace(Duration::from_secs(60));
-        let server = server.accept_policy(AtMost(if kind == "full" { 1 } else { 1000 }));
         let result = server.listen((HOST, port), async move || {
             if kind == "setup" {
                 println!("\nsetup");
                 pending::<()>().await;
             }
             let mut app = App::with_state(Cell::new(0));
+            app.accept_policy(AtMost(if kind == "full" { 1 } else { 1000 }));
             app.get("/count", async |req, res| {
                 req.state().set(req.state().get() + 1);
                 res.send(req.state().get().to_string())

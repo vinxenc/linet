@@ -162,7 +162,7 @@ Protocol code is separated from I/O by an intermediate layer modelled on ntex's 
 | Event loop | Linux/macOS: one mio Poll per worker (epoll/kqueue inside mio, no hand-written syscalls), its fd registered with tokio via AsyncFd, one task per worker. Windows: one task per connection | M0 prototype: 65 B vs 953 B per idle connection, same throughput |
 | API style | Express-style: app.get(path, handler), (req, res, next) middleware, res consumed into a Sent token | Clear and familiar to Node developers, easy porting; typed helpers sit on top |
 | Connection distribution | SO\_REUSEPORT, one listener per worker (socket2) | No central accept thread |
-| Connection state | Slab + generation; one entry of at most 136 bytes (now 136, 16 of them for the address of the client), checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
+| Connection state | Slab + generation; one entry of at most 120 bytes, checked at compile time, is the only per-connection state besides the handler itself | No per-connection Future or task; the generation rejects stale events and closed sockets |
 | Read buffer | One shared buffer per worker; only an incomplete request is kept per connection | The biggest memory saving for idle connections |
 | Write buffer | Allocated lazily on `WouldBlock`, flushed with vectored writes; reading pauses above 64 KiB queued | Connections without backpressure hold nothing |
 | Parser | `httparse` plus stricter checks, sans-IO, zero-copy | Widely used and fuzzed; see `docs/adr/0001-httparse.md` |
@@ -234,7 +234,7 @@ The core provides mechanisms and hooks; every policy lives in plugins, middlewar
 - Correct HTTP/1.1 handling and the connection lifecycle.
 - Resource limits that protect the process itself: header size, body size, pipelined-input cap, write backpressure, file-descriptor exhaustion (EMFILE/ENFILE). The values are configurable; the limits cannot be switched off.
 - Failure containment: `catch_unwind` around every poll of a handler (answer 500); a handler timeout that drops the handler, so that there is no late response; a header and body read timeout (slowloris); graceful shutdown on SIGTERM.
-- Hooks for plugins: `AcceptPolicy`, `WorkerStats`, and the middleware chain.
+- Hooks for plugins: `App::use_plugin`, `AcceptPolicy`, `WorkerStats`, and the middleware chain.
 - The per-worker state factory, and documented semantics for cancellation (a timed-out handler future is dropped) and shutdown order (drain requests, then drop worker state).
 - Running on tokio: handlers can use any tokio library and `tokio::task::spawn_blocking` as is.
 
@@ -245,7 +245,7 @@ The core provides mechanisms and hooks; every policy lives in plugins, middlewar
 | Connection limits, accept rate | `AcceptLimits` in `plugins` | The hook, listener pause and resume, `WorkerStats` |
 | CORS, access log | The `plugins` crate | The middleware chain with its synchronous fast path |
 | Request rate limiting, gzip, auth | Middleware of the application, or later a plugin | The same |
-| Metrics, slow-handler warnings | `logger` and `slow_polls` in `plugins`, `examples/metrics.rs` | The middleware chain, `WorkerStats` |
+| Metrics, slow-handler warnings | `Logger` and `SlowPolls` in `plugins`, `examples/metrics.rs` | The middleware chain, `WorkerStats` |
 | Database pools, pipelining, transactions, reconnect, ORM | Application or a database crate | The per-worker factory, cancellation and shutdown semantics |
 | Whether to move CPU-heavy work off the worker thread | Application | Nothing extra: `tokio::task::spawn_blocking` works directly |
 | Validation | Middleware (`express::validate*`) | Typed `Req` helpers |
@@ -268,8 +268,8 @@ pub enum Admit {
 serve_with(listener, wm, AcceptLimits::new(50_000, 2_000), || http.handler(), stop, grace).await
 ```
 
-`serve` and `serve_until` use `()`, which accepts everyone and compiles to nothing. An application that needs two policies
-calls one from the other, as `examples/metrics.rs` does.
+`serve` and `serve_until` use `()`, which accepts everyone and compiles to nothing. An `App` has a
+`Vec` of them: the first that refuses a client decides.
 
 **Rules against over-engineering** (for contributors and AI agents)
 
@@ -694,8 +694,8 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
 - [x] Errors: handlers and middleware return `Sent` or `Result<Sent, HttpError>`. `?` makes a 500 of any error, `HttpError::new(status, source)` another status. `app.on_error(|error, res| ...)` makes the answer, which keeps the headers that middleware had set, except for `Content-Type`. It gets no `Req`, because the handler has used it up. Without it, a 4xx shows its text to the client, a 5xx goes to stderr.
 - [x] Middleware chain with ownership passing (`Next::run`) and the synchronous fast path; for every request (`use_`, `use_sync`), also without a route, and for the routes of a `Router` that are added after it. Unlike in Express, one of the app also runs for routes that were added before it.
 - [x] `plugins` crate (`linet-plugins`, folder `plugins/`): optional middleware, not part of `http`. One crate with a module for each, using only the public API of `http`, so an application that does not depend on it pays nothing.
-  - [x] `cors()`: also answers the preflight request. Only texts from its settings go into the answer, never what the client has sent.
-  - [x] `logger()`: method, path, status and time of each request, given to a function of the application.
+  - [x] `Cors`: also answers the preflight request. Only texts from its settings go into the answer, never what the client has sent.
+  - [x] `Logger`: method, path, status and time of each request, given to a function of the application.
 - [x] JWT guard, as an example: `examples/auth.rs`.
 - [x] ~~`json()` and `urlencoded()` middleware~~: not needed, `req.json()` and `req.form_as()` do it where the value is used.
 - [x] Validation: `valid(req.json()?)?` in `plugins`, for any type with `#[derive(validator::Validate)]`, and the same for `query_as`, `params_as` and `form_as`. See `docs/adr/0009-validator.md`. Instead of the middleware of the prototype (`validate::<T>()` and `req.valid::<T>()`), for the same reason as `req.json()` instead of `json()`: a handler checks the value where it uses it, and a route cannot have middleware of its own without a `Router`. `map_err` does what `.on_invalid(...)` did. No `de::js_id`: the challenge wants only digits now.
@@ -733,8 +733,8 @@ async fn auth(mut req: Req<Db>, res: Res, next: Next<Db>) -> Result<Sent, HttpEr
   - [ ] ALPN `h2`, once there is HTTP/2: `Tls` then has to choose between two handlers after the handshake.
 - [x] Hooks for metrics and tracing: `AcceptPolicy`, `WorkerStats`, `logger`, `slow_polls` and `examples/metrics.rs`. A span for each request is a middleware of three lines: see `plugins/README.md`.
 - [x] Configuration: `bind` takes the number of workers, `bind_with` also the backlog, and `Config` the limits and timeouts.
-- [x] `Server::accept_policy` (2027-01-01), so that an application that uses `Server` can limit its connections too. Each worker gets a clone. Without one, it is `()` as before.
-- [x] The address of the client (2027-01-01): `req.ip()`, from `IoContext::peer_ip`. The worker keeps it, because `getpeername` for every request would be a system call more. That takes 16 bytes of every connection (`Slot`: 120 → 136), and would take 32 with the port. Together with the check of the headers it costs about 100 instructions per request: 6,699 before and 6,795 after (pipelined), about 30 of them for the address.
+- [x] One way to add plugins (2027-01-02): `app.use_plugin(..)`, for everything in `linet-plugins` and for plugins of an application. `Plugin` has a single method, `install`, which gets the `App`: so nothing of a plugin runs for a request but what it adds there. Limits for clients belong to the `App` too, with `App::accept_policy` in place of `Server::accept_policy` (2027-01-01). Who puts a server together by hand has to take them with `take_accept_policies`, or `into_http1` panics: limits that nobody asks must not look as if they worked. Without a plugin, `hello` takes as many instructions as before: 57,506 and 57,499 per request, 134,357 and 134,161 per new connection, only pipelined ones 1.6% more (6,885 and 6,993).
+- [x] The address of the client (2027-01-01): `req.ip()`, with the plugin `ClientIp` since 2027-01-02. The connection of HTTP asks `IoContext::peer_ip` once, in `on_open`, and keeps the address: 16 bytes, and a `getpeername` per connection. Without the plugin a connection has no room for it, as `Conn` has a type parameter for that: 209 B per idle connection instead of 225 (30000 of them, median of 3). It makes no difference for the CPU per request: 1659 ns with and without the plugin for an `App`, and 1657 ns before, when the worker kept the address (64 connections of `wrk`, median of 6).
 - [x] `listen` takes clients of IPv4 and IPv6 (2027-01-01): `[::]` with one socket for both, and `0.0.0.0` if the system has no IPv6. The worker turns `::ffff:1.2.3.4` into `1.2.3.4`, or no list of addresses in an `AcceptPolicy` would match. Of a name, the first address for IPv4 is used, as in Go: so `localhost` is `127.0.0.1`.
 - [x] Documentation and examples: `hello`, `upload` (files), `notes` (JSON and a database with sqlx), `metrics`, and the README.
 

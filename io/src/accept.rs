@@ -19,6 +19,28 @@ pub trait AcceptPolicy {
 
 impl AcceptPolicy for () {}
 
+/// Asks them in turn. The first that refuses the client decides, and the others are not asked. Of
+/// several pauses, the longest counts. Each hears of every connection that is gone.
+impl AcceptPolicy for Vec<Box<dyn AcceptPolicy>> {
+    fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit {
+        let mut longest = None;
+        for policy in self {
+            match policy.on_accept(peer, stats) {
+                Admit::Accept => {}
+                Admit::Pause(time) => longest = longest.max(Some(time)),
+                refused => return refused,
+            }
+        }
+        longest.map_or(Admit::Accept, Admit::Pause)
+    }
+
+    fn on_close(&mut self, stats: &WorkerStats) {
+        for policy in self {
+            policy.on_close(stats);
+        }
+    }
+}
+
 /// What happens to a new client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
@@ -39,4 +61,34 @@ pub struct WorkerStats {
     pub open: usize,
     /// Taken from the kernel since the start, also those that were refused.
     pub accepted: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Always(Admit);
+
+    impl AcceptPolicy for Always {
+        fn on_accept(&mut self, _peer: SocketAddr, _stats: &WorkerStats) -> Admit {
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_first_refusal_or_the_longest_pause_counts() {
+        let pause = |seconds| Admit::Pause(Duration::from_secs(seconds));
+        for (all, expected) in [
+            (&[][..], Admit::Accept),
+            (&[Admit::Accept, Admit::Accept], Admit::Accept),
+            (&[pause(1), pause(3), pause(2), Admit::Accept], pause(3)),
+            (&[pause(1), Admit::Close, Admit::Accept], Admit::Close),
+            (&[Admit::Respond(b"a"), Admit::Close], Admit::Respond(b"a")),
+        ] {
+            let boxed = |&admit| Box::new(Always(admit)) as Box<dyn AcceptPolicy>;
+            let mut policies: Vec<_> = all.iter().map(boxed).collect();
+            let admit = policies.on_accept(([127, 0, 0, 1], 0).into(), &WorkerStats::default());
+            assert_eq!(admit, expected, "{all:?}");
+        }
+    }
 }

@@ -1119,7 +1119,6 @@ dependencies = [
  "linet",
  "linet-http",
  "linet-io",
- "linet-rt-tokio",
  "serde",
  "serde_json",
  "tokio",

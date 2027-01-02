@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::future::{pending, poll_fn};
 use std::io::{self, ErrorKind};
 use std::mem;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,8 +81,8 @@ enum Timer {
 }
 
 /// Budget per connection, generation included; the handler's own data comes on top. The socket
-/// of `mio` is larger in debug builds. 16 of them are for the address of the client.
-const _: () = assert!(size_of::<(u32, Slot)>() <= if cfg!(debug_assertions) { 152 } else { 136 });
+/// of `mio` is larger in debug builds.
+const _: () = assert!(size_of::<(u32, Slot)>() <= if cfg!(debug_assertions) { 136 } else { 120 });
 
 /// Wakes one connection, from any thread. The handle may be stale: then nothing happens.
 struct ConnWaker {
@@ -434,14 +434,14 @@ impl<P: AcceptPolicy, F: FnMut() -> Box<dyn ConnectionHandler>> Worker<P, F> {
                 (self.new_handler)()
             }
         };
-        self.open(sock, peer.ip(), handler);
+        self.open(sock, handler);
     }
 
-    fn open(&mut self, sock: TcpStream, peer: IpAddr, handler: Box<dyn ConnectionHandler>) {
+    fn open(&mut self, sock: TcpStream, handler: Box<dyn ConnectionHandler>) {
         self.stats.open += 1;
         let _ = sock.set_nodelay(true); // only a latency hint
         let handle = self.conns.insert(Slot {
-            conn: Conn::new(sock, peer),
+            conn: Conn::new(sock),
             handler,
             watching_write: false,
             queued: false,
@@ -680,7 +680,7 @@ fn readiness(event: &Event) -> Readiness {
 mod tests {
     use std::cell::Cell;
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::num::NonZeroUsize;
     use std::rc::Rc;
     use std::task::Waker;
@@ -1788,7 +1788,7 @@ mod tests {
 
     impl ConnectionHandler for WhoAmI {
         fn on_open(&mut self, io: &mut dyn IoContext) {
-            let ip = io.peer_ip().to_string();
+            let ip = io.peer_ip().unwrap().to_string();
             io.write(ip.as_bytes());
             io.shutdown();
         }

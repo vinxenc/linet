@@ -2,9 +2,9 @@ use std::future::poll_fn;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use linet_http::{HttpError, Next, Req, Res, Sent};
+use linet_http::{App, Next, Plugin, Req};
 
-/// A part of a handler that has held up the event loop. See [`slow_polls`].
+/// A part of a handler that has held up the event loop. See [`SlowPolls`].
 #[derive(Clone, Copy, Debug)]
 pub struct SlowPoll<'a> {
     pub method: &'a str,
@@ -14,7 +14,7 @@ pub struct SlowPoll<'a> {
     pub time: Duration,
 }
 
-/// A middleware that calls `log` each time a handler runs for `limit` or longer without waiting:
+/// Calls a function of yours each time a handler runs for `limit` or longer without waiting:
 /// computing for long, or a blocking call, which belongs in `tokio::task::spawn_blocking`. The time
 /// it waits, e.g. for a database, does not count.
 ///
@@ -22,36 +22,47 @@ pub struct SlowPoll<'a> {
 /// use std::time::Duration;
 ///
 /// use linet_http::App;
-/// use linet_plugins::slow_polls;
+/// use linet_plugins::SlowPolls;
 ///
 /// let mut app = App::new();
-/// app.use_(slow_polls(Duration::from_millis(10), |slow| eprintln!("{slow:?}")));
+/// app.use_plugin(SlowPolls::new(Duration::from_millis(10), |slow| eprintln!("{slow:?}")));
 /// ```
 ///
 /// It sees the handler and the middleware added after it, but not the body of `res.stream`, which is
 /// written later.
-pub fn slow_polls<S: 'static>(
+pub struct SlowPolls<F> {
     limit: Duration,
-    log: impl Fn(SlowPoll) + 'static,
-) -> impl AsyncFn(Req<S>, Res, Next<S>) -> Result<Sent, HttpError> {
-    async move |req: Req<S>, res, next: Next<S>| {
-        let (method, path) = (req.method().to_owned(), req.path().to_owned());
-        let check = |start: Instant| {
-            let time = start.elapsed();
-            if time >= limit {
-                let (method, path) = (&method, &path);
-                log(SlowPoll { method, path, time });
-            }
-        };
-        let mut start = Some(Instant::now()); // the first poll begins with the call itself
-        let mut rest = pin!(next.run(req, res));
-        poll_fn(|cx| {
-            let start = start.take().unwrap_or_else(Instant::now);
-            let result = rest.as_mut().poll(cx);
-            check(start);
-            result
-        })
-        .await
+    log: F,
+}
+
+impl<F: Fn(SlowPoll) + 'static> SlowPolls<F> {
+    pub fn new(limit: Duration, log: F) -> Self {
+        Self { limit, log }
+    }
+}
+
+impl<S: 'static, F: Fn(SlowPoll) + 'static> Plugin<S> for SlowPolls<F> {
+    fn install(self, app: &mut App<S>) {
+        let Self { limit, log } = self;
+        app.use_(async move |req: Req<S>, res, next: Next<S>| {
+            let (method, path) = (req.method().to_owned(), req.path().to_owned());
+            let check = |start: Instant| {
+                let time = start.elapsed();
+                if time >= limit {
+                    let (method, path) = (&method, &path);
+                    log(SlowPoll { method, path, time });
+                }
+            };
+            let mut start = Some(Instant::now()); // the first poll begins with the call itself
+            let mut rest = pin!(next.run(req, res));
+            poll_fn(|cx| {
+                let start = start.take().unwrap_or_else(Instant::now);
+                let result = rest.as_mut().poll(cx);
+                check(start);
+                result
+            })
+            .await
+        });
     }
 }
 
@@ -61,7 +72,7 @@ mod tests {
     use std::rc::Rc;
     use std::thread;
 
-    use linet_http::{App, TestClient};
+    use linet_http::TestClient;
     use tokio::time::sleep;
 
     use super::*;
@@ -73,7 +84,7 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let mut app = App::new();
         let log = seen.clone();
-        app.use_(slow_polls(LIMIT, move |slow| {
+        app.use_plugin(SlowPolls::new(LIMIT, move |slow| {
             assert!(slow.time >= LIMIT);
             log.borrow_mut()
                 .push(format!("{} {}", slow.method, slow.path));

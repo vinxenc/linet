@@ -420,7 +420,7 @@ impl IoContext for TlsIo<'_> {
         self.write(rest);
     }
 
-    fn peer_ip(&self) -> IpAddr {
+    fn peer_ip(&self) -> io::Result<IpAddr> {
         self.io.peer_ip()
     }
 
@@ -497,8 +497,8 @@ mod tests {
             self.output.extend_from_slice(bytes);
         }
 
-        fn peer_ip(&self) -> IpAddr {
-            [192, 0, 2, 1].into()
+        fn peer_ip(&self) -> io::Result<IpAddr> {
+            Ok([192, 0, 2, 1].into())
         }
 
         fn readiness(&self) -> Readiness {

@@ -2,7 +2,7 @@
 
 A fast HTTP/1.1 server framework for Rust on tokio, with an API in the style of Express. Each core
 runs one worker, and one task per worker handles all of its connections, so an idle connection
-costs about 230 bytes (3.9 KB with TLS) instead of a task. [benchmark/README.md](benchmark/README.md) compares it with
+costs about 210 bytes (3.9 KB with TLS) instead of a task. [benchmark/README.md](benchmark/README.md) compares it with
 hyper, actix-web, ntex and uWebSockets.
 
 **Status:** in development, not on crates.io, and the API may still change. See the
@@ -83,7 +83,7 @@ fn routes(app: &mut App) {
 | `req.param_as::<T>("id")` | One value from the path, as a number or whatever else can be parsed |
 | `req.header("accept")`, `req.header_all("cookie")` | Names in any case |
 | `req.body()` | The bytes |
-| `req.ip()` | The address of the client. Behind a proxy, the one of the proxy |
+| `req.ip()` | The address of the client. Behind a proxy, the one of the proxy. Needs the [plugin](#plugins) `ClientIp` |
 | `req.json::<T>()`, `req.query_as::<T>()`, `req.params_as::<T>()`, `req.form_as::<T>()` | All values, as a type of yours |
 | `req.state()`, `req.locals` | See [State](#state) and [Middleware](#middleware) |
 
@@ -333,12 +333,73 @@ fn routes(app: &mut App) {
 }
 ```
 
-### CORS, a log and validation
+## Plugins
 
-[`linet-plugins`](plugins/README.md) is a crate of its own, for those who need it: `cors(..)`, `logger(..)`, and
-`valid(req.json()?)?` for the rules of `#[derive(Validate)]`, and what [Metrics and
-limits for connections](#metrics-and-limits-for-connections) needs. Its
-[`examples/auth.rs`](examples/auth.rs) also has a guard that checks a JWT.
+All plugins are added in the same way. Those of [`linet-plugins`](plugins/README.md), a crate of its own, cost nothing
+unless you add them:
+
+```rust,ignore
+app.use_plugin(Logger::new(|entry| println!("{entry}")))
+    .use_plugin(Cors::default())
+    .use_plugin(ClientIp) // for `req.ip()`
+    .use_plugin(AcceptLimits::new(10_000, 500));
+```
+
+One of your own has a single method, and can do there whatever an app can: add middleware and routes, limit the clients,
+or use other plugins.
+
+```rust
+use linet::{App, Plugin};
+
+struct Health;
+
+impl<S: 'static> Plugin<S> for Health {
+    fn install(self, app: &mut App<S>) {
+        app.get("/health", async |_, res| res.send("ok"));
+    }
+}
+
+let mut app = App::new();
+app.use_plugin(Health);
+```
+
+The crate also has `valid(req.json()?)?` for the rules of `#[derive(Validate)]`.
+[`examples/auth.rs`](examples/auth.rs) has a guard that checks a JWT.
+
+### Plugin or middleware?
+
+| For | Use |
+| --- | --- |
+| The whole app | A plugin: `app.use_plugin(..)` |
+| A group of routes | A [middleware](#middleware), at the start of the group: `group.use_(..)` or `group.use_sync(..)` |
+| One handler | The same, in a group with only that route |
+
+```rust
+use linet::{App, Flow, Req, Res};
+
+/// Lets browsers keep the answer.
+fn cache<S>(seconds: u32) -> impl Fn(&mut Req<S>, Res) -> linet::Result<Flow> {
+    let value = format!("max-age={seconds}");
+    move |_, res| Ok(Flow::Continue(res.header("Cache-Control", &value)))
+}
+
+fn routes(app: &mut App) {
+    app.group("/docs", |docs| {
+        docs.use_sync(cache(3600)); // for all routes of the group
+        docs.get("/", async |_, res| res.send("all pages"));
+        docs.get("/:page", async |req, res| res.send(format!("{:?}", req.param("page"))));
+    });
+    app.group("/news", |news| {
+        news.use_sync(cache(60)); // for this handler only
+        news.get("/", async |_, res| res.send("news"));
+    });
+    app.get("/time", async |_, res| res.send("without a cache"));
+}
+```
+
+The path `/` in a group is that of the group itself. In a group inside another one, the middleware of the outer one
+runs first. `AcceptLimits` and `ClientIp` are about connections, which know nothing of routes yet: so they are only for
+the whole app. `Cors` is too, because browsers ask with `OPTIONS`, for which a group has no route.
 
 ## Testing
 
@@ -418,7 +479,6 @@ The timeouts of HTTP end there: set one with `io.set_timeout`, or a silent clien
 | `workers(n)` | One per core |
 | `config(Config { .. })` | See [Limits and timeouts](#limits-and-timeouts) |
 | `grace(time)` | 8 s: how long open requests may still take after a signal to stop |
-| `accept_policy(policy)` | Accepts everyone. See [Metrics and limits for connections](#metrics-and-limits-for-connections) |
 | `tls(tls)` | HTTP. See [HTTPS](#https) |
 
 ```rust,no_run
@@ -485,14 +545,8 @@ middleware runs, so a check there, e.g. of a token, does not keep it out of the 
 ## Metrics and limits for connections
 
 An `AcceptPolicy` decides about each new client of a worker, and gets the number of connections (`WorkerStats`) when one
-starts or ends. `linet-plugins` has a ready one:
-
-```rust,ignore
-// For each worker: at most 10,000 connections, and 500 new ones per second.
-Server::new().accept_policy(AcceptLimits::new(10_000, 500)).listen("[::]:8080", async || app())
-```
-
-Every worker gets a clone. One of your own:
+starts or ends. The [plugin](#plugins) `AcceptLimits::new(10_000, 500)` is a ready one: for each worker at most 10,000
+connections, and 500 new ones per second. One of your own, for `app.accept_policy(..)`:
 
 ```rust
 use std::collections::HashSet;
@@ -501,7 +555,6 @@ use std::time::Duration;
 
 use linet::{AcceptPolicy, Admit, WorkerStats};
 
-#[derive(Clone)]
 struct Policy {
     blocked: HashSet<IpAddr>,
 }
@@ -524,8 +577,9 @@ impl AcceptPolicy for Policy {
 }
 ```
 
-By hand, `serve_with` is `serve_until` with a policy. `linet-plugins` also has two middlewares: `logger` gives you the
-status and the time of each request, and `slow_polls` tells which handlers hold up the event loop.
+Of several, the first that refuses a client decides. By hand, `serve_with` is `serve_until` with a policy, e.g. with
+those of `app.take_accept_policies()`. Two other plugins look at requests: `Logger` gives you the status and the time of
+each one, and `SlowPolls` tells which handlers hold up the event loop.
 [`examples/metrics.rs`](examples/metrics.rs) makes numbers for Prometheus of them. For spans of `tracing`, see the
 [README of the plugins](plugins/README.md#metrics-and-tracing).
 

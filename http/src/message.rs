@@ -26,7 +26,8 @@ fn find<'a>(form: &'a [u8], name: &str) -> Option<Cow<'a, str>> {
 /// A request. It owns its bytes, so a handler can keep it for as long as it needs. It is complete,
 /// except for a handler that reads the body while it arrives: see [`read_body`](Self::read_body).
 pub struct Request {
-    ip: IpAddr,
+    /// Set by the connection, if the app wants it.
+    pub(crate) ip: Option<IpAddr>,
     /// The bytes of the head as they came. The ranges are places in it.
     pub(crate) head: Vec<u8>,
     method: Range<usize>,
@@ -41,12 +42,12 @@ pub struct Request {
 
 impl Request {
     /// Copies `bytes`, which `head` was parsed from.
-    pub(crate) fn new(head: &Head, bytes: &[u8], body: &[u8], ip: IpAddr) -> Self {
+    pub(crate) fn new(head: &Head, bytes: &[u8], body: &[u8]) -> Self {
         // An empty value may be a slice of something else: then any empty range will do.
         let range = |part| bytes.subslice_range(part).unwrap_or_default();
         let headers = head.headers.iter();
         Self {
-            ip,
+            ip: None,
             method: range(head.method.as_bytes()),
             target: range(head.target.as_bytes()),
             headers: headers
@@ -63,8 +64,11 @@ impl Request {
     /// too, so believe it only if this is the address of your proxy.
     ///
     /// A client of IPv4 always has an address of IPv4, also if the server listens on `[::]`.
+    ///
+    /// # Panics
+    /// Without the plugin `ClientIp` of `linet-plugins`, or [`App::client_ip`](crate::App::client_ip).
     pub fn ip(&self) -> IpAddr {
-        self.ip
+        self.ip.expect("`req.ip()` needs the plugin `ClientIp`")
     }
 
     /// Case-sensitive, e.g. `GET`.
@@ -365,13 +369,10 @@ impl Headers {
 #[cfg(test)]
 mod tests {
     use std::mem::MaybeUninit;
-    use std::net::Ipv4Addr;
 
     use linet_h1::parse_head;
 
     use super::*;
-
-    const IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
     #[test]
     fn a_request_has_what_was_parsed() {
@@ -379,10 +380,9 @@ mod tests {
             x-name: second\r\nBytes: \xff\r\nBYTES: text\r\n\r\n";
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes, &mut room).unwrap().unwrap();
-        let request = Request::new(&head, bytes, b"body", IP);
+        let request = Request::new(&head, bytes, b"body");
         assert_eq!((request.method(), request.target()), ("POST", "/a?b=c:d"));
         assert_eq!(request.body(), b"body");
-        assert_eq!(request.ip(), IP);
         for (name, value) in [
             ("host", Some("a:80")),
             ("empty", Some("")),
@@ -410,7 +410,7 @@ mod tests {
         let bytes = format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n");
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-        Request::new(&head, bytes.as_bytes(), b"", IP)
+        Request::new(&head, bytes.as_bytes(), b"")
     }
 
     #[test]
@@ -473,7 +473,7 @@ mod tests {
             let bytes = format!("GET / HTTP/{version}\r\nHost: a\r\n{headers}\r\n\r\n");
             let mut room = [const { MaybeUninit::uninit() }; 8];
             let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-            let request = Request::new(&head, bytes.as_bytes(), b"", IP);
+            let request = Request::new(&head, bytes.as_bytes(), b"");
             assert_eq!(request.wants_upgrade("websocket"), expected, "{bytes}");
         }
     }

@@ -9,17 +9,14 @@
 //! ```
 
 use std::fmt::Write;
-use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 use std::{io, thread};
 
-use linet_http::{App, Http1};
-use linet_io::{AcceptPolicy, Admit, Watermarks, WorkerStats};
-use linet_plugins::{AcceptLimits, Entry, logger, slow_polls};
-use linet_rt_tokio::{bind, run, serve_with};
+use linet::{AcceptPolicy, Admit, App, Plugin, Server, WorkerStats};
+use linet_plugins::{AcceptLimits, Entry, Logger, SlowPolls};
 
 /// Of each worker, not of the whole server.
 const MAX_OPEN: usize = 10_000;
@@ -53,25 +50,43 @@ impl Metrics {
     }
 }
 
-/// The limits, and a copy of the numbers of the worker.
-struct Counted {
-    limits: AcceptLimits,
-    metrics: Arc<Vec<Metrics>>,
+/// Counts the connections and the requests of one worker, and has a page with the numbers of all.
+#[derive(Clone)]
+struct Prometheus {
+    workers: Arc<Vec<Metrics>>,
     worker: usize,
 }
 
-impl AcceptPolicy for Counted {
-    fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit {
-        // Not open yet, but it will be, unless it is closed at once, which `limits` never does.
-        self.metrics[self.worker].connections(&WorkerStats {
+impl Prometheus {
+    fn mine(&self) -> &Metrics {
+        &self.workers[self.worker]
+    }
+}
+
+impl<S: 'static> Plugin<S> for Prometheus {
+    fn install(self, app: &mut App<S>) {
+        let counted = self.clone();
+        app.use_plugin(Logger::new(move |entry| counted.mine().request(entry)));
+        app.accept_policy(self.clone());
+        app.get("/metrics", async move |_, res| {
+            let res = res.header("Content-Type", "text/plain; version=0.0.4");
+            res.send(report(&self.workers))
+        });
+    }
+}
+
+impl AcceptPolicy for Prometheus {
+    fn on_accept(&mut self, _peer: SocketAddr, stats: &WorkerStats) -> Admit {
+        // Not open yet, but it will be, unless it is closed at once, which `AcceptLimits` never does.
+        self.mine().connections(&WorkerStats {
             open: stats.open + 1,
             ..*stats
         });
-        self.limits.on_accept(peer, stats)
+        Admit::Accept
     }
 
     fn on_close(&mut self, stats: &WorkerStats) {
-        self.metrics[self.worker].connections(stats);
+        self.mine().connections(stats);
     }
 }
 
@@ -100,44 +115,25 @@ fn report(workers: &[Metrics]) -> String {
 }
 
 fn main() -> io::Result<()> {
-    let workers = thread::available_parallelism()?;
-    let metrics: Arc<Vec<_>> = Arc::new((0..workers.get()).map(|_| Metrics::default()).collect());
+    let count = thread::available_parallelism()?.get();
+    let workers: Arc<Vec<_>> = Arc::new((0..count).map(|_| Metrics::default()).collect());
     let started = Arc::new(AtomicUsize::new(0));
-    let listeners = bind(([127, 0, 0, 1], 8080).into(), workers)?;
-    println!("listening on http://127.0.0.1:8080 with {workers} workers");
-    run(listeners, move |listener| async move {
+    println!("listening on http://127.0.0.1:8080 with {count} workers");
+    let server = Server::new().workers(count);
+    server.listen("127.0.0.1:8080", async move || {
         let worker = started.fetch_add(1, Relaxed);
-        let mut app = App::with_state(metrics.clone());
-        let counted = metrics.clone();
-        app.use_(logger(move |entry| counted[worker].request(entry)));
-        app.use_(slow_polls(Duration::from_millis(10), |slow| {
-            eprintln!("held up for {:?}: {} {}", slow.time, slow.method, slow.path);
-        }));
+        let mut app = App::new();
+        app.use_plugin(Prometheus { workers, worker })
+            .use_plugin(AcceptLimits::new(MAX_OPEN, MAX_PER_SECOND))
+            .use_plugin(SlowPolls::new(Duration::from_millis(10), |slow| {
+                eprintln!("held up for {:?}: {} {}", slow.time, slow.method, slow.path);
+            }));
         app.get("/", async |_, res| res.send("Hello, World!"));
         #[expect(clippy::disallowed_methods, reason = "shows what not to do")]
         app.get("/block", async |_, res| {
             thread::sleep(Duration::from_millis(50));
             res.send("the other clients of this worker had to wait")
         });
-        app.get("/metrics", async |req, res| {
-            let res = res.header("Content-Type", "text/plain; version=0.0.4");
-            res.send(report(req.state()))
-        });
-        let http = Http1::new(app.into_handler());
-        let policy = Counted {
-            limits: AcceptLimits::new(MAX_OPEN, MAX_PER_SECOND),
-            metrics,
-            worker,
-        };
-        let wm = Watermarks::default();
-        serve_with(
-            listener,
-            wm,
-            policy,
-            || http.handler(),
-            pending(),
-            Duration::ZERO,
-        )
-        .await
+        app
     })
 }

@@ -1,6 +1,7 @@
 //! Integration tests: a backend written outside the crate implements `IoContext`, and a
 //! `ConnectionHandler` drives it through `dyn IoContext` only, the way `http` does.
 
+use std::io;
 use std::net::IpAddr;
 use std::task::Waker;
 use std::time::Duration;
@@ -70,8 +71,8 @@ impl IoContext for FakeConn {
         self.out.push(&bytes[n..], self.wm);
     }
 
-    fn peer_ip(&self) -> IpAddr {
-        [192, 0, 2, 1].into()
+    fn peer_ip(&self) -> io::Result<IpAddr> {
+        Ok([192, 0, 2, 1].into())
     }
 
     fn readiness(&self) -> Readiness {

@@ -1,4 +1,5 @@
 use std::future::poll_fn;
+use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::task::{Poll, Waker};
@@ -39,7 +40,8 @@ use crate::{App, Config};
 pub struct TestClient(Box<dyn Fn() -> Box<dyn ConnectionHandler>>);
 
 impl TestClient {
-    pub fn new<S: 'static>(app: App<S>) -> Self {
+    pub fn new<S: 'static>(mut app: App<S>) -> Self {
+        drop(app.take_accept_policies()); // nobody connects
         let http = app.into_http1(Config::default());
         Self(Box::new(move || http.handler()))
     }
@@ -262,8 +264,8 @@ impl IoContext for Io {
         self.output.extend_from_slice(bytes);
     }
 
-    fn peer_ip(&self) -> IpAddr {
-        [127, 0, 0, 1].into()
+    fn peer_ip(&self) -> io::Result<IpAddr> {
+        Ok([127, 0, 0, 1].into())
     }
 
     fn readiness(&self) -> Readiness {
@@ -313,7 +315,7 @@ mod tests {
             async |req, res| Ok(res.json(&req.json::<Value>()?)),
         );
         app.all("/echo", async |req, res| {
-            let text = format!("{} {} {}", req.method(), req.target(), req.ip());
+            let text = format!("{} {}", req.method(), req.target());
             let host = req.header("host").unwrap_or_default();
             let res = res.header("X-Host", host).header("X-A", "1");
             res.header("X-A", "2").header("X-Empty", "").send(text)
@@ -349,11 +351,11 @@ mod tests {
     async fn requests_arrive_as_they_were_made() {
         let client = client();
         for (request, text) in [
-            (client.get("/echo?a=b"), "GET /echo?a=b 127.0.0.1"),
-            (client.post("/echo"), "POST /echo 127.0.0.1"),
-            (client.put("/echo"), "PUT /echo 127.0.0.1"),
-            (client.patch("/echo"), "PATCH /echo 127.0.0.1"),
-            (client.delete("/echo"), "DELETE /echo 127.0.0.1"),
+            (client.get("/echo?a=b"), "GET /echo?a=b"),
+            (client.post("/echo"), "POST /echo"),
+            (client.put("/echo"), "PUT /echo"),
+            (client.patch("/echo"), "PATCH /echo"),
+            (client.delete("/echo"), "DELETE /echo"),
             (client.request("HEAD", "/echo"), ""),
         ] {
             let answer = request.await;
@@ -366,6 +368,21 @@ mod tests {
         let answer = client.get("/echo").header("host", "a.com").await;
         assert_eq!(answer.header("x-host"), Some("a.com"));
         assert_eq!(answer.header("x-none"), None);
+    }
+
+    #[tokio::test]
+    async fn a_handler_knows_the_address_of_the_client_if_the_app_wants_it() {
+        let answer = async |wanted: bool| {
+            let mut app = App::new();
+            if wanted {
+                app.client_ip();
+            }
+            app.get("/", async |req, res| res.send(req.ip().to_string()));
+            let answer = TestClient::new(app).get("/").await;
+            (answer.status(), answer.text().to_owned())
+        };
+        assert_eq!(answer(true).await, (200, "127.0.0.1".to_owned()));
+        assert_eq!(answer(false).await.0, 500);
     }
 
     #[tokio::test]
