@@ -16,7 +16,7 @@ use jsonwebtoken::{
     DecodingKey, EncodingKey, Header, Validation, decode, encode, get_current_timestamp,
 };
 use linet::{App, Flow, HttpError, Req, Res, Router, Server};
-use linet_plugins::{Cors, Origins, cors, logger, valid};
+use linet_plugins::{Cors, Logger, Origins, valid};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use validator::Validate;
@@ -76,12 +76,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn app(state: State) -> App<State> {
     let mut app = App::with_state(state);
-    app.use_(logger(|entry| println!("{entry}")));
+    app.use_plugin(Logger::new(|entry| println!("{entry}")));
     // Before the guard, so that a page can also read its 401.
-    app.use_sync(cors(Cors {
+    app.use_plugin(Cors {
         origins: Origins::List(vec!["http://localhost:5173".to_owned()]),
         ..Cors::default()
-    }));
+    });
     app.on_error(|error, res| {
         if error.status() >= 500 {
             eprintln!("{error:?}");

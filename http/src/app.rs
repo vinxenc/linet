@@ -10,11 +10,12 @@ use std::task::{Context, Poll, ready};
 
 use linet_core::StatusCode;
 use linet_core::header::UPGRADE;
-use linet_io::ConnectionHandler;
+use linet_io::{AcceptPolicy, ConnectionHandler};
 use percent_encoding::percent_decode_str;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::http1::IsUpload;
 use crate::message::{FORM, Headers};
 use crate::middleware::{Answer, Endpoint, Layer, endpoint, layer, stack, sync_layer};
 use crate::route_table::ALL;
@@ -53,6 +54,9 @@ pub struct App<S = ()> {
     /// For a request without a route.
     not_found: Endpoint<S>,
     on_error: Box<dyn Fn(HttpError, Res) -> Sent>,
+    client_ip: bool,
+    /// For whoever accepts the clients: see `take_accept_policies`.
+    accept_policies: Vec<Box<dyn AcceptPolicy>>,
 }
 
 /// The handler of a route with its middleware, and whether it reads the body while that arrives.
@@ -118,7 +122,54 @@ impl<S: 'static> App<S> {
             layers: Vec::new(),
             not_found: endpoint(async |_, res: Res| res.status(404).send("Not Found")),
             on_error: Box::new(HttpError::answer),
+            client_ip: false,
+            accept_policies: Vec::new(),
         }
+    }
+
+    /// Adds a [`Plugin`], e.g. one of `linet-plugins`. Those with a middleware run in the order in which
+    /// they were added, as with [`use_`](Self::use_).
+    ///
+    /// ```
+    /// use linet_http::{App, Plugin};
+    ///
+    /// /// Says who has answered, and has a page for monitoring.
+    /// struct Named(&'static str);
+    ///
+    /// impl<S: 'static> Plugin<S> for Named {
+    ///     fn install(self, app: &mut App<S>) {
+    ///         app.use_sync(move |_, res| Ok(linet_http::Flow::Continue(res.header("Server", self.0))));
+    ///         app.get("/health", async |_, res| res.send("ok"));
+    ///     }
+    /// }
+    ///
+    /// let mut app = App::new();
+    /// app.use_plugin(Named("a")).get("/", async |_, res| res.send("Hello"));
+    /// ```
+    pub fn use_plugin(&mut self, plugin: impl Plugin<S>) -> &mut Self {
+        plugin.install(self);
+        self
+    }
+
+    /// Lets handlers use [`Request::ip`]. The plugin `ClientIp` of `linet-plugins` does this. It costs every
+    /// connection a system call and 16 bytes.
+    pub fn client_ip(&mut self) {
+        self.client_ip = true;
+    }
+
+    /// Decides about each new client of this worker, for example to limit how many connections there
+    /// are: without one, only the system limits them, and each can hold a body of [`Config::max_body`].
+    /// This is for a [`Plugin`] to call, as `AcceptLimits` of `linet-plugins` does.
+    ///
+    /// Of several, the first that refuses a client decides. Every worker has an app of its own, so a
+    /// limit for the whole server has to be divided by the number of workers.
+    pub fn accept_policy(&mut self, policy: impl AcceptPolicy + 'static) {
+        self.accept_policies.push(Box::new(policy));
+    }
+
+    /// For a server that is put together by hand: give them to `serve_with`. `Server` of `linet` does.
+    pub fn take_accept_policies(&mut self) -> Vec<Box<dyn AcceptPolicy>> {
+        mem::take(&mut self.accept_policies)
     }
 
     /// Adds a middleware for every request, also for one without a route. They run in the order
@@ -293,34 +344,46 @@ impl<S: 'static> App<S> {
         self.routes.add(method, path, (endpoint(handler), true));
     }
 
-    /// HTTP/1.1 for this app. Also with routes for uploads, which [`Http1::new`] cannot see.
+    /// HTTP/1.1 for this app. Also with routes for uploads and with [`client_ip`](Self::client_ip), which
+    /// [`Http1::new`] cannot see.
+    ///
+    /// # Panics
+    /// If the app still has an [`accept_policy`](Self::accept_policy), which would do nothing:
+    /// [take](Self::take_accept_policies) them first.
     pub fn into_http1(
         self,
         config: Config,
     ) -> Http1<impl Fn(Request) -> Responding<S>, Responding<S>> {
-        let uploads = self.uploads;
+        let (uploads, client_ip) = (self.uploads, self.client_ip);
         let (app, respond) = self.responder();
-        if !uploads {
-            return Http1::with_config(config, respond);
-        }
         let is_upload = move |request: &Request| {
             let route = app.routes.find(request.method(), request.path());
             route.is_some_and(|((_, upload), _)| *upload)
         };
-        Http1::with_uploads(config, is_upload, respond)
+        let is_upload = uploads.then(|| Box::new(is_upload) as IsUpload);
+        Http1::build(config, is_upload, client_ip, respond)
     }
 
     /// The function that [`Http1`](crate::Http1) calls for each request.
     ///
     /// # Panics
-    /// If the app has a route for an [upload](Self::on_upload): that needs
-    /// [`into_http1`](Self::into_http1).
+    /// If the app has a route for an [upload](Self::on_upload), or [`client_ip`](Self::client_ip): that
+    /// needs [`into_http1`](Self::into_http1). Also as `into_http1` does.
     pub fn into_handler(self) -> impl Fn(Request) -> Responding<S> {
-        assert!(!self.uploads, "an app with uploads needs `into_http1`");
+        let simple = !self.uploads && !self.client_ip;
+        assert!(
+            simple,
+            "an app with uploads or `client_ip` needs `into_http1`"
+        );
         self.responder().1
     }
 
     fn responder(mut self) -> (Rc<Self>, impl Fn(Request) -> Responding<S>) {
+        let taken = self.accept_policies.is_empty();
+        assert!(
+            taken,
+            "nobody asks the accept policies: see `take_accept_policies`"
+        );
         let first = stack(&mem::take(&mut self.layers), Rc::new(route));
         let app = Rc::new(self);
         let respond = {
@@ -339,6 +402,12 @@ impl<S: 'static> App<S> {
         };
         (app, respond)
     }
+}
+
+/// Something ready-made for an [`App`]: see [`App::use_plugin`]. It can do whatever the methods of the app
+/// do: add middleware and routes, limit the clients, or use other plugins.
+pub trait Plugin<S = ()> {
+    fn install(self, app: &mut App<S>);
 }
 
 /// Calls the handler for a request, with the middleware of its own.
@@ -867,8 +936,7 @@ mod tests {
         let bytes = format!("{method} {target} HTTP/1.1\r\nHost: a\r\n{header}\r\n\r\n");
         let mut room = [const { MaybeUninit::uninit() }; 8];
         let head = parse_head(bytes.as_bytes(), &mut room).unwrap().unwrap();
-        let ip = [192, 0, 2, 1].into();
-        let mut answer = pin!(app(Request::new(&head, bytes.as_bytes(), body, ip)));
+        let mut answer = pin!(app(Request::new(&head, bytes.as_bytes(), body)));
         let mut context = Context::from_waker(Waker::noop());
         let Poll::Ready(response) = answer.as_mut().poll(&mut context) else {
             panic!("{method} {target} waits");
@@ -1772,6 +1840,33 @@ mod tests {
         // One that has come as a whole.
         let (_, text) = answer(&respond, "POST", "/b/c/1");
         assert_eq!(text, "text/plain: Some(\"1\") 4");
+    }
+
+    #[test]
+    fn a_plugin_can_do_what_the_app_can() {
+        struct Tag(&'static str);
+
+        impl<S: 'static> Plugin<S> for Tag {
+            fn install(self, app: &mut App<S>) {
+                app.use_sync(move |_, res| Ok(Flow::Continue(res.header("X-Tag", self.0))));
+                app.get(self.0, async |_, res| res.send("of the plugin"));
+            }
+        }
+
+        let mut app = App::with_state(7);
+        app.use_plugin(Tag("/a")).use_plugin(Tag("/b"));
+        let response = respond(&app.into_handler(), "GET", "/b");
+        let tags = response.headers.as_slice().iter().map(|(_, value)| value);
+        assert!(tags.eq(["/a", "/b"])); // in this order
+        assert!(matches!(response.body, Body::Full(body) if *body == *b"of the plugin"));
+    }
+
+    #[test]
+    #[should_panic(expected = "nobody asks the accept policies")]
+    fn limits_that_nobody_would_ask_are_refused() {
+        let mut app = App::new();
+        app.accept_policy(());
+        let _ = app.into_http1(Config::default());
     }
 
     #[test]

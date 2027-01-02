@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{self, Write};
 use std::mem::{self, MaybeUninit};
+use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -107,13 +108,15 @@ impl Default for Config {
 /// requests behind that one, or still on the way, are not answered.
 pub struct Http1<F, Fut>(Rc<Shared<F, Fut>>);
 
-type IsUpload = Box<dyn Fn(&Request) -> bool>;
+pub(crate) type IsUpload = Box<dyn Fn(&Request) -> bool>;
 
 struct Shared<F, Fut> {
     respond: F,
     /// Whether `respond` is called for a request before its body is there.
     is_upload: Option<IsUpload>,
     config: Config,
+    /// Whether requests have the address of the client.
+    client_ip: bool,
     /// The second that `date` was formatted for, and the result.
     date: Cell<(u64, DateText)>,
     /// Empty between calls; kept for its capacity. Taken out while in use.
@@ -138,7 +141,7 @@ where
     /// # Panics
     /// If `max_head` is 0, or it or `max_headers` is higher than it can be.
     pub fn with_config(config: Config, respond: F) -> Self {
-        Self::build(config, None, respond)
+        Self::build(config, None, false, respond)
     }
 
     /// If `is_upload` is true for a request, `respond` is called as soon as its head is there, and reads
@@ -154,16 +157,22 @@ where
         is_upload: impl Fn(&Request) -> bool + 'static,
         respond: F,
     ) -> Self {
-        Self::build(config, Some(Box::new(is_upload)), respond)
+        Self::build(config, Some(Box::new(is_upload)), false, respond)
     }
 
-    fn build(config: Config, is_upload: Option<IsUpload>, respond: F) -> Self {
+    pub(crate) fn build(
+        config: Config,
+        is_upload: Option<IsUpload>,
+        client_ip: bool,
+        respond: F,
+    ) -> Self {
         assert!((1..=MAX_INPUT).contains(&config.max_head), "max_head");
         assert!(config.max_headers <= MAX_HEADERS, "max_headers");
         Self(Rc::new(Shared {
             respond,
             is_upload,
             config,
+            client_ip,
             date: Cell::new((u64::MAX, [0; 29])), // no second yet
             out: Cell::default(),
             slot: Cell::default(),
@@ -172,12 +181,21 @@ where
 
     /// The handler of one new connection.
     pub fn handler(&self) -> Box<dyn ConnectionHandler> {
+        if self.0.client_ip {
+            self.conn::<Option<IpAddr>>()
+        } else {
+            self.conn::<()>()
+        }
+    }
+
+    fn conn<A: Address>(&self) -> Box<dyn ConnectionHandler> {
         Box::new(Conn {
             shared: self.0.clone(),
             scanned: 0,
             waiting: Waiting::Request,
             draining: false,
             current: None,
+            address: A::default(),
         })
     }
 }
@@ -223,8 +241,35 @@ impl<F, Fut> Shared<F, Fut> {
     }
 }
 
+/// What a connection keeps of the address of its client. `()` is nothing, so that an app that does not
+/// want the address has no room for it in each connection.
+trait Address: Default + 'static {
+    fn ask(io: &dyn IoContext) -> io::Result<Self>;
+    fn ip(&self) -> Option<IpAddr>;
+}
+
+impl Address for () {
+    fn ask(_io: &dyn IoContext) -> io::Result<Self> {
+        Ok(())
+    }
+
+    fn ip(&self) -> Option<IpAddr> {
+        None
+    }
+}
+
+impl Address for Option<IpAddr> {
+    fn ask(io: &dyn IoContext) -> io::Result<Self> {
+        io.peer_ip().map(Some)
+    }
+
+    fn ip(&self) -> Option<IpAddr> {
+        *self
+    }
+}
+
 /// The state of one connection between calls. Idle connections hold nothing else.
-struct Conn<F, Fut> {
+struct Conn<F, Fut, A> {
     shared: Rc<Shared<F, Fut>>,
     /// Bytes at the start of the input known to hold no complete head.
     scanned: u32,
@@ -234,6 +279,8 @@ struct Conn<F, Fut> {
     draining: bool,
     /// The request that comes before the rest of the input.
     current: Option<Box<Current<Fut>>>,
+    /// Known since `on_open`.
+    address: A,
 }
 
 /// A request that has no answer yet.
@@ -395,7 +442,7 @@ impl Drop for Upload {
     }
 }
 
-impl<F, Fut> Conn<F, Fut> {
+impl<F, Fut, A> Conn<F, Fut, A> {
     /// Drops the current request. If its handler is waiting, that ends it, which may panic too.
     fn cancel(&mut self) {
         let current = self.current.take();
@@ -404,7 +451,7 @@ impl<F, Fut> Conn<F, Fut> {
 }
 
 /// Not in `on_close`: that is not called if the whole event loop is dropped.
-impl<F, Fut> Drop for Conn<F, Fut> {
+impl<F, Fut, A> Drop for Conn<F, Fut, A> {
     fn drop(&mut self) {
         self.cancel();
     }
@@ -446,7 +493,7 @@ pub(crate) fn caught<T>(run: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(run)).ok()
 }
 
-impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
+impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>, A: Address> Conn<F, Fut, A> {
     /// Answers the requests at the start of the input, in order, into the empty `out`.
     /// Also returns how many bytes of input are done with.
     fn answer(&mut self, io: &dyn IoContext, out: &mut Vec<u8>) -> (usize, Stop) {
@@ -594,7 +641,8 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> Conn<F, Fut> {
             http10: head.http10,
             keep_alive: head.keep_alive(),
         };
-        let mut request = Request::new(&head, head_bytes, &[], io.peer_ip());
+        let mut request = Request::new(&head, head_bytes, &[]);
+        request.ip = self.address.ip();
         // Also if all of the body is here: the handler must not notice how the bytes arrive.
         let is_upload = !matches!(body, Rest::Length(0))
             && self.shared.is_upload.as_ref().is_some_and(|f| f(&request));
@@ -1040,8 +1088,17 @@ fn write_response(
     None
 }
 
-impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler for Conn<F, Fut> {
+impl<F, Fut, A> ConnectionHandler for Conn<F, Fut, A>
+where
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Response>,
+    A: Address,
+{
     fn on_open(&mut self, io: &mut dyn IoContext) {
+        match A::ask(io) {
+            Ok(address) => self.address = address,
+            Err(_) => return io.stop(), // the client is gone already
+        }
         // Not the idle timeout: this client has not sent a single request yet.
         io.set_timeout(self.shared.config.head_timeout);
     }
@@ -1096,7 +1153,6 @@ impl<F: Fn(Request) -> Fut, Fut: Future<Output = Response>> ConnectionHandler fo
 #[cfg(test)]
 mod tests {
     use std::future::{Ready, pending, poll_fn, ready};
-    use std::net::IpAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
@@ -1148,8 +1204,8 @@ mod tests {
             }
         }
 
-        fn peer_ip(&self) -> IpAddr {
-            [192, 0, 2, 1].into()
+        fn peer_ip(&self) -> io::Result<IpAddr> {
+            Ok([192, 0, 2, 1].into())
         }
 
         fn readiness(&self) -> Readiness {
@@ -2431,7 +2487,9 @@ mod tests {
 
     #[test]
     fn an_idle_connection_stays_small() {
-        assert!(size_of::<Conn<fn(Request) -> Ready<Response>, Ready<Response>>>() <= 24);
+        type Small<A> = Conn<fn(Request) -> Ready<Response>, Ready<Response>, A>;
+        assert!(size_of::<Small<()>>() <= 24);
+        assert!(size_of::<Small<Option<IpAddr>>>() <= 40);
     }
 
     const UPLOAD: &str = "PUT /a HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n";

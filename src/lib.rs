@@ -14,7 +14,7 @@
 //! ```
 //!
 //! [`listen`] has defaults for everything, and [`Server`] has settings. For anything else, such as
-//! an [`AcceptPolicy`] or two ports, use what they are made of: [`bind`], [`run`] and [`serve_with`].
+//! two ports, use what they are made of: [`bind`], [`run`] and [`serve_with`].
 
 mod server;
 

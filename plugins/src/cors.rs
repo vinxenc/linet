@@ -1,7 +1,29 @@
-use linet_http::{Flow, HttpError, Req, Res};
+use linet_http::{App, Flow, HttpError, Plugin, Req, Res};
 
-/// Which pages may do what, for [`cors`]. By default pages of all sites may do everything, but
-/// without cookies.
+/// Lets pages of other sites use the server (CORS), and answers the preflight
+/// requests in which browsers ask for that. By default pages of all sites may do everything, but without
+/// cookies.
+///
+/// Add it first, so that its headers are also on the errors of what comes after it.
+///
+/// ```
+/// use linet_http::App;
+/// use linet_plugins::{Cors, Origins};
+///
+/// let mut app = App::new();
+/// app.use_plugin(Cors {
+///     origins: Origins::List(vec!["https://example.com".to_owned()]),
+///     ..Cors::default()
+/// });
+/// ```
+///
+/// This does not protect the server: every other client can still send what it wants, and so can a
+/// page, for a request as simple as that of a form. It only cannot read the answer.
+///
+/// # Panics
+/// [`App::use_plugin`] does, if a text cannot be the value of a header. Also for `credentials` with [`Origins::Any`]:
+/// browsers refuse that, and every site could act in the name of the user if they did not. And for
+/// `credentials` with a `*` in the other lists, which means nothing to browsers then.
 #[derive(Clone, Debug)]
 pub struct Cors {
     pub origins: Origins,
@@ -37,31 +59,13 @@ impl Default for Cors {
     }
 }
 
-/// A middleware that lets pages of other sites use the server (CORS), and answers the preflight
-/// requests in which browsers ask for that.
-///
-/// Add it to the app, not to a router, whose middleware does not run for a preflight request. Add
-/// it first, so that its headers are also on the errors of what comes after it.
-///
-/// ```
-/// use linet_http::App;
-/// use linet_plugins::{Cors, Origins, cors};
-///
-/// let mut app = App::new();
-/// app.use_sync(cors(Cors {
-///     origins: Origins::List(vec!["https://example.com".to_owned()]),
-///     ..Cors::default()
-/// }));
-/// ```
-///
-/// This does not protect the server: every other client can still send what it wants, and so can a
-/// page, for a request as simple as that of a form. It only cannot read the answer.
-///
-/// # Panics
-/// If a text cannot be the value of a header. Also for `credentials` with [`Origins::Any`]:
-/// browsers refuse that, and every site could act in the name of the user if they did not. And for
-/// `credentials` with a `*` in the other lists, which means nothing to browsers then.
-pub fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpError> {
+impl<S: 'static> Plugin<S> for Cors {
+    fn install(self, app: &mut App<S>) {
+        app.use_sync(cors(self));
+    }
+}
+
+fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpError> {
     assert!(
         !(config.credentials && matches!(config.origins, Origins::Any)),
         "credentials need a list of origins"
@@ -121,7 +125,7 @@ pub fn cors<S>(config: Cors) -> impl Fn(&mut Req<S>, Res) -> Result<Flow, HttpEr
 
 #[cfg(test)]
 mod tests {
-    use linet_http::{App, TestClient};
+    use linet_http::TestClient;
 
     use super::*;
 
@@ -130,7 +134,7 @@ mod tests {
     /// The status and the headers that are about CORS.
     async fn ask(config: Cors, method: &str, headers: &[(&str, &str)]) -> (u16, Vec<String>) {
         let mut app = App::new();
-        app.use_sync(cors(config));
+        app.use_plugin(config);
         app.get("/", async |_, res| res.send("hello"));
         app.on("OPTIONS", "/", async |_, res| res.send("options"));
         let client = TestClient::new(app);

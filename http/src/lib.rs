@@ -16,7 +16,7 @@ mod testing;
 #[cfg(feature = "tls")]
 mod tls;
 
-pub use app::{App, Req, Res, Responding, Router, Sent};
+pub use app::{App, Plugin, Req, Res, Responding, Router, Sent};
 pub use body::{Body, BodyStream, BodyWriter};
 pub use error::{HttpError, Result};
 pub use http1::{Config, Http1};
