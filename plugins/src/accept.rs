@@ -61,7 +61,7 @@ impl AcceptPolicy for AcceptLimits {
         } else {
             WINDOW - gone
         };
-        self.start = None; // the next client comes after the pause
+        // `start` stays: if another policy refuses this client, there is no pause.
         Admit::Pause(rest)
     }
 }
@@ -99,6 +99,16 @@ mod tests {
                 panic!("no pause");
             };
             assert!(rest > Duration::ZERO && rest <= WINDOW);
+            limits.start = limits.start.and_then(|start| start.checked_sub(rest)); // the pause
+        }
+    }
+
+    #[test]
+    fn without_the_pause_the_limit_still_counts() {
+        let mut limits = AcceptLimits::new(usize::MAX, 2);
+        assert_eq!(accept(&mut limits, 0), Admit::Accept);
+        for _ in 0..3 {
+            assert!(matches!(accept(&mut limits, 0), Admit::Pause(_)));
         }
     }
 

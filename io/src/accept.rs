@@ -19,8 +19,9 @@ pub trait AcceptPolicy {
 
 impl AcceptPolicy for () {}
 
-/// Asks them in turn. The first that refuses the client decides, and the others are not asked. Of
-/// several pauses, the longest counts. Each hears of every connection that is gone.
+/// Asks them in turn. The first that refuses the client decides: the others are not asked, and there is no
+/// pause, even if one before it wanted that. Of several pauses, the longest counts. Each hears of every
+/// connection that is gone.
 impl AcceptPolicy for Vec<Box<dyn AcceptPolicy>> {
     fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit {
         let mut longest = None;
