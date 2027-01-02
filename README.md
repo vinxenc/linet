@@ -546,40 +546,46 @@ middleware runs, so a check there, e.g. of a token, does not keep it out of the 
 
 An `AcceptPolicy` decides about each new client of a worker, and gets the number of connections (`WorkerStats`) when one
 starts or ends. The [plugin](#plugins) `AcceptLimits::new(10_000, 500)` is a ready one: for each worker at most 10,000
-connections, and 500 new ones per second. One of your own, for `app.accept_policy(..)`:
+connections, and 500 new ones per second. A plugin of your own calls `app.accept_policy(..)` in `install`:
 
 ```rust
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
 
-use linet::{AcceptPolicy, Admit, WorkerStats};
+use linet::{AcceptPolicy, Admit, App, Plugin, WorkerStats};
 
-struct Policy {
+/// Lets some addresses not connect.
+struct Blocker {
     blocked: HashSet<IpAddr>,
 }
 
-impl AcceptPolicy for Policy {
-    fn on_accept(&mut self, peer: SocketAddr, stats: &WorkerStats) -> Admit {
+impl AcceptPolicy for Blocker {
+    fn on_accept(&mut self, peer: SocketAddr, _stats: &WorkerStats) -> Admit {
         if self.blocked.contains(&peer.ip()) {
-            return Admit::Close;
+            Admit::Close
+        } else {
+            Admit::Accept
         }
-        match stats.open {
-            0..10_000 => Admit::Accept,
-            // This one is accepted, and the next ones wait in the kernel.
-            _ => Admit::Pause(Duration::from_millis(100)),
-        }
-    }
-
-    fn on_close(&mut self, stats: &WorkerStats) {
-        println!("{} are left", stats.open);
     }
 }
+
+impl<S: 'static> Plugin<S> for Blocker {
+    fn install(self, app: &mut App<S>) {
+        app.accept_policy(self);
+    }
+}
+
+let blocked = HashSet::from([[192, 0, 2, 1].into()]);
+let mut app = App::new();
+app.use_plugin(Blocker { blocked });
 ```
 
-Of several, the first that refuses a client decides. By hand, `serve_with` is `serve_until` with a policy, e.g. with
-those of `app.take_accept_policies()`. Two other plugins look at requests: `Logger` gives you the status and the time of
-each one, and `SlowPolls` tells which handlers hold up the event loop.
+A policy can also answer with `Admit::Respond`, e.g. with a whole 503, or let the next clients wait in the kernel with
+`Admit::Pause`. Its `on_close` is called when a connection ends.
+
+Of several policies, the first that refuses a client decides. By hand, `serve_with` is `serve_until` with a policy, e.g.
+with those of `app.take_accept_policies()`. Two other plugins look at requests: `Logger` gives you the status and the
+time of each one, and `SlowPolls` tells which handlers hold up the event loop.
 [`examples/metrics.rs`](examples/metrics.rs) makes numbers for Prometheus of them. For spans of `tracing`, see the
 [README of the plugins](plugins/README.md#metrics-and-tracing).
 

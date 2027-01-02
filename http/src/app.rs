@@ -159,7 +159,7 @@ impl<S: 'static> App<S> {
 
     /// Decides about each new client of this worker, for example to limit how many connections there
     /// are: without one, only the system limits them, and each can hold a body of [`Config::max_body`].
-    /// The plugin `AcceptLimits` of `linet-plugins` is a ready one.
+    /// This is for a [`Plugin`] to call, as `AcceptLimits` of `linet-plugins` does.
     ///
     /// Of several, the first that refuses a client decides. Every worker has an app of its own, so a
     /// limit for the whole server has to be divided by the number of workers.
