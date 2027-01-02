@@ -581,7 +581,8 @@ app.use_plugin(Blocker { blocked });
 ```
 
 A policy can also answer with `Admit::Respond`, e.g. with a whole 503, or let the next clients wait in the kernel with
-`Admit::Pause`. Its `on_close` is called when a connection ends.
+`Admit::Pause`. Its `on_close` is called when a connection ends, but not for `Admit::Close`, nor for those still open
+when the server stops.
 
 Of several policies, the first that refuses a client decides. By hand, `serve_with` is `serve_until` with a policy, e.g.
 with those of `app.take_accept_policies()`. Two other plugins look at requests: `Logger` gives you the status and the
